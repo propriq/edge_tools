@@ -1,0 +1,337 @@
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  collectLeaves,
+  removeLeaf,
+  setSplitRatio,
+  splitLeaf,
+  type TermPaneLeaf,
+} from "../splitTree";
+import {
+  dispatchTerminalData,
+  dropPendingTerminalDataUpTo,
+  subscribeTerminalData,
+} from "../terminalBus";
+import {
+  classifyTerminalShortcut,
+  formatShortcutHint,
+  isAppPrimaryModifier,
+  isDeviceRuntimeReady,
+  isDeviceRuntimeReconnecting,
+  resolveTermTabDotClass,
+  searchTerminalBuffer,
+  shouldAutoReopenTerminal,
+} from "../terminalHelpers";
+import type { DeviceRuntimeSnapshot } from "../types";
+
+describe("Recursive Terminal Split Tree", () => {
+  it("splits left/right/top/bottom and collapses cleanly on close", () => {
+    const root: TermPaneLeaf = {
+      type: "leaf",
+      id: "p1",
+      deviceId: "dev-1",
+      sessionId: "s1",
+      title: "shell",
+    };
+    const p2: TermPaneLeaf = {
+      type: "leaf",
+      id: "p2",
+      deviceId: "dev-2",
+      sessionId: "s2",
+      title: "shell 2",
+    };
+    const p3: TermPaneLeaf = {
+      type: "leaf",
+      id: "p3",
+      deviceId: "dev-1",
+      sessionId: "s3",
+      title: "shell 3",
+    };
+
+    const s1 = splitLeaf(root, "p1", "right", p2, "sp-1");
+    expect(collectLeaves(s1).map((l) => l.id)).toEqual(["p1", "p2"]);
+
+    const s2 = splitLeaf(s1, "p2", "bottom", p3, "sp-2");
+    expect(collectLeaves(s2).map((l) => l.id)).toEqual(["p1", "p2", "p3"]);
+
+    const resized = setSplitRatio(s2, "sp-1", 0.99);
+    expect(resized.type === "split" && resized.ratio).toBe(0.82);
+
+    const afterRemove = removeLeaf(s2, "p2");
+    expect(afterRemove).not.toBeNull();
+    expect(collectLeaves(afterRemove!).map((l) => l.id)).toEqual(["p1", "p3"]);
+  });
+});
+
+describe("Terminal Helpers", () => {
+  it("isolates macOS Cmd from Ctrl so Vim/bash Ctrl shortcuts are never stolen", () => {
+    expect(isAppPrimaryModifier({ metaKey: true, ctrlKey: false }, true)).toBe(true);
+    expect(isAppPrimaryModifier({ metaKey: false, ctrlKey: true }, true)).toBe(false);
+    expect(isAppPrimaryModifier({ metaKey: false, ctrlKey: true }, false)).toBe(true);
+    expect(isAppPrimaryModifier({ metaKey: true, ctrlKey: false }, false)).toBe(false);
+    expect(formatShortcutHint("⌘D", "Ctrl+Shift+D", true)).toBe("⌘D");
+    expect(formatShortcutHint("⌘D", "Ctrl+Shift+D", false)).toBe("Ctrl+Shift+D");
+  });
+
+  it("finds all case-insensitive matches across terminal buffer lines", () => {
+    const lines = ["[INFO] robot boot ok", "Error: motor timeout, error=2", "done"];
+    const buffer = {
+      length: lines.length,
+      getLine: (y: number) => ({ translateToString: () => lines[y] ?? "" }),
+    };
+
+    expect(searchTerminalBuffer(buffer, "")).toEqual([]);
+    expect(searchTerminalBuffer(buffer, "ERROR")).toEqual([
+      { row: 1, col: 0, length: 5 },
+      { row: 1, col: 22, length: 5 },
+    ]);
+  });
+
+  it("computes honest terminal tab status dot from leaf sessions & runtime state", () => {
+    const mkRuntime = (
+      deviceId: string,
+      phase: DeviceRuntimeSnapshot["phase"],
+    ): DeviceRuntimeSnapshot => ({
+      deviceId,
+      connEpoch: 1,
+      phase,
+      freshness: "live",
+      catchingUp: false,
+      lastSyncedAt: null,
+      activeRouteLabel: "直连",
+      leases: [],
+      hasTransport: true,
+      updatedAt: "2026-11-29T00:00:00Z",
+    });
+
+    const liveLeaf: TermPaneLeaf = {
+      type: "leaf",
+      id: "p1",
+      deviceId: "d1",
+      sessionId: "s1",
+      title: "shell",
+    };
+    const deadLeaf: TermPaneLeaf = {
+      type: "leaf",
+      id: "p2",
+      deviceId: "d1",
+      sessionId: null,
+      title: "shell",
+    };
+
+    expect(
+      resolveTermTabDotClass([liveLeaf], {
+        d1: mkRuntime("d1", { phase: "active", latencyMs: 12, connectedAt: "" }),
+      }),
+    ).toBe("ok");
+    expect(
+      resolveTermTabDotClass([liveLeaf], {
+        d1: mkRuntime("d1", {
+          phase: "reconnecting",
+          attempt: 1,
+          nextRetryMs: 1000,
+          reason: "drop",
+        }),
+      }),
+    ).toBe("reconn");
+    expect(
+      resolveTermTabDotClass([deadLeaf], {
+        d1: mkRuntime("d1", { phase: "offline", reason: "timeout" }),
+      }),
+    ).toBe("err");
+    expect(
+      resolveTermTabDotClass([deadLeaf], {
+        d1: mkRuntime("d1", { phase: "cool", cooledAt: "" }),
+      }),
+    ).toBe("idle");
+  });
+
+  it("auto-reopens dropped SSH panes on device recovery without looping or reviving intentional exits", () => {
+    expect(isDeviceRuntimeReady("active")).toBe(true);
+    expect(isDeviceRuntimeReady("warmIdle")).toBe(true);
+    expect(isDeviceRuntimeReady("reconnecting")).toBe(false);
+    expect(isDeviceRuntimeReconnecting("reconnecting")).toBe(true);
+    expect(isDeviceRuntimeReconnecting("connecting")).toBe(true);
+    expect(isDeviceRuntimeReconnecting("offline")).toBe(false);
+
+    // Dropped from epoch 3: must NOT fire while runtime still reports stale epoch 3
+    expect(
+      shouldAutoReopenTerminal({
+        sessionId: null,
+        disconnectKind: "recoverable",
+        devicePhase: "active",
+        deviceHasTransport: true,
+        deviceEpoch: 3,
+        failedReadyEpoch: 3,
+        isLocalDevice: false,
+      }),
+    ).toBe(false);
+
+    // Must NOT fire while device is still reconnecting or lacks transport
+    expect(
+      shouldAutoReopenTerminal({
+        sessionId: null,
+        disconnectKind: "recoverable",
+        devicePhase: "reconnecting",
+        deviceHasTransport: false,
+        deviceEpoch: 4,
+        failedReadyEpoch: 3,
+        isLocalDevice: false,
+      }),
+    ).toBe(false);
+
+    // Device recovered on new epoch 4 -> auto-reopen!
+    expect(
+      shouldAutoReopenTerminal({
+        sessionId: null,
+        disconnectKind: "recoverable",
+        devicePhase: "active",
+        deviceHasTransport: true,
+        deviceEpoch: 4,
+        failedReadyEpoch: 3,
+        isLocalDevice: false,
+      }),
+    ).toBe(true);
+
+    // Failed while device was offline/reconnecting (failedReadyEpoch = null):
+    // recovering on the same epoch once transport becomes active should auto-reopen
+    expect(
+      shouldAutoReopenTerminal({
+        sessionId: null,
+        disconnectKind: "recoverable",
+        devicePhase: "active",
+        deviceHasTransport: true,
+        deviceEpoch: 6,
+        failedReadyEpoch: null,
+        isLocalDevice: false,
+      }),
+    ).toBe(true);
+
+    // Intentional shell exit (`exit` / Ctrl+D) must NEVER auto-reopen
+    expect(
+      shouldAutoReopenTerminal({
+        sessionId: null,
+        disconnectKind: "exited",
+        devicePhase: "active",
+        deviceHasTransport: true,
+        deviceEpoch: 5,
+        failedReadyEpoch: null,
+        isLocalDevice: false,
+      }),
+    ).toBe(false);
+
+    // Local PTY must NEVER auto-reopen
+    expect(
+      shouldAutoReopenTerminal({
+        sessionId: null,
+        disconnectKind: "recoverable",
+        devicePhase: "active",
+        deviceHasTransport: true,
+        deviceEpoch: 2,
+        failedReadyEpoch: null,
+        isLocalDevice: true,
+      }),
+    ).toBe(false);
+  });
+
+  it("keeps vite.config esbuild syntax minification disabled so xterm 6 DECRQM never freezes Vim", () => {
+    const viteConfigPath = resolve(__dirname, "../../../vite.config.ts");
+    const viteConfig = readFileSync(viteConfigPath, "utf8");
+    expect(viteConfig).toMatch(/minifySyntax:\s*false/);
+    expect(viteConfig).toMatch(/minifyIdentifiers:\s*false/);
+
+    const distAssetsDir = resolve(__dirname, "../../../dist/assets");
+    if (existsSync(distAssetsDir)) {
+      const xtermChunk = readdirSync(distAssetsDir).find(
+        (f) => f.startsWith("terminal-xterm-") && f.endsWith(".js"),
+      );
+      if (xtermChunk) {
+        const code = readFileSync(resolve(distAssetsDir, xtermChunk), "utf8");
+        expect(code).not.toMatch(/void\s+0\s*\|\|\s*\([A-Za-z0-9_$]+\s*=\s*\{\}\)/);
+      }
+    }
+  });
+
+  it("drops already-hydrated terminalBus chunks without losing newer chunks in the same frame", async () => {
+    const sid = "term-bus-hydration-test";
+    const received: Array<{ text: string; seq: number }> = [];
+    const decoder = new TextDecoder();
+    const unsub = subscribeTerminalData(sid, (bytes, seq) => {
+      received.push({ text: decoder.decode(bytes), seq });
+    });
+
+    dispatchTerminalData(sid, btoa("MOTD-part-1\r\n"), 1);
+    dispatchTerminalData(sid, btoa("prompt$ "), 2);
+    dropPendingTerminalDataUpTo(sid, 1);
+
+    await new Promise((r) => setTimeout(r, 25));
+    unsub();
+
+    expect(received).toEqual([{ text: "prompt$ ", seq: 2 }]);
+  });
+
+  it("classifies Linux/Windows & macOS terminal paste/copy shortcuts including IME Process keys and Insert", () => {
+    const base = {
+      key: "",
+      code: "",
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      metaKey: false,
+    };
+
+    // Linux / Windows paste & copy
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, shiftKey: true, key: "V", code: "KeyV" }, false),
+    ).toBe("paste-async");
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, shiftKey: true, key: "Process", code: "KeyV" }, false),
+    ).toBe("paste-async");
+    expect(
+      classifyTerminalShortcut({ ...base, shiftKey: true, key: "Insert", code: "Insert" }, false),
+    ).toBe("paste-async");
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, shiftKey: true, key: "C", code: "KeyC" }, false),
+    ).toBe("copy");
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, key: "Insert", code: "Insert" }, false),
+    ).toBe("copy");
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, shiftKey: true, key: "Process", code: "KeyF" }, false),
+    ).toBe("search");
+
+    // Single-Ctrl shortcuts must ALWAYS pass through to PTY on Linux/Windows (Vim/bash/tmux!)
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, key: "v", code: "KeyV" }, false),
+    ).toBe("pty");
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, key: "c", code: "KeyC" }, false),
+    ).toBe("pty");
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, key: "f", code: "KeyF" }, false),
+    ).toBe("pty");
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, key: "d", code: "KeyD" }, false),
+    ).toBe("pty");
+
+    // App-level drawer / split shortcuts bubble cleanly
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, key: "`", code: "Backquote" }, false),
+    ).toBe("bubble-app");
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, shiftKey: true, key: "D", code: "KeyD" }, false),
+    ).toBe("bubble-app");
+
+    // macOS Cmd+V uses native WebKit paste while Cmd+C copies
+    expect(
+      classifyTerminalShortcut({ ...base, metaKey: true, key: "v", code: "KeyV" }, true),
+    ).toBe("paste-native");
+    expect(
+      classifyTerminalShortcut({ ...base, metaKey: true, key: "c", code: "KeyC" }, true),
+    ).toBe("copy");
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, key: "v", code: "KeyV" }, true),
+    ).toBe("pty");
+  });
+});

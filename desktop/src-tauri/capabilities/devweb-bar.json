@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "devweb-bar-window",
+  "description": "Minimal permissions for the trusted top navigation bar of device web windows; external devweb-page-* webviews remain completely sandboxed with zero IPC.",
+  "webviews": ["devweb-bar-*"],
+  "permissions": [
+    "core:default"
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "name": "edge-tools-desktop",
+  "private": true,
+  "version": "0.2.0",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:mac": "tauri build --config src-tauri/tauri.macos.conf.json",
+    "build:linux": "tauri build --config src-tauri/tauri.linux.conf.json",
+    "build:linux-deb": "tauri build --bundles deb",
+    "build:win": "tauri build --config src-tauri/tauri.windows.conf.json",
+    "build:portable": "tauri build --no-bundle"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  }
+}

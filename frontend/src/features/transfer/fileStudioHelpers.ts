@@ -1,0 +1,395 @@
+import { defaultWorkDirForUser } from "../../core/devicePaths";
+import type { DeviceRecord, FileEndpoint, FileEntry, TransferJob } from "../../core/types";
+
+export type PaneSide = "left" | "right";
+
+export interface PaneState {
+  endpointKey: string; // "local" | deviceId
+  path: string;
+  entries: FileEntry[];
+  loading: boolean;
+  error: string | null;
+  filter: string;
+  selected: Set<string>;
+  lastClickedPath: string | null;
+  editingPath: boolean;
+  pathDraft: string;
+  addingFolder: boolean;
+  newFolderName: string;
+}
+
+export interface FileDragState {
+  fromSide: PaneSide;
+  paths: string[];
+  label: string;
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
+  active: boolean;
+  targetSide: PaneSide | null;
+  targetDir: string | null;
+  targetDirName: string | null;
+}
+
+export interface CrumbSeg {
+  label: string;
+  path: string;
+}
+
+export interface FileContextMenuState {
+  side: PaneSide;
+  x: number;
+  y: number;
+  entry: FileEntry | null; // null when right-clicking empty list area
+  paths: string[];
+}
+
+export interface DeleteModalState {
+  side: PaneSide;
+  endpointKey: string;
+  endpointLabel: string;
+  dirPath: string;
+  paths: string[];
+  names: string[];
+  hasDir: boolean;
+  busy: boolean;
+}
+
+export interface RenameModalState {
+  side: PaneSide;
+  endpointKey: string;
+  dirPath: string;
+  entry: FileEntry;
+  draft: string;
+  busy: boolean;
+}
+
+export type ConflictContentCheck =
+  | "pending"
+  | "same-full"
+  | "same-sampled"
+  | "diff"
+  | "unknown";
+
+export interface TransferConflictItem {
+  path: string;
+  dstPath: string;
+  name: string;
+  srcIsDir: boolean;
+  dstIsDir: boolean;
+  srcSize: number | null;
+  dstSize: number | null;
+  srcMtime: number | null;
+  dstMtime: number | null;
+  contentCheck?: ConflictContentCheck;
+}
+
+export function formatShortDirPath(dir: string | null | undefined): string {
+  if (!dir) return "";
+  const trimmed = dir.replace(/\/+$/, "") || "/";
+  if (trimmed === "/" || trimmed === "~") return trimmed;
+  const parts = trimmed.split("/").filter(Boolean);
+  if (parts.length <= 2) {
+    return trimmed.startsWith("/") ? `/${parts.join("/")}` : parts.join("/");
+  }
+  return `…/${parts.slice(-2).join("/")}`;
+}
+
+export function formatShortMtime(sec: number | null): string {
+  if (!sec || sec <= 0) return "";
+  const d = new Date(sec * 1000);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${mi}:${ss}`;
+}
+
+export function formatFullMtime(sec: number | null): string {
+  if (!sec || sec <= 0) return "";
+  const d = new Date(sec * 1000);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}`;
+}
+
+export interface ConflictModalState {
+  fromEndpointKey: string;
+  fromLabel: string;
+  toEndpointKey: string;
+  toLabel: string;
+  targetDir: string;
+  allPaths: string[];
+  nonConflictPaths: string[];
+  conflicts: TransferConflictItem[];
+  skippedActiveNames: string[];
+  busy: boolean;
+}
+
+export interface BroadcastModalState {
+  side: PaneSide;
+  paths: string[];
+  dstDir: string;
+  targetIds: Set<string>;
+}
+
+export function createInitialPaneState(endpointKey: string, path: string, pathDraft = path): PaneState {
+  return {
+    endpointKey,
+    path,
+    entries: [],
+    loading: false,
+    error: null,
+    filter: "",
+    selected: new Set(),
+    lastClickedPath: null,
+    editingPath: false,
+    pathDraft,
+    addingFolder: false,
+    newFolderName: "",
+  };
+}
+
+export function makeEndpoint(key: string): FileEndpoint {
+  return key === "local" ? { kind: "local" } : { kind: "device", deviceId: key };
+}
+
+export function resolveEndpointLabel(key: string, devices: DeviceRecord[]): string {
+  return key === "local" ? "本机" : devices.find((d) => d.id === key)?.name || key;
+}
+
+export function defaultRemoteDir(dev?: DeviceRecord): string {
+  const raw = (dev?.defaultDir || "").trim();
+  if (!raw || raw.replace(/\/+$/, "").endsWith("/logs")) {
+    return defaultWorkDirForUser(dev?.username, dev?.kind);
+  }
+  return raw;
+}
+
+export function isArchiveName(name: string): boolean {
+  const l = name.toLowerCase();
+  return (
+    l.endsWith(".zip") ||
+    l.endsWith(".tar") ||
+    l.endsWith(".tar.gz") ||
+    l.endsWith(".tgz") ||
+    l.endsWith(".tar.xz") ||
+    l.endsWith(".tar.bz2")
+  );
+}
+
+export function joinDir(dir: string, name: string): string {
+  if (dir.includes("\\") || /^[A-Za-z]:/.test(dir)) {
+    return `${dir.replace(/[\\/]+$/, "")}\\${name}`;
+  }
+  const clean = dir.replace(/\/+$/, "");
+  return clean ? `${clean}/${name}` : `/${name}`;
+}
+
+export function buildBreadcrumbs(rawPath: string): CrumbSeg[] {
+  const p = (rawPath || "").trim();
+  if (!p) return [{ label: "~", path: "~" }];
+
+  // Windows path (e.g. C:\Users\qht\Downloads)
+  if (/^[A-Za-z]:/.test(p) || p.includes("\\")) {
+    const norm = p.replace(/\//g, "\\");
+    const driveMatch = norm.match(/^([A-Za-z]:)(?:\\(.*))?$/);
+    if (driveMatch) {
+      const drive = `${driveMatch[1]}\\`;
+      const rest = (driveMatch[2] || "").split("\\").filter(Boolean);
+      const segs: CrumbSeg[] = [{ label: drive, path: drive }];
+      let acc = driveMatch[1];
+      for (const part of rest) {
+        acc = `${acc}\\${part}`;
+        segs.push({ label: part, path: acc });
+      }
+      return segs;
+    }
+    const parts = norm.split("\\").filter(Boolean);
+    const segs: CrumbSeg[] = [];
+    let acc = "";
+    for (const part of parts) {
+      acc = acc ? `${acc}\\${part}` : part;
+      segs.push({ label: part, path: acc });
+    }
+    return segs.length > 0 ? segs : [{ label: p, path: p }];
+  }
+
+  // Tilde-prefixed path (e.g. ~/workspace/config)
+  if (p === "~" || p.startsWith("~/")) {
+    const parts = p.slice(1).split("/").filter(Boolean);
+    const segs: CrumbSeg[] = [{ label: "~", path: "~" }];
+    let acc = "~";
+    for (const part of parts) {
+      acc = `${acc}/${part}`;
+      segs.push({ label: part, path: acc });
+    }
+    return segs;
+  }
+
+  // POSIX absolute path (e.g. /home/erc2500/workspace)
+  const parts = p.split("/").filter(Boolean);
+  const segs: CrumbSeg[] = [{ label: "/", path: "/" }];
+  let acc = "";
+  for (const part of parts) {
+    acc = `${acc}/${part}`;
+    segs.push({ label: part, path: acc });
+  }
+  return segs;
+}
+
+export function filterPaneEntries(
+  entries: FileEntry[],
+  showHidden: boolean,
+  filter: string,
+): FileEntry[] {
+  const q = filter.trim().toLowerCase();
+  return entries.filter((e) => {
+    if (!showHidden && e.name.startsWith(".")) return false;
+    if (q && !e.name.toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
+export function clampContextMenuPosition(
+  clientX: number,
+  clientY: number,
+  hasEntry: boolean,
+  viewportW: number,
+  viewportH: number,
+): { x: number; y: number } {
+  const menuW = 212;
+  const menuH = hasEntry ? 280 : 156;
+  return {
+    x: Math.max(8, Math.min(clientX, viewportW - menuW - 8)),
+    y: Math.max(8, Math.min(clientY, viewportH - menuH - 8)),
+  };
+}
+
+export function normalizeDirPath(path: string): string {
+  const unified = path.trim().replace(/\\/g, "/");
+  if (unified === "/") return "/";
+  return unified.replace(/\/+$/, "");
+}
+
+export function extractPathBasename(path: string): string {
+  const norm = normalizeDirPath(path);
+  const idx = norm.lastIndexOf("/");
+  return idx >= 0 ? norm.slice(idx + 1) : norm;
+}
+
+export function detectSelfTransferIssue(
+  fromEndpointKey: string,
+  fromDir: string,
+  toEndpointKey: string,
+  targetDir: string,
+  srcPaths: string[],
+): { kind: "same-dir" | "into-self"; names: string[] } | null {
+  if (fromEndpointKey !== toEndpointKey) return null;
+  const normFrom = normalizeDirPath(fromDir);
+  const normTarget = normalizeDirPath(targetDir);
+  if (normFrom && normFrom === normTarget) {
+    return {
+      kind: "same-dir",
+      names: srcPaths.map(extractPathBasename),
+    };
+  }
+  const intoSelf: string[] = [];
+  for (const p of srcPaths) {
+    const normSrc = normalizeDirPath(p);
+    if (!normSrc) continue;
+    if (normTarget === normSrc || normTarget.startsWith(`${normSrc}/`)) {
+      intoSelf.push(extractPathBasename(p));
+    }
+  }
+  if (intoSelf.length > 0) {
+    return { kind: "into-self", names: intoSelf };
+  }
+  return null;
+}
+
+export function partitionInFlightConflicts(
+  transfers: TransferJob[],
+  toEndpointKey: string,
+  toLabel: string,
+  targetDir: string,
+  srcPaths: string[],
+): { activeNames: string[]; remainingPaths: string[] } {
+  const normTarget = normalizeDirPath(targetDir);
+  const activeSet = new Set<string>();
+  for (const job of transfers) {
+    if (job.state !== "queued" && job.state !== "running") continue;
+    const sameEndpoint = job.dstEndpointKey
+      ? job.dstEndpointKey === toEndpointKey
+      : job.dstLabel === toLabel;
+    if (!sameEndpoint) continue;
+    if (job.dstDir && normalizeDirPath(job.dstDir) !== normTarget) continue;
+    if (job.itemNames && job.itemNames.length > 0) {
+      for (const n of job.itemNames) activeSet.add(n);
+    } else if (job.label) {
+      activeSet.add(job.label);
+    }
+  }
+
+  const activeNames: string[] = [];
+  const remainingPaths: string[] = [];
+  for (const p of srcPaths) {
+    const name = extractPathBasename(p);
+    if (activeSet.has(name)) {
+      activeNames.push(name);
+    } else {
+      remainingPaths.push(p);
+    }
+  }
+  return { activeNames, remainingPaths };
+}
+
+export function partitionExistingConflicts(
+  srcEntries: FileEntry[],
+  dstEntries: FileEntry[],
+  srcPaths: string[],
+): { conflicts: TransferConflictItem[]; nonConflictPaths: string[] } {
+  const srcByPath = new Map(srcEntries.map((e) => [e.path, e]));
+  const dstByName = new Map(dstEntries.map((e) => [e.name, e]));
+  const conflicts: TransferConflictItem[] = [];
+  const nonConflictPaths: string[] = [];
+
+  for (const p of srcPaths) {
+    const name = extractPathBasename(p);
+    const dst = dstByName.get(name);
+    if (!dst) {
+      nonConflictPaths.push(p);
+      continue;
+    }
+    const src = srcByPath.get(p);
+    const srcIsDir = Boolean(src?.isDir);
+    const dstIsDir = dst.isDir;
+    const srcSize = src && !src.isDir ? src.size : null;
+    const dstSize = !dst.isDir ? dst.size : null;
+    const contentCheck: ConflictContentCheck | undefined =
+      !srcIsDir && !dstIsDir && srcSize !== null && dstSize !== null
+        ? srcSize === dstSize
+          ? "pending"
+          : "diff"
+        : undefined;
+    conflicts.push({
+      path: p,
+      dstPath: dst.path,
+      name,
+      srcIsDir,
+      dstIsDir,
+      srcSize,
+      dstSize,
+      srcMtime: src?.mtime ?? null,
+      dstMtime: dst.mtime ?? null,
+      contentCheck,
+    });
+  }
+  return { conflicts, nonConflictPaths };
+}

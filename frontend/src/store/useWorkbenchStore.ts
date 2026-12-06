@@ -1,0 +1,262 @@
+import { create } from "zustand";
+import { clientStorage } from "../core/clientStorage";
+import { pickInitialBootDeviceId } from "../core/deviceAccent";
+import { api, extractErrorMessage, isTauriRuntime, subscribeCoreEvents } from "../core/ipc";
+import { applyRenderMode } from "../core/renderMode";
+import { dispatchTerminalData, dispatchTerminalExit } from "../core/terminalBus";
+import { applyWindowAppearance } from "../core/themes";
+import type { DeviceRuntimeSnapshot, LogChunkEvent } from "../core/types";
+import { isCompanionBoard, resolveDockHostId } from "../features/chrome/boardTopology";
+import { createDeviceSlice } from "./slices/deviceSlice";
+import { createLogSlice } from "./slices/logSlice";
+import { createTerminalSlice } from "./slices/terminalSlice";
+import { createTransferSlice } from "./slices/transferSlice";
+import { createUiSlice } from "./slices/uiSlice";
+import {
+  DEFAULT_PREFS,
+  getBootAutoDeviceId,
+  setBootAutoDeviceId,
+  type WorkbenchState,
+} from "./types";
+
+export {
+  makeLogKey,
+  type DayWorkspace,
+  type DeviceModalState,
+  type DeviceTermWorkspace,
+  type DeviceWorkspace,
+  type DragPayload,
+  type EditorTarget,
+  type LogBuffer,
+  type LogPaneState,
+  type LogTabMeta,
+  type LogTabViewState,
+  type TermTab,
+  type ToastItem,
+  type WorkbenchLayout,
+  type WorkbenchState,
+} from "./types";
+
+export const useWorkbenchStore = create<WorkbenchState>()((...a) => {
+  const [set, get] = a;
+  return {
+    ...createDeviceSlice(...a),
+    ...createLogSlice(...a),
+    ...createTerminalSlice(...a),
+    ...createTransferSlice(...a),
+    ...createUiSlice(...a),
+
+    init: async () => {
+      const tauri = isTauriRuntime();
+      if (!tauri) {
+        applyWindowAppearance(DEFAULT_PREFS, get().monoFont, get().logFontWeight);
+        set({ booted: true, tauriMode: false });
+        return () => {};
+      }
+
+      // Coalesce high-frequency LogChunkEvent bursts per streamId within ~50ms
+      // so roaring ROS/edge logs never thrash React or repeatedly clone large line arrays.
+      const pendingChunks = new Map<string, LogChunkEvent>();
+      let chunkFlushTimer: number | null = null;
+      const flushPendingChunks = () => {
+        chunkFlushTimer = null;
+        if (pendingChunks.size === 0) return;
+        const batch = Array.from(pendingChunks.values());
+        pendingChunks.clear();
+        get().handleLogChunkBatch(batch);
+      };
+
+      const unlisten = await subscribeCoreEvents({
+        onRuntime: (snap) => {
+          const prev = get().runtimes[snap.deviceId];
+          set((s) => ({
+            runtimes: { ...s.runtimes, [snap.deviceId]: snap },
+          }));
+          if (snap.phase.phase === "active" && prev?.phase.phase !== "active") {
+            // Record into "最近" once a real connection succeeds (skip silent initial boot focus)
+            if (snap.deviceId !== getBootAutoDeviceId()) {
+              get().recordRecentDevice(snap.deviceId);
+            }
+            // When active device connects/reconnects, sync its log tree & flat explorer cleanly
+            if (get().activeDeviceId === snap.deviceId) {
+              const ws = get().workspaces[snap.deviceId];
+              const dev = get().devices.find((d) => d.id === snap.deviceId);
+              const hasStream = Object.values(get().activeLogStreams).some(
+                (st) => st.deviceId === snap.deviceId,
+              );
+              if (!ws?.logTreeLoading) {
+                void get().refreshLogTree(snap.deviceId);
+              }
+              if (
+                ws &&
+                !ws.explorerDirLoading &&
+                (ws.explorerEntries.length === 0 || (snap.catchingUp && !hasStream))
+              ) {
+                const dirTarget =
+                  ws.explorerDirPath || ws.logRootPath || dev?.logRoot || dev?.defaultDir || "~";
+                void get().browseExplorerDir(snap.deviceId, dirTarget);
+              }
+              // If any active visible tab was compacted/evicted while offline, silently restore full tail & live stream now that device is Active!
+              const activeDay = ws?.days[ws.activeDate];
+              if (activeDay) {
+                for (const p of activeDay.panes) {
+                  const activeTab = p.tabs.find((t) => t.key === p.activeKey);
+                  if (activeTab && activeTab.deviceId === snap.deviceId) {
+                    const buf = get().logBuffers[activeTab.key];
+                    if (!buf || buf.compacted || (!activeTab.isGz && !get().activeLogStreams[activeTab.key])) {
+                      void get().openLogTab(activeTab, { ownerDeviceId: snap.deviceId });
+                    }
+                  }
+                }
+              }
+            }
+          }
+          // Refresh warm pool stats only when a device changes lifecycle phase (skip RTT-only ticks)
+          if (prev?.phase.phase !== snap.phase.phase) {
+            void api
+              .poolStats()
+              .then((poolStats) => set({ poolStats }))
+              .catch(() => {});
+          }
+        },
+        onLogChunk: (chunk) => {
+          const existing = pendingChunks.get(chunk.streamId);
+          if (!existing || chunk.reset || chunk.connEpoch > existing.connEpoch) {
+            pendingChunks.set(chunk.streamId, { ...chunk, lines: [...chunk.lines] });
+          } else if (chunk.connEpoch === existing.connEpoch) {
+            existing.lines.push(...chunk.lines);
+            existing.byteOffset = chunk.byteOffset;
+            existing.totalBytes = chunk.totalBytes;
+            existing.backfilled = existing.backfilled || chunk.backfilled;
+          }
+          if (chunkFlushTimer === null) {
+            chunkFlushTimer = window.setTimeout(flushPendingChunks, 100);
+          }
+        },
+        onTerminalData: (ev) => {
+          dispatchTerminalData(ev.sessionId, ev.dataB64, ev.seq);
+        },
+        onTerminalExit: (ev) => {
+          dispatchTerminalExit(ev.sessionId, ev.reason, Boolean(ev.recoverable));
+        },
+        onTransfer: (job) => {
+          get().upsertTransferJob(job);
+        },
+        onMqttActiveDevices: (deviceIds) => {
+          set({ mqttActiveDeviceIds: deviceIds });
+        },
+        onBrowserTunnelsChanged: (count) => {
+          set({ browserTunnelCount: count });
+        },
+      });
+
+      try {
+        const boot = await api.bootstrap();
+        const rtMap: Record<string, DeviceRuntimeSnapshot> = {};
+        for (const r of boot.runtimes) rtMap[r.deviceId] = r;
+
+        applyRenderMode(boot.softwareRenderer);
+        applyWindowAppearance(boot.preferences, get().monoFont, get().logFontWeight);
+
+        const dockEligible = boot.devices.filter((d) => !isCompanionBoard(d, boot.devices));
+        const lastActiveId = clientStorage.getLastActiveDeviceId();
+        const firstDevId = pickInitialBootDeviceId(boot.devices, {
+          dockEligible,
+          lastActiveDeviceId: lastActiveId,
+          lastActiveHostId: resolveDockHostId(lastActiveId, boot.devices),
+          dockTabOrder: get().dockTabOrder,
+          legacyPinnedOrder: clientStorage.getDockPinnedOrder(),
+          legacyRecentSlots: clientStorage.getDockRecentOrder(),
+          recentMru: get().recentDeviceIds,
+        });
+        const firstDev = firstDevId
+          ? boot.devices.find((d) => d.id === firstDevId) || null
+          : null;
+        set({
+          booted: true,
+          tauriMode: true,
+          appVersion: boot.appVersion,
+          platform: boot.platform,
+          dataDir: boot.dataDir || "",
+          logDir: boot.logDir || "",
+          renderMode: boot.renderMode || "",
+          groups: boot.groups,
+          devices: boot.devices,
+          bookmarks: boot.bookmarks,
+          webShortcuts: boot.webShortcuts ?? [],
+          snippets: boot.snippets,
+          highlightRules: boot.highlightRules,
+          prefs: boot.preferences,
+          transfers: boot.transfers,
+          runtimes: rtMap,
+          poolStats: boot.poolStats,
+          layout: {
+            ...get().layout,
+            dockPos: boot.preferences.termDefaultDock === "right" ? "right" : "bottom",
+          },
+        });
+
+        if (boot.legacyImport && !boot.legacyImport.skipped && boot.legacyImport.importedDevices > 0) {
+          get().toast("已自动迁移旧版设备", boot.legacyImport.message, "ok");
+        }
+
+        // One-time silent migration of legacy localStorage web shortcuts into SQLite
+        const legacyWebShortcuts = clientStorage.getWebShortcuts();
+        if (legacyWebShortcuts.length > 0) {
+          void (async () => {
+            try {
+              const existing = get().webShortcuts;
+              for (const sc of legacyWebShortcuts) {
+                const dup = existing.some(
+                  (e) =>
+                    e.deviceId === null &&
+                    e.scheme === sc.scheme &&
+                    e.host === sc.host &&
+                    e.port === sc.port &&
+                    e.path === sc.path,
+                );
+                if (!dup && sc.port >= 1 && sc.port <= 65535) {
+                  await get().upsertWebShortcut({
+                    deviceId: null,
+                    label: sc.label || `${sc.host}:${sc.port}`,
+                    scheme: sc.scheme,
+                    host: sc.host,
+                    port: sc.port,
+                    path: sc.path,
+                  });
+                }
+              }
+              clientStorage.setWebShortcuts([]);
+            } catch {
+              // Keep legacy entries if migration fails so nothing is lost
+            }
+          })();
+        }
+
+        if (firstDev) {
+          setBootAutoDeviceId(firstDev.id);
+          await get().selectDevice(firstDev.id, { fromBoot: true });
+        }
+      } catch (err) {
+        applyWindowAppearance(DEFAULT_PREFS, get().monoFont, get().logFontWeight);
+        set({ booted: true });
+        get().toast("初始化失败", extractErrorMessage(err), "warn");
+      }
+
+      // Periodic lightweight sweeper: frees stale/offline/yesterday background log buffers & streams
+      const sweepTimer = window.setInterval(() => {
+        get().evictInactiveLogBuffers();
+      }, 120_000);
+
+      return () => {
+        window.clearInterval(sweepTimer);
+        if (chunkFlushTimer !== null) {
+          window.clearTimeout(chunkFlushTimer);
+          chunkFlushTimer = null;
+        }
+        pendingChunks.clear();
+        unlisten();
+      };
+    },
+  };
+});

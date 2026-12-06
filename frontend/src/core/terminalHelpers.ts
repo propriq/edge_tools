@@ -1,0 +1,248 @@
+import type { TermPaneLeaf } from "./splitTree";
+import type { DeviceLifecyclePhase, DeviceRuntimeSnapshot } from "./types";
+
+export type TerminalDisconnectKind = "none" | "recoverable" | "exited";
+
+export interface TerminalSearchMatch {
+  row: number;
+  col: number;
+  length: number;
+}
+
+export interface TerminalBufferLike {
+  readonly length: number;
+  getLine(y: number): { translateToString(trimRight?: boolean): string } | undefined;
+}
+
+export function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const raw = nav.userAgentData?.platform || navigator.platform || navigator.userAgent || "";
+  return /mac|darwin|iphone|ipad/i.test(raw);
+}
+
+/**
+ * Checks whether the event uses the primary app-level shortcut modifier:
+ * - macOS: Cmd (`metaKey`) ONLY — never steals `Ctrl+*` from Vim/bash/tmux!
+ * - Windows/Linux: Ctrl (`ctrlKey`)
+ */
+export function isAppPrimaryModifier(
+  e: Pick<KeyboardEvent, "metaKey" | "ctrlKey">,
+  mac = isMacPlatform(),
+): boolean {
+  return mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+}
+
+/**
+ * Returns true when focus/event target is inside an xterm terminal pane.
+ */
+export function isTerminalEventTarget(target: EventTarget | null): boolean {
+  if (!target || typeof (target as Element).closest !== "function") return false;
+  const el = target as Element;
+  return Boolean(
+    el.classList?.contains("xterm-helper-textarea") ||
+      el.closest(".xterm-host, .xterm, .tpane"),
+  );
+}
+
+/**
+ * Case-insensitive scan over xterm's active buffer lines (scrollback + viewport).
+ * Caps matches to keep huge scrollbacks snappy.
+ */
+export function searchTerminalBuffer(
+  buffer: TerminalBufferLike,
+  rawQuery: string,
+  maxMatches = 2000,
+): TerminalSearchMatch[] {
+  const query = rawQuery.toLowerCase();
+  if (!query) return [];
+  const qLen = query.length;
+  const matches: TerminalSearchMatch[] = [];
+  for (let row = 0; row < buffer.length; row++) {
+    const line = buffer.getLine(row);
+    if (!line) continue;
+    const text = line.translateToString(true);
+    if (!text) continue;
+    const lower = text.toLowerCase();
+    let idx = 0;
+    while (idx <= lower.length - qLen) {
+      const found = lower.indexOf(query, idx);
+      if (found === -1) break;
+      matches.push({ row, col: found, length: qLen });
+      if (matches.length >= maxMatches) return matches;
+      idx = found + Math.max(1, qLen);
+    }
+  }
+  return matches;
+}
+
+/**
+ * Honest terminal tab status dot:
+ * - `ok`: at least one live attached PTY session (and not reconnecting)
+ * - `reconn`: connecting / reconnecting
+ * - `err`: no live session and device is offline/degraded
+ * - `idle`: otherwise (e.g. cold/exited)
+ */
+export function resolveTermTabDotClass(
+  leaves: TermPaneLeaf[],
+  runtimes: Record<string, DeviceRuntimeSnapshot>,
+): "ok" | "reconn" | "err" | "idle" {
+  if (leaves.length === 0) return "idle";
+  let hasLiveSession = false;
+  let anyReconnecting = false;
+  let anyOffline = false;
+  for (const leaf of leaves) {
+    const phase = runtimes[leaf.deviceId]?.phase.phase;
+    if (leaf.sessionId) {
+      hasLiveSession = true;
+    }
+    if (phase === "connecting" || phase === "reconnecting") {
+      anyReconnecting = true;
+    } else if (phase === "offline") {
+      anyOffline = true;
+    }
+  }
+  if (anyReconnecting) return "reconn";
+  if (hasLiveSession) return "ok";
+  if (anyOffline) return "err";
+  return "idle";
+}
+
+export function isDeviceRuntimeReady(
+  phase: DeviceLifecyclePhase["phase"] | undefined,
+): boolean {
+  return phase === "active" || phase === "warmIdle";
+}
+
+export function isDeviceRuntimeReconnecting(
+  phase: DeviceLifecyclePhase["phase"] | undefined,
+): boolean {
+  return phase === "connecting" || phase === "reconnecting";
+}
+
+/**
+ * Decides whether a disconnected terminal pane should automatically reopen
+ * once its target device runtime becomes ready again.
+ *
+ * - Never auto-reopens local PTYs or intentional shell exits (`exited`).
+ * - Never auto-reopens while a live session is still attached.
+ * - If the pane failed/dropped while the device was NOT ready (`failedReadyEpoch === null`),
+ *   any ready state with a healthy transport recovers it (even on the same connEpoch).
+ * - If the pane dropped from or failed on a ready epoch `E`, waits until the runtime
+ *   moves to a different epoch (`deviceEpoch !== E`) to prevent tight retry loops.
+ */
+export function shouldAutoReopenTerminal(params: {
+  sessionId: string | null;
+  disconnectKind: TerminalDisconnectKind;
+  devicePhase: DeviceLifecyclePhase["phase"] | undefined;
+  deviceHasTransport: boolean;
+  deviceEpoch: number;
+  failedReadyEpoch: number | null;
+  isLocalDevice: boolean;
+}): boolean {
+  if (params.isLocalDevice) return false;
+  if (params.sessionId !== null) return false;
+  if (params.disconnectKind !== "recoverable") return false;
+  if (!isDeviceRuntimeReady(params.devicePhase) || !params.deviceHasTransport) {
+    return false;
+  }
+  return (
+    params.failedReadyEpoch === null ||
+    params.deviceEpoch !== params.failedReadyEpoch
+  );
+}
+
+/**
+ * Formats platform-aware shortcut label for tooltips (macOS ⌘ vs Win/Linux Ctrl).
+ */
+export function formatShortcutHint(macCombo: string, otherCombo: string, mac = isMacPlatform()): string {
+  return mac ? macCombo : otherCombo;
+}
+
+export type TerminalShortcutAction =
+  | "copy"
+  | "paste-native"
+  | "paste-async"
+  | "select-all"
+  | "search"
+  | "clear"
+  | "bubble-app"
+  | "pty";
+
+export interface TerminalKeyEventLike {
+  key: string;
+  code?: string;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  metaKey: boolean;
+}
+
+/**
+ * Classifies a keyboard event inside an xterm pane into an explicit action.
+ *
+ * Matches both `ev.key` and physical `ev.code` so Linux IME (IBus/Fcitx5) or
+ * non-Latin keyboard layouts reporting `key === "Process"` never break
+ * Ctrl+Shift+V / Ctrl+Shift+C / Shift+Insert.
+ *
+ * Hard invariant: ALL single-Ctrl combinations (Ctrl+C, Ctrl+V, Ctrl+F, Ctrl+D, ...)
+ * pass straight to the remote PTY so Vim/bash/tmux shortcuts stay intact.
+ */
+export function classifyTerminalShortcut(
+  ev: TerminalKeyEventLike,
+  mac = isMacPlatform(),
+): TerminalShortcutAction {
+  const key = ev.key.toLowerCase();
+  const code = ev.code || "";
+  const isKey = (letter: string, keyCode: string) => key === letter || code === keyCode;
+  const isInsert = key === "insert" || code === "Insert";
+
+  if (mac) {
+    if (ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      if (!ev.shiftKey && isKey("c", "KeyC")) return "copy";
+      if (!ev.shiftKey && isKey("v", "KeyV")) return "paste-native";
+      if (!ev.shiftKey && isKey("a", "KeyA")) return "select-all";
+      if (!ev.shiftKey && isKey("f", "KeyF")) return "search";
+      if (ev.shiftKey && isKey("k", "KeyK")) return "clear";
+      if (
+        isKey("k", "KeyK") ||
+        isKey("b", "KeyB") ||
+        key === "\\" ||
+        code === "Backslash" ||
+        key === "`" ||
+        code === "Backquote" ||
+        key === "," ||
+        code === "Comma" ||
+        isKey("t", "KeyT") ||
+        isKey("d", "KeyD")
+      ) {
+        return "bubble-app";
+      }
+    }
+    return "pty";
+  }
+
+  // Windows / Linux
+  if (ev.ctrlKey && ev.shiftKey && !ev.metaKey && !ev.altKey) {
+    if (isKey("c", "KeyC")) return "copy";
+    if (isKey("v", "KeyV")) return "paste-async";
+    if (isKey("f", "KeyF")) return "search";
+    if (isKey("k", "KeyK")) return "clear";
+    if (isKey("d", "KeyD")) return "bubble-app";
+  }
+  if (!ev.ctrlKey && ev.shiftKey && !ev.metaKey && !ev.altKey && isInsert) {
+    return "paste-async";
+  }
+  if (ev.ctrlKey && !ev.shiftKey && !ev.metaKey && !ev.altKey && isInsert) {
+    return "copy";
+  }
+  if (ev.ctrlKey && !ev.metaKey && !ev.shiftKey) {
+    if (!ev.altKey && (key === "`" || code === "Backquote" || key === "," || code === "Comma")) {
+      return "bubble-app";
+    }
+    if (ev.altKey && isKey("d", "KeyD")) {
+      return "bubble-app";
+    }
+  }
+  return "pty";
+}

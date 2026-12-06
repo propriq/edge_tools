@@ -1,0 +1,608 @@
+/* =====================================================================
+   Edge Tools · Devices (DeviceModal, JumpHostPicker, DeviceSelect)
+   ===================================================================== */
+
+/* DeviceModal collapsible Advanced section */
+.adv-box {
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--bg-panel);
+  overflow: hidden;
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+.adv-box.is-open {
+  border-color: var(--line-strong);
+}
+.adv-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--fg);
+}
+.adv-toggle:hover {
+  background: var(--bg-hover);
+}
+.adv-toggle b {
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.adv-summary {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.adv-chev {
+  color: var(--fg-3);
+  flex-shrink: 0;
+  transition: transform var(--dur-base) var(--ease-out);
+}
+.adv-box.is-open .adv-chev {
+  transform: rotate(180deg);
+}
+.adv-content {
+  padding: 4px 12px 12px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Subtle inline jump-host indicator beside IP */
+.dv-ip-tag {
+  font-size: 10.5px;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+
+/* Pointer-event drag-to-reorder & zero blue text selection */
+body.is-dragging-dv,
+body.is-dragging-dv * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  cursor: grabbing !important;
+}
+.dv.is-dragging {
+  opacity: 0.35;
+}
+.dv.is-insert-before::after,
+.dv.is-insert-after::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  pointer-events: none;
+  z-index: 6;
+}
+.dv.is-insert-before::after { top: -2px; }
+.dv.is-insert-after::after { bottom: -2px; }
+
+.dv-drag-ghost {
+  position: fixed;
+  z-index: 999;
+  pointer-events: none;
+  padding: 6px 11px;
+  border-radius: 9px;
+  background: var(--bg-surface);
+  border: 1.5px solid var(--accent);
+  box-shadow: var(--shadow-2);
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  animation: silkyPopoverDown 120ms var(--ease-out) both;
+}
+
+/* Refined 40x40 Rail Mode tiles supporting 1-line & 2-line badges (CJK + Latin + numbers) */
+.dv-av-top {
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 600;
+  color: var(--fg-3);
+  letter-spacing: -0.02em;
+  max-width: 36px;
+  overflow: hidden;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+.dv-av-main {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 650;
+  max-width: 36px;
+  overflow: hidden;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+.dv-avatar.is-two-line .dv-av-main {
+  font-size: 11px;
+}
+.dv-av-main.is-sm {
+  font-size: 10px;
+}
+.devices.is-rail .dv.is-active .dv-av-top {
+  color: var(--accent);
+  opacity: 0.8;
+}
+
+/* Crisp instant hover tooltip for collapsed rail tiles */
+.rail-tip {
+  position: fixed;
+  z-index: 95;
+  transform: translateY(-50%);
+  pointer-events: none;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  white-space: nowrap;
+  animation: silkyFade 120ms var(--ease-out) both;
+}
+.rail-tip b {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.rail-tip span {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-2);
+}
+
+/* Smart searchable JumpHostPicker */
+.jump-trigger {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-inset);
+  color: var(--fg);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--dur-fast) var(--ease-out),
+    background var(--dur-fast) var(--ease-out);
+}
+.jump-trigger:hover,
+.jump-trigger.is-open {
+  background: var(--bg-hover);
+  border-color: var(--accent-line);
+}
+.jump-trigger.is-compact {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  font-size: 11px;
+}
+.dev-sel-trigger.is-compact {
+  height: 27px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 560;
+  max-width: 210px;
+}
+.jump-open-btn {
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px 8px 3px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  background: transparent;
+  color: var(--fg-3);
+  font-size: 11.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+}
+.jump-open-btn:hover {
+  color: var(--accent);
+}
+.jump-trigger-text {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+}
+.jump-trigger-text > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.jump-trigger-ip {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-3);
+  flex-shrink: 0;
+}
+.jump-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  margin-bottom: 4px;
+  border-radius: 7px;
+  background: var(--bg-inset);
+  color: var(--fg-3);
+}
+.jump-search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12px;
+  outline: none;
+}
+.jump-list {
+  max-height: 230px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.jump-sec-h {
+  padding: 6px 8px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--fg-3);
+}
+.jump-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.jump-more-btn {
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px dashed var(--line-strong);
+  background: transparent;
+  color: var(--fg-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  text-align: center;
+  transition: background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+.jump-more-btn:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+/* Multi-route list & inline editor inside DeviceModal */
+.route-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.route-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-surface);
+}
+.route-row.is-active {
+  border-color: var(--line-strong);
+  background: var(--bg-inset);
+}
+.route-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.route-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+}
+.route-cur-tag {
+  font-size: 10px;
+  padding: 0 5px;
+  line-height: 16px;
+  border-radius: 4px;
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-weight: 600;
+}
+.route-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--fg-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.route-sub code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-2);
+}
+.route-ops {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.route-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-surface);
+}
+.route-form-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+}
+.route-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--fg-2);
+  cursor: pointer;
+}
+
+/* Reusable live multi-hop topology preview strip inside DeviceModal */
+.form-host-port {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 78px;
+  gap: 7px;
+}
+.field-hint {
+  font-size: 10.5px;
+  color: var(--fg-3);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dm-comp-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+}
+.dm-comp-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.dm-comp-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 620;
+  color: var(--accent);
+}
+.dm-comp-sub {
+  font-size: 11px;
+  color: var(--fg-2);
+  line-height: 1.4;
+}
+.dm-detach-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--warn-soft);
+  border: 1px solid var(--line-strong);
+  font-size: 11.5px;
+  color: var(--fg);
+}
+.dm-locked-field {
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px dashed var(--line-strong);
+  background: var(--bg-panel);
+  color: var(--fg-2);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+}
+.dm-locked-field > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dm-locked-field .ic {
+  color: var(--fg-3);
+  flex-shrink: 0;
+}
+.dm-chain.is-companion .dm-chain-badge {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.dm-chain {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--line);
+}
+.dm-chain-track {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.dm-chain-track::-webkit-scrollbar {
+  display: none;
+}
+.dm-chain-origin {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6.5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line);
+  color: var(--fg-2);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.dm-chain-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.dm-chain-wire {
+  width: 14px;
+  height: 1.5px;
+  position: relative;
+  flex-shrink: 0;
+  background: repeating-linear-gradient(90deg, var(--line-strong) 0 3px, transparent 3px 6px);
+}
+.dm-chain-wire::after {
+  content: "";
+  position: absolute;
+  right: 0;
+  top: -2px;
+  width: 5px;
+  height: 5px;
+  border-top: 1.3px solid var(--fg-3);
+  border-right: 1.3px solid var(--fg-3);
+  transform: rotate(45deg);
+}
+.dm-chain-hop {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px 0 7px;
+  border-radius: 6.5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line-strong);
+  color: var(--fg-2);
+  font-size: 11px;
+  font-weight: 550;
+  max-width: 120px;
+}
+.dm-chain-hop.is-parent {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+.dm-chain-hop-txt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dm-chain-clr {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: currentColor;
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+.dm-chain-clr:hover {
+  opacity: 1;
+  background: var(--bg-hover);
+}
+.dm-chain-dst {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6.5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-1);
+  font-size: 11px;
+  color: var(--fg);
+  font-weight: 600;
+  max-width: 190px;
+}
+.dm-chain-dst-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dm-chain-dst-ip {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 450;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+.dm-chain-badge {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--fg-3);
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line);
+  white-space: nowrap;
+  flex-shrink: 0;
+}

@@ -1,0 +1,140 @@
+name: Sync Release to Gitee
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing GitHub Release tag to mirror to Gitee (e.g. v0.2.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gitee-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  sync-gitee:
+    name: Mirror GitHub Release to Gitee
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Download GitHub Release assets and notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          gh release download "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --dir release
+          gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' > release-notes.md
+          ls -lh release/
+
+      - name: Create or reuse Gitee release
+        id: gitee-release
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: propriq
+          GITEE_REPO: edge_tools
+          TAG_NAME: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          test -n "$GITEE_TOKEN"
+          PRERELEASE="false"
+          if [[ "$TAG_NAME" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          api="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}"
+          response="$RUNNER_TEMP/gitee-release.json"
+          status=$(curl --silent --show-error \
+            --header "Authorization: Bearer ${GITEE_TOKEN}" \
+            --output "$response" \
+            --write-out '%{http_code}' \
+            "${api}/releases/tags/${TAG_NAME}")
+
+          create_release=false
+          if [ "$status" = "404" ]; then
+            create_release=true
+          elif [ "$status" = "200" ]; then
+            if ! jq --exit-status ".id" "$response" >/dev/null; then
+              create_release=true
+            fi
+          fi
+
+          if [ "$create_release" = "true" ]; then
+            status=$(curl --silent --show-error \
+              --request POST \
+              --header "Authorization: Bearer ${GITEE_TOKEN}" \
+              --data-urlencode "tag_name=${TAG_NAME}" \
+              --data-urlencode "target_commitish=master" \
+              --data-urlencode "name=Edge Tools ${TAG_NAME}" \
+              --data-urlencode "body=$(cat release-notes.md)" \
+              --data-urlencode "prerelease=${PRERELEASE}" \
+              --output "$response" \
+              --write-out '%{http_code}' \
+              "${api}/releases")
+          fi
+
+          case "$status" in
+            2??) ;;
+            *) cat "$response"; exit 1 ;;
+          esac
+
+          release_id=$(jq --exit-status --raw-output '.id' "$response")
+          echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
+          echo "release_url=https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/tag/${TAG_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload missing packages to Gitee
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: propriq
+          GITEE_REPO: edge_tools
+          RELEASE_ID: ${{ steps.gitee-release.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          api="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}"
+          assets="$RUNNER_TEMP/gitee-assets.json"
+
+          curl --fail --silent --show-error \
+            --header "Authorization: Bearer ${GITEE_TOKEN}" \
+            --output "$assets" \
+            "${api}/releases/${RELEASE_ID}/attach_files"
+
+          pids=()
+          while IFS= read -r -d '' file; do
+            name=$(basename "$file")
+            if jq --exit-status --arg name "$name" '.[] | select(.name == $name)' "$assets" >/dev/null; then
+              echo "Already uploaded: $name"
+              continue
+            fi
+
+            (
+              echo "Uploading: $name"
+              curl --fail --silent --show-error \
+                --retry 4 \
+                --retry-all-errors \
+                --connect-timeout 30 \
+                --max-time 3600 \
+                --header "Authorization: Bearer ${GITEE_TOKEN}" \
+                --form "file=@${file}" \
+                "${api}/releases/${RELEASE_ID}/attach_files" >/dev/null
+              echo "Finished: $name"
+            ) &
+            pids+=($!)
+          done < <(find release -type f -print0)
+
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "One or more uploads failed."
+            exit 1
+          fi
+
+      - name: Show Gitee download page
+        run: echo "${{ steps.gitee-release.outputs.release_url }}"

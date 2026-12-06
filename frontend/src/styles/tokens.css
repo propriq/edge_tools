@@ -1,0 +1,154 @@
+/* =====================================================================
+   Edge Tools v2 · Base Structural Tokens & Fallback Palette
+   UI themes and Terminal color schemes are registered & injected via core/themes.ts
+   ===================================================================== */
+
+:root {
+  color-scheme: light;
+
+  --bg: #f3f2ef;
+  --bg-side: #ecebe7;
+  --bg-panel: #f7f6f3;
+  --bg-surface: #ffffff;
+  --bg-muted: #efeee9;
+  --bg-hover: rgba(28, 30, 38, 0.055);
+
+  --line: rgba(28, 30, 38, 0.085);
+  --line-strong: rgba(28, 30, 38, 0.15);
+
+  --fg: #1c1e25;
+  --fg-2: #5a606e;
+  --fg-3: #8e94a2;
+
+  --accent: #3b6ff0;
+  --accent-hover: #2f61dc;
+  --accent-soft: rgba(59, 111, 240, 0.1);
+  --accent-line: rgba(59, 111, 240, 0.36);
+
+  --ok: #1e9a60;
+  --ok-soft: rgba(30, 154, 96, 0.12);
+  --warn: #c07812;
+  --warn-soft: rgba(192, 120, 18, 0.13);
+  --amber: #a87900;
+  --amber-soft: rgba(217, 165, 16, 0.16);
+  --err: #d3443f;
+  --err-soft: rgba(211, 68, 63, 0.1);
+  --teal: #11847b;
+  --teal-soft: rgba(17, 132, 123, 0.12);
+  --cyan: #0b7ea8;
+  --cyan-soft: rgba(11, 126, 168, 0.12);
+  --info: #2f6fd0;
+  --info-soft: rgba(47, 111, 208, 0.1);
+  --indigo: #4f46cc;
+  --indigo-soft: rgba(79, 70, 204, 0.11);
+  --purple: #7b52d6;
+  --purple-soft: rgba(123, 82, 214, 0.11);
+  --pink: #c43b7f;
+  --pink-soft: rgba(196, 59, 127, 0.11);
+  --q: rgba(255, 196, 0, 0.42);
+
+  /* Decoupled terminal tokens */
+  --term-bg: #f7f6f3;
+  --term-bar: #eeede8;
+  --term-fg: #1f232c;
+  --term-fg-2: #666d7c;
+  --term-border: rgba(28, 30, 38, 0.09);
+  --term-hover: rgba(28, 30, 38, 0.06);
+  --term-active: #ffffff;
+  --term-pill: rgba(28, 30, 38, 0.06);
+  --term-ok: #178652;
+  --term-warn: #b56c0d;
+  --term-accent: #2d60d4;
+  --term-placeholder: rgba(28, 30, 38, 0.32);
+
+  --shadow-1: 0 1px 2px rgba(20, 22, 30, 0.05);
+  --shadow-2: 0 8px 24px rgba(20, 22, 30, 0.09), 0 1px 3px rgba(20, 22, 30, 0.05);
+  --shadow-3: 0 16px 36px rgba(20, 22, 30, 0.16), 0 3px 10px rgba(20, 22, 30, 0.07);
+  --backdrop: rgba(24, 26, 32, 0.26);
+
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI",
+    "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, Menlo, "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", monospace;
+
+  --r-xs: 5px;
+  --r-sm: 7px;
+  --r: 9px;
+  --r-lg: 13px;
+
+  --w-explorer: 248px;
+  --h-titlebar: 52px;
+  --h-statusbar: 26px;
+
+  /* Coupled topbar capsule scale tokens (default preset; updated atomically via dockDensity) */
+  --dock-pill-h: 39px;
+  --dock-name-fs: 12.5px;
+  --dock-sub-fs: 11px;
+  --dock-flip-h: 14px;
+
+  /* Apple-inspired S1 adaptive capsule tokens — Light A: Recessed Satin x Ceramic Lift */
+  --dev-h: 215;
+  --titlebar-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.48) 0%, transparent 60%);
+  --dock-pin-bg: rgba(24, 27, 34, 0.050);
+  --dock-pin-shadow: inset 0 1px 1.8px rgba(24, 27, 34, 0.09),
+    inset 0 0 0 0.5px rgba(24, 27, 34, 0.055),
+    0 0.75px 0 rgba(255, 255, 255, 0.86);
+  --dock-pin-hover-shadow: inset 0 0.5px 1px rgba(24, 27, 34, 0.055),
+    inset 0 0 0 0.5px rgba(24, 27, 34, 0.07),
+    0 0.75px 0 rgba(255, 255, 255, 0.90);
+  --dock-open-ring: inset 0 0 0 1px rgba(24, 27, 34, 0.11);
+  --dock-pill-hover: rgba(24, 27, 34, 0.068);
+  --dock-active-bg: radial-gradient(120% 140% at 50% 0%, hsla(var(--dh, 215), 50%, 54%, 0.055), transparent 62%),
+    linear-gradient(180deg, #ffffff 0%, #fbfcfe 60%, #f1f4f9 100%);
+  --dock-active-shadow: inset 0 1px 0 #ffffff,
+    inset 0 -1px 0.5px rgba(15, 23, 42, 0.065),
+    inset 0.75px 0 0 rgba(255, 255, 255, 0.90),
+    inset -0.75px 0 0 rgba(255, 255, 255, 0.90),
+    0 0 0 0.75px rgba(15, 23, 42, 0.14),
+    0 1.5px 4px rgba(15, 23, 42, 0.085),
+    0 4px 10px rgba(15, 23, 42, 0.055);
+  --dock-sheen: linear-gradient(108deg, transparent 20%, rgba(255, 255, 255, 0.96) 50%, transparent 80%);
+  --dock-topo-fg: #0369a1;
+  --dock-topo-bg: rgba(2, 132, 199, 0.11);
+  --tab-active-shadow: 0 1px 2px rgba(20, 28, 48, 0.06), 0 0.5px 1px rgba(20, 28, 48, 0.04), inset 0 0.5px 0 #ffffff;
+  --grp-tray-bg: rgba(255, 255, 255, 0.72);
+  --grp-tray-line: rgba(20, 24, 36, 0.085);
+  --sheen-top: inset 0 0.5px 0 rgba(255, 255, 255, 0.85);
+  --hop-pill-bg: rgba(255, 255, 255, 0.74);
+
+  /* Motion tokens — unified silky deceleration curves */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.26, 1.12, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-base: 220ms;
+  --dur-slow: 320ms;
+}
+
+:root[data-theme-mode="dark"] {
+  --titlebar-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, transparent 55%);
+  --dock-pin-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.064) 0%, rgba(255, 255, 255, 0.024) 100%);
+  --dock-pin-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.14),
+    inset 0 -0.5px 0 rgba(0, 0, 0, 0.24),
+    0 0 0 0.75px rgba(0, 0, 0, 0.42),
+    0 1.5px 4px rgba(0, 0, 0, 0.22);
+  --dock-pin-hover-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.20),
+    0 0 0 0.75px rgba(0, 0, 0, 0.46),
+    0 2px 6px rgba(0, 0, 0, 0.24);
+  --dock-open-ring: inset 0 0 0 1px rgba(255, 255, 255, 0.095);
+  --dock-pill-hover: rgba(255, 255, 255, 0.088);
+  --dock-active-bg: radial-gradient(120% 145% at 50% 0%, hsla(var(--dh, 215), 58%, 74%, 0.13), transparent 58%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.085) 50%, rgba(255, 255, 255, 0.14) 100%);
+  --dock-active-shadow: inset 0 1px 0.6px rgba(255, 255, 255, 0.48),
+    inset 0 -0.75px 0.75px rgba(255, 255, 255, 0.17),
+    inset 0.75px 0 0.5px rgba(255, 255, 255, 0.13),
+    inset -0.75px 0 0.5px rgba(255, 255, 255, 0.13),
+    0 0 0 1px rgba(0, 0, 0, 0.54),
+    0 4px 14px rgba(0, 0, 0, 0.36);
+  --dock-sheen: linear-gradient(108deg, transparent 20%, rgba(255, 255, 255, 0.44) 50%, transparent 80%);
+  --dock-topo-fg: #7dd3fc;
+  --dock-topo-bg: rgba(56, 189, 248, 0.16);
+  --tab-active-shadow: 0 1px 4px rgba(0, 0, 0, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.16);
+  --grp-tray-bg: rgba(255, 255, 255, 0.036);
+  --grp-tray-line: rgba(255, 255, 255, 0.075);
+  --sheen-top: inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+  --hop-pill-bg: rgba(0, 0, 0, 0.24);
+}

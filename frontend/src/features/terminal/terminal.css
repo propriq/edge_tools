@@ -1,0 +1,568 @@
+/* =====================================================================
+   Edge Tools · Terminal (TerminalDrawer, SplitNodeView, XtermPane)
+   Minimalist flat surface: unified split layout + Peek auto-dismiss / Pin persistent
+   ===================================================================== */
+
+.splitter {
+  flex-shrink: 0;
+  position: relative;
+  background: var(--line-strong);
+  z-index: 32;
+  transition: opacity 160ms var(--ease-out), height 180ms var(--ease-out), width 180ms var(--ease-out);
+}
+.work-shell:not(.dock-right) > .splitter { height: 1px; cursor: row-resize; }
+.work-shell.dock-right > .splitter { width: 1px; cursor: col-resize; }
+.work-shell:not(.dock-right) > .splitter.is-closed { height: 0; opacity: 0; pointer-events: none; }
+.work-shell.dock-right > .splitter.is-closed { width: 0; opacity: 0; pointer-events: none; }
+.splitter::before {
+  content: "";
+  position: absolute;
+  inset: -1px 0;
+  background: transparent;
+  transition: background 120ms var(--ease-out);
+  pointer-events: none;
+}
+.work-shell.dock-right > .splitter::before { inset: 0 -1px; }
+.splitter::after { content: ""; position: absolute; inset: -2px 0 -6px 0; cursor: row-resize; }
+.work-shell.dock-right > .splitter::after { inset: 0 -6px 0 -2px; cursor: col-resize; }
+.splitter.is-closed::before,
+.splitter.is-closed::after { display: none; }
+.splitter:hover::before,
+body.resizing .splitter::before { background: var(--accent); }
+.splitter:hover { background: var(--accent); }
+body.resizing .dock,
+body.resizing .splitter { transition: none !important; }
+
+/* Dedicated slim edge summon strip (flex child, never overlaps log scrollbars or OS window edge) */
+.dock-edge-trigger {
+  position: relative;
+  flex-shrink: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-panel);
+  cursor: pointer;
+  user-select: none;
+  transition: background 140ms var(--ease-out);
+}
+.dock-edge-trigger:hover {
+  background: var(--bg-hover);
+}
+.dock-edge-trigger.is-bottom {
+  width: 100%;
+  height: 11px;
+  border-top: 1px solid var(--line);
+}
+.dock-edge-trigger.is-right {
+  width: 11px;
+  height: 100%;
+  border-left: 1px solid var(--line);
+}
+.dock-edge-bar {
+  display: block;
+  border-radius: 999px;
+  background: var(--fg-3);
+  opacity: 0.32;
+  transition: width 160ms var(--ease-out), height 160ms var(--ease-out),
+              opacity 160ms var(--ease-out), background 160ms var(--ease-out);
+}
+.dock-edge-trigger.is-bottom .dock-edge-bar {
+  width: 72px;
+  height: 3px;
+}
+.dock-edge-trigger.is-bottom.has-sessions .dock-edge-bar {
+  width: 96px;
+  opacity: 0.52;
+}
+.dock-edge-trigger.is-bottom:hover .dock-edge-bar {
+  width: 156px;
+  background: var(--accent);
+  opacity: 0.92;
+}
+.dock-edge-trigger.is-right .dock-edge-bar {
+  width: 3px;
+  height: 72px;
+}
+.dock-edge-trigger.is-right.has-sessions .dock-edge-bar {
+  height: 96px;
+  opacity: 0.52;
+}
+.dock-edge-trigger.is-right:hover .dock-edge-bar {
+  height: 156px;
+  background: var(--accent);
+  opacity: 0.92;
+}
+.dock-edge-tip {
+  position: absolute;
+  pointer-events: none;
+  font-size: 10.5px;
+  font-weight: 520;
+  color: var(--fg-2);
+  background: var(--bg-elev);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 8px;
+  white-space: nowrap;
+  box-shadow: var(--shadow-1);
+  opacity: 0;
+  transition: opacity 140ms var(--ease-out), transform 140ms var(--ease-out);
+}
+.dock-edge-trigger.is-bottom .dock-edge-tip {
+  bottom: 15px;
+  transform: translateY(3px);
+}
+.dock-edge-trigger.is-bottom:hover .dock-edge-tip {
+  opacity: 1;
+  transform: translateY(0);
+}
+.dock-edge-trigger.is-right .dock-edge-tip {
+  right: 15px;
+  transform: translateX(3px);
+}
+.dock-edge-trigger.is-right:hover .dock-edge-tip {
+  opacity: 1;
+  transform: translateX(0);
+}
+
+/* Terminal Drawer Shell: ALWAYS uses split flex layout so logs/files are NEVER covered
+   and the log bottom rides smoothly above the terminal when opening, closing, or dragging.
+   Peek (unpinned) vs Pinned only controls click-outside auto-dismiss & subtle elevation shadow. */
+.dock {
+  position: relative;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--term-bg);
+  color: var(--term-fg);
+  min-height: 0;
+  min-width: 0;
+  overflow: clip;
+  z-index: 25;
+}
+
+.dock-inner {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  container-type: inline-size;
+}
+
+/* Unified Split Layout for both Peek (auto-dismiss) and Pinned (persistent) modes */
+.work-shell:not(.dock-right) > .dock {
+  height: var(--dock-size);
+  transition: height 200ms var(--ease-out), opacity 150ms var(--ease-out), visibility 0s linear 0s;
+}
+.work-shell:not(.dock-right) > .dock:not(.is-max) > .dock-inner {
+  height: var(--dock-size);
+  width: 100%;
+}
+.work-shell:not(.dock-right) > .dock.is-closed {
+  height: 0 !important;
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition: height 180ms var(--ease-out), opacity 130ms var(--ease-out), visibility 0s linear 180ms;
+}
+.work-shell.dock-right > .dock {
+  width: var(--dock-size);
+  height: 100%;
+  transition: width 200ms var(--ease-out), opacity 150ms var(--ease-out), visibility 0s linear 0s;
+}
+.work-shell.dock-right > .dock:not(.is-max) > .dock-inner {
+  width: var(--dock-size);
+  height: 100%;
+}
+.work-shell.dock-right > .dock.is-closed {
+  width: 0 !important;
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition: width 180ms var(--ease-out), opacity 130ms var(--ease-out), visibility 0s linear 180ms;
+}
+
+/* Subtle elevation cue in Peek (auto-dismiss) mode without covering the log canvas */
+.work-shell:not(.dock-right) > .dock.is-peek.is-open {
+  box-shadow: 0 -6px 18px rgba(15, 23, 42, 0.08);
+}
+:root[data-theme-mode="dark"] .work-shell:not(.dock-right) > .dock.is-peek.is-open {
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.34);
+}
+.work-shell.dock-right > .dock.is-peek.is-open {
+  box-shadow: -6px 0 18px rgba(15, 23, 42, 0.08);
+}
+:root[data-theme-mode="dark"] .work-shell.dock-right > .dock.is-peek.is-open {
+  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.34);
+}
+
+.dock.is-max {
+  position: relative !important;
+  flex: 1;
+  height: auto !important;
+  width: auto !important;
+  transform: none !important;
+  opacity: 1;
+  visibility: visible;
+  box-shadow: none !important;
+  border: 0 !important;
+}
+.dock.is-max > .dock-inner { flex: 1; height: 100%; width: 100%; }
+
+/* Flat, quiet 30px terminal bar (zero elevated capsules, zero green-dot clutter) */
+.dock-bar {
+  height: 30px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px 0 8px;
+  background: var(--term-bar);
+  border-bottom: 1px solid var(--term-border);
+  user-select: none;
+}
+
+.dtabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  height: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.dtabs::-webkit-scrollbar { display: none; }
+
+.dtab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 100%;
+  min-width: 92px;
+  padding: 0 8px 0 11px;
+  border: 0;
+  flex-shrink: 0;
+  max-width: 184px;
+  background: transparent;
+  color: var(--term-fg-2);
+  font-size: 11.5px;
+  font-weight: 480;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease-out);
+}
+.dtab:hover { color: var(--term-fg); }
+.dtab.is-active {
+  color: var(--term-fg);
+  font-weight: 600;
+}
+.dtab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 1.5px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.dtab .dot { width: 5.5px; height: 5.5px; flex-shrink: 0; }
+.dtab-label { overflow: hidden; text-overflow: ellipsis; }
+.dtab-cnt {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--term-fg-2);
+  opacity: 0.72;
+  font-family: var(--font-mono);
+}
+/* Anti-misclick close button:
+   - Pushed to the far right of a comfortable >=92px tab (`margin-left: auto`).
+   - Completely non-interactive on INACTIVE tabs so switching tabs can NEVER accidentally kill a session.
+   - Turns soft coral-red on hover to clearly signal destructive close. */
+.dtab-x {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 4.5px;
+  opacity: 0;
+  pointer-events: none;
+  flex-shrink: 0;
+  transition: opacity var(--dur-fast) var(--ease-out),
+              background var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out);
+}
+.dtab.is-active .dtab-x {
+  opacity: 0.45;
+  pointer-events: auto;
+}
+.dtab.is-active .dtab-x:hover {
+  opacity: 1 !important;
+  background: rgba(239, 68, 68, 0.16);
+  color: var(--err);
+}
+.dtab-add { align-self: center; margin-left: 2px; }
+
+.dbtn {
+  width: 24px;
+  height: 24px;
+  border-radius: 5.5px;
+  border: 0;
+  background: transparent;
+  color: var(--term-fg-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  opacity: 0.78;
+  transition: background var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out),
+              opacity var(--dur-fast) var(--ease-out);
+}
+.dbtn:hover,
+.dbtn.is-active-tool {
+  background: var(--term-hover);
+  color: var(--term-fg);
+  opacity: 1;
+}
+
+.dock-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5.5px;
+  border: 0;
+  background: transparent;
+  color: var(--term-fg-2);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  opacity: 0.78;
+  margin-right: 2px;
+  transition: background var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out),
+              opacity var(--dur-fast) var(--ease-out);
+}
+.dock-pin-btn:hover {
+  background: var(--term-hover);
+  color: var(--term-fg);
+  opacity: 1;
+}
+.dock-pin-btn.is-on {
+  color: var(--accent);
+  opacity: 1;
+  font-weight: 580;
+}
+@container (max-width: 440px) {
+  .dock-pin-btn span { display: none; }
+  .dock-pin-btn { padding: 0 5px; }
+}
+
+.dock-bcast {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.dock-tail {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+/* Recursive split terminal stage */
+.dock-stage { flex: 1; min-height: 0; display: flex; position: relative; overflow: clip; }
+.tsplit { flex: 1; min-width: 0; min-height: 0; display: flex; width: 100%; height: 100%; }
+.tsplit-row { flex-direction: row; }
+.tsplit-col { flex-direction: column; }
+.tsplit-a, .tsplit-b { min-width: 0; min-height: 0; display: flex; }
+.tsplit-row > .tsplit-a { flex: 0 0 var(--tratio, 50%); }
+.tsplit-row > .tsplit-b { flex: 1 1 0; }
+.tsplit-col > .tsplit-a { flex: 0 0 var(--tratio, 50%); }
+.tsplit-col > .tsplit-b { flex: 1 1 0; }
+.tsplitter { flex-shrink: 0; position: relative; background: var(--term-border); z-index: 3; transition: background 0.12s; }
+.tsplitter.row { width: 1px; cursor: col-resize; }
+.tsplitter.col { height: 1px; cursor: row-resize; }
+.tsplitter.row::after { content: ""; position: absolute; inset: 0 -4px; }
+.tsplitter.col::after { content: ""; position: absolute; inset: -4px 0; }
+.tsplitter:hover { background: var(--accent); }
+
+.tpane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; background: var(--term-bg); }
+.tpane.is-split.is-focus { box-shadow: inset 0 1.5px 0 var(--accent); }
+.tpane-bar {
+  height: 24px; flex-shrink: 0; display: flex; align-items: center; gap: 6px; padding: 0 5px 0 9px;
+  background: var(--term-bar); border-bottom: 1px solid var(--term-border); font-size: 11px; color: var(--term-fg-2);
+  cursor: grab; user-select: none;
+}
+.tpane-bar:active { cursor: grabbing; }
+.tpane-bar .dot { width: 5.5px; height: 5.5px; }
+.tpane-dev { font-family: var(--font-mono); font-weight: 600; color: var(--term-fg); white-space: nowrap; }
+.tpane-dev.is-other { color: var(--accent); }
+.tpane-title { opacity: 0.78; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tp-btn {
+  width: 20px; height: 20px; border-radius: 4px; border: 0; background: transparent; color: var(--term-fg-2);
+  display: inline-flex; align-items: center; justify-content: center; opacity: 0; flex-shrink: 0; transition: opacity 0.12s;
+  cursor: pointer;
+}
+.tpane:hover .tp-btn, .tpane.is-focus .tp-btn { opacity: 0.7; }
+.tp-btn:hover { background: var(--term-hover); color: var(--term-fg); opacity: 1 !important; }
+.tp-pill {
+  height: 18px; padding: 0 7px; border-radius: 5px; border: 0; background: var(--accent-soft); color: var(--accent);
+  font-size: 10.5px; font-weight: 600; cursor: pointer;
+}
+
+.tpane-drop {
+  display: none; position: absolute; pointer-events: none; z-index: 6; align-items: center; justify-content: center;
+  background: color-mix(in srgb, var(--accent-soft) 85%, transparent); border: 2px dashed var(--accent); border-radius: 8px;
+  color: var(--accent); font-size: 12px; font-weight: 600; margin: 6px;
+}
+.tpane.is-over .tpane-drop { display: flex; }
+.tpane.q-left .tpane-drop { top: 0; left: 0; bottom: 0; width: calc(50% - 12px); }
+.tpane.q-right .tpane-drop { top: 0; right: 0; bottom: 0; width: calc(50% - 12px); }
+.tpane.q-top .tpane-drop { top: 0; left: 0; right: 0; height: calc(50% - 12px); }
+.tpane.q-bottom .tpane-drop { bottom: 0; left: 0; right: 0; height: calc(50% - 12px); }
+
+.dock-offline {
+  flex: 1; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 6px; color: var(--term-fg-2); font-family: var(--font-ui);
+}
+.dock-offline b { color: var(--term-fg); }
+
+.xterm-shell {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  padding: 6px 8px 8px 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--term-bg);
+}
+.xterm-host {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  padding: 0;
+  overflow: hidden;
+  background: var(--term-bg);
+}
+.xterm-host .xterm { height: 100%; }
+.xterm-host .xterm-viewport { background: transparent !important; }
+
+/* In-pane floating search bar */
+.term-search-bar {
+  position: absolute;
+  top: 8px;
+  right: 12px;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 6px 0 9px;
+  border-radius: 8px;
+  background: var(--term-bar);
+  color: var(--term-fg);
+  border: 1px solid var(--term-border);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
+}
+.term-search-ic { color: var(--term-fg-2); flex-shrink: 0; }
+.term-search-in {
+  width: 164px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--term-fg);
+  font-size: 12px;
+  font-family: var(--font-ui);
+}
+.term-search-in::placeholder { color: var(--term-fg-2); opacity: 0.7; }
+.term-search-cnt {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--term-fg-2);
+  padding: 0 3px;
+  white-space: nowrap;
+}
+.term-search-cnt.is-empty { color: var(--err); }
+.term-search-btn {
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--term-fg-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.term-search-btn:hover:not(:disabled) { background: var(--term-hover); color: var(--term-fg); }
+.term-search-btn:disabled { opacity: 0.35; cursor: default; }
+
+/* Terminal right-click context menu (portal) */
+.term-ctx-menu {
+  position: fixed;
+  z-index: 260;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--bg-elev);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-2);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  user-select: none;
+}
+.term-ctx-item {
+  height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+}
+.term-ctx-item:hover:not(:disabled) { background: var(--bg-hover); }
+.term-ctx-item:disabled { opacity: 0.4; cursor: default; }
+.term-ctx-item.is-accent { color: var(--accent); font-weight: 500; }
+.term-ctx-item kbd {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--fg-3);
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+.term-ctx-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
+}

@@ -1,0 +1,394 @@
+name: Build Desktop Release (macOS / Windows / Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Create a GitHub Release with all 3 platform installers
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: Release tag name (e.g. v0.2.0-beta.1)
+        required: false
+        type: string
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    name: macOS arm64 (dmg + app.zip)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      CI: "true"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-arm64
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install dependencies
+        run: |
+          npm ci --prefix frontend
+          npm ci --prefix desktop
+
+      - name: Run frontend and Rust tests
+        run: |
+          npm test --prefix frontend
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Build macOS bundle
+        run: npm --prefix desktop run build:mac
+
+      - name: Package macOS release assets
+        run: |
+          set -euo pipefail
+          mkdir -p release-macos
+          cp desktop/src-tauri/target/release/bundle/dmg/*.dmg release-macos/
+          ditto -c -k --sequesterRsrc --keepParent \
+            "desktop/src-tauri/target/release/bundle/macos/Edge Tools.app" \
+            "release-macos/Edge-Tools-macOS-arm64.app.zip"
+          (cd release-macos && shasum -a 256 * > SHA256SUMS-macos.txt)
+          ls -lh release-macos/
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: edge-tools-macos-arm64
+          path: release-macos/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  build-windows:
+    name: Windows x64 (NSIS setup.exe)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CI: "true"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-x64
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install dependencies
+        run: |
+          npm ci --prefix frontend
+          npm ci --prefix desktop
+
+      - name: Run frontend and Rust tests
+        run: |
+          npm test --prefix frontend
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Build Windows installer
+        run: npm --prefix desktop run build:win
+
+      - name: Package Windows release assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-windows | Out-Null
+          $installer = Get-ChildItem "desktop/src-tauri/target/release/bundle/nsis/*-setup.exe" -File | Select-Object -First 1
+          if (-not $installer) {
+            throw "Windows NSIS installer was not generated."
+          }
+          Copy-Item -LiteralPath $installer.FullName -Destination "release-windows/$($installer.Name)"
+          $hash = Get-FileHash -LiteralPath "release-windows/$($installer.Name)" -Algorithm SHA256
+          "$($hash.Hash)  $($installer.Name)" | Set-Content -LiteralPath "release-windows/SHA256SUMS-windows.txt" -Encoding ascii
+          Get-ChildItem release-windows
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: edge-tools-windows-x64
+          path: release-windows/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  build-linux:
+    name: Linux x64 (AppImage + deb)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      CI: "true"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            curl \
+            file \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev \
+            patchelf \
+            wget
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ubuntu-22.04
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install dependencies
+        run: |
+          npm ci --prefix frontend
+          npm ci --prefix desktop
+
+      - name: Run frontend and Rust tests
+        run: |
+          npm test --prefix frontend
+          cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Build Linux packages
+        run: npm --prefix desktop run build:linux
+
+      - name: Package Linux release assets
+        run: |
+          set -euo pipefail
+          mkdir -p release-linux
+          cp desktop/src-tauri/target/release/bundle/appimage/*.AppImage release-linux/
+          cp desktop/src-tauri/target/release/bundle/deb/*.deb release-linux/
+          (cd release-linux && sha256sum *.AppImage *.deb > SHA256SUMS-linux.txt)
+          ls -lh release-linux/
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: edge-tools-linux-x64
+          path: release-linux/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: Merge checksums and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG_NAME" ]; then
+            TAG_NAME="v0.2.0-${GITHUB_RUN_NUMBER}"
+          fi
+          cat dist-all/SHA256SUMS-*.txt > dist-all/SHA256SUMS.txt
+          rm -f dist-all/SHA256SUMS-*.txt
+          cat <<'EOF' | sed 's/^          //' > release-notes.md
+          ## Edge Tools
+
+          面向机器人与边缘计算设备调试的跨平台桌面工作台（纯 Rust / Tauri v2 + React 18，零 Python / Node 运行时依赖）。
+
+          ### 三端安装包
+          - **macOS (Apple Silicon)**：`Edge Tools_*_aarch64.dmg` / `Edge-Tools-macOS-arm64.app.zip`
+          - **Windows x64**：NSIS `Edge Tools_*_x64-setup.exe`
+          - **Linux x64 (Ubuntu 22.04+)**：`Edge Tools_*_amd64.AppImage` / `Edge Tools_*_amd64.deb`
+
+          > 下载后可配合 `SHA256SUMS.txt` 校验文件完整性。
+
+          ### 核心特性
+          - **单连接 SSH 多路复用与多跳跳板机**：一机一条底层通道，日志、分屏终端、文件传输、设备网页穿透与 MQTT SSH 隧道共享复用，支持整机与机内多板卡拓扑管理。
+          - **虚拟滚动高吞吐日志工作台**：按天归组、双窗格对比、正则/通配多关键字高亮、嵌入式 JSON 展开与全文件分布 Minimap。
+          - **高速双窗格文件与批量分发引擎**：大目录自动走 `tar` 流式管道 + 原子落盘，支持远端直传/中转、多机批量广播分发、远程解压与内置 CodeMirror 6 编辑器。
+          - **设备网页全代理与内置导航窗**：窗口级 SOCKS5 全代理 + WebRTC 媒体中继，透明穿透内网 Web / 相机 / 视频流；内置顶部导航栏，外部页面零 Tauri IPC 权限沙箱隔离，网页收藏持久化至 SQLite 并支持团队配置包同步。
+          - **独立 MQTT 调试台**：按子话题独立环形缓冲抗 100Hz+ 高频洪峰，支持相邻消息 JSON Diff、一键静音与经 SSH 隧道接入。
+
+          ### 旧版（v1）数据迁移
+          - **同机升级**：首次启动自动只读迁移旧版设备、加密凭据与跳板机配置。
+          - **换机导入**：在 **设置 → 备份与迁移 → 选择旧版数据库…** 中导入旧版 `edge_tools.db` 即可。
+          EOF
+          PRERELEASE_FLAG=()
+          if [[ "$TAG_NAME" == *-* ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist-all/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG_NAME" dist-all/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Edge Tools $TAG_NAME" \
+              --notes-file release-notes.md \
+              "${PRERELEASE_FLAG[@]}"
+          fi
+
+  mirror-gitee:
+    name: Mirror Release to Gitee (best-effort)
+    needs: [publish-release]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    continue-on-error: true
+
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: Mirror release assets to Gitee in parallel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: propriq
+          GITEE_REPO: edge_tools
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITEE_TOKEN:-}" ]; then
+            echo "GITEE_TOKEN not configured; skipping Gitee mirror."
+            exit 0
+          fi
+          if [ -z "$TAG_NAME" ]; then
+            TAG_NAME="v0.2.0-${GITHUB_RUN_NUMBER}"
+          fi
+          cat dist-all/SHA256SUMS-*.txt > dist-all/SHA256SUMS.txt
+          rm -f dist-all/SHA256SUMS-*.txt
+          gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' > release-notes.md
+          PRERELEASE="false"
+          if [[ "$TAG_NAME" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+          api="https://gitee.com/api/v5/repos/${GITEE_OWNER}/${GITEE_REPO}"
+          response="$RUNNER_TEMP/gitee-release.json"
+          status=$(curl --silent --show-error \
+            --header "Authorization: Bearer ${GITEE_TOKEN}" \
+            --output "$response" \
+            --write-out '%{http_code}' \
+            "${api}/releases/tags/${TAG_NAME}")
+          create_release=false
+          if [ "$status" = "404" ]; then
+            create_release=true
+          elif [ "$status" = "200" ] && ! jq --exit-status ".id" "$response" >/dev/null; then
+            create_release=true
+          fi
+          if [ "$create_release" = "true" ]; then
+            status=$(curl --silent --show-error \
+              --request POST \
+              --header "Authorization: Bearer ${GITEE_TOKEN}" \
+              --data-urlencode "tag_name=${TAG_NAME}" \
+              --data-urlencode "target_commitish=master" \
+              --data-urlencode "name=Edge Tools ${TAG_NAME}" \
+              --data-urlencode "body=$(cat release-notes.md)" \
+              --data-urlencode "prerelease=${PRERELEASE}" \
+              --output "$response" \
+              --write-out '%{http_code}' \
+              "${api}/releases")
+          fi
+          case "$status" in
+            2??) ;;
+            *) cat "$response"; exit 1 ;;
+          esac
+          release_id=$(jq --exit-status --raw-output '.id' "$response")
+          assets="$RUNNER_TEMP/gitee-assets.json"
+          curl --fail --silent --show-error \
+            --header "Authorization: Bearer ${GITEE_TOKEN}" \
+            --output "$assets" \
+            "${api}/releases/${release_id}/attach_files"
+          pids=()
+          for file in dist-all/*; do
+            [ -f "$file" ] || continue
+            name=$(basename "$file")
+            if jq --exit-status --arg name "$name" '.[] | select(.name == $name)' "$assets" >/dev/null; then
+              echo "Already uploaded on Gitee: $name"
+              continue
+            fi
+            (
+              echo "Uploading to Gitee: $name"
+              curl --fail --silent --show-error \
+                --retry 3 \
+                --retry-all-errors \
+                --connect-timeout 30 \
+                --max-time 3600 \
+                --header "Authorization: Bearer ${GITEE_TOKEN}" \
+                --form "file=@${file}" \
+                "${api}/releases/${release_id}/attach_files" >/dev/null
+              echo "Finished uploading to Gitee: $name"
+            ) &
+            pids+=($!)
+          done
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "One or more Gitee uploads failed."
+            exit 1
+          fi
+          echo "Gitee Release: https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/tag/${TAG_NAME}"

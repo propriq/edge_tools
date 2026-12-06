@@ -1,0 +1,921 @@
+import "@xterm/xterm/css/xterm.css";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal } from "@xterm/xterm";
+import { RefreshCw } from "lucide-react";
+import { readClipboardText, writeClipboardText } from "../../core/clipboard";
+import { api, extractErrorMessage, isTauriRuntime } from "../../core/ipc";
+import { collectLeaves, type TermPaneLeaf } from "../../core/splitTree";
+import {
+  decodeBase64ToBytes,
+  dropPendingTerminalDataUpTo,
+  subscribeTerminalData,
+  subscribeTerminalExit,
+} from "../../core/terminalBus";
+import {
+  classifyTerminalShortcut,
+  isDeviceRuntimeReady,
+  isDeviceRuntimeReconnecting,
+  isMacPlatform,
+  searchTerminalBuffer,
+  shouldAutoReopenTerminal,
+  type TerminalDisconnectKind,
+  type TerminalSearchMatch,
+} from "../../core/terminalHelpers";
+import { resolveMonoFontFamily, resolveTermTheme } from "../../core/themes";
+import { useWorkbenchStore } from "../../store/useWorkbenchStore";
+import {
+  TermContextMenu,
+  TermSearchBar,
+  type TermContextMenuState,
+} from "./TerminalPaneOverlays";
+
+interface XtermPaneProps {
+  ownerDeviceId: string;
+  tabId: string;
+  leaf: TermPaneLeaf;
+  isFocused: boolean;
+}
+
+const RESIZE_DEBOUNCE_MS = 80;
+const DRAWER_TRANSITION_SETTLE_MS = 240;
+
+export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, isFocused }: XtermPaneProps) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const sessionIdRef = useRef<string | null>(leaf.sessionId);
+  // Tracks which backend session is already attached & hydrated on this xterm instance,
+  // preventing duplicate scrollback replay when `bindPaneSession` updates `leaf.sessionId`.
+  const attachedSessionRef = useRef<string | null>(null);
+  // Monotonic generation token so a cancelled/older mount's async scrollback IPC
+  // can NEVER clobber a newer mount's live listener or attachedSessionRef (e.g. StrictMode / fast tab switch).
+  const attachGenRef = useRef<number>(0);
+  // Suppresses xterm synthesized query responses (DA1/DA2/OSC10/OSC11/CPR) while replaying
+  // scrollback so Vim/shell NEVER receives a flood of escape reply garbage.
+  const isHydratingRef = useRef<boolean>(false);
+  const hasRenderedHistoryRef = useRef<boolean>(false);
+  const unsubRef = useRef<() => void>(() => {});
+  const lastSentSizeRef = useRef<{ sid: string | null; cols: number; rows: number }>({
+    sid: null,
+    cols: 0,
+    rows: 0,
+  });
+  const resizeTimerRef = useRef<number | null>(null);
+  const fitAndSyncRef = useRef<(forceResize?: boolean) => void>(() => {});
+
+  const uiTheme = useWorkbenchStore((s) => s.prefs.uiTheme);
+  const termTheme = useWorkbenchStore((s) => s.prefs.termTheme);
+  const fontSize = useWorkbenchStore((s) => s.prefs.fontSize);
+  const monoFont = useWorkbenchStore((s) => s.monoFont);
+  const logFontWeight = useWorkbenchStore((s) => s.logFontWeight);
+  const isDrawerOpen = useWorkbenchStore(
+    (s) => Boolean(s.termWorkspaces[ownerDeviceId]?.open),
+  );
+  const isLocalDevice = useWorkbenchStore(
+    (s) => s.devices.find((d) => d.id === leaf.deviceId)?.kind === "local",
+  );
+  const devicePhase = useWorkbenchStore(
+    (s) => s.runtimes[leaf.deviceId]?.phase.phase,
+  );
+  const deviceEpoch = useWorkbenchStore(
+    (s) => s.runtimes[leaf.deviceId]?.connEpoch ?? 0,
+  );
+  const deviceHasTransport = useWorkbenchStore(
+    (s) => Boolean(s.runtimes[leaf.deviceId]?.hasTransport),
+  );
+  const bindPaneSession = useWorkbenchStore((s) => s.bindPaneSession);
+  const splitTerminalPane = useWorkbenchStore((s) => s.splitTerminalPane);
+
+  type DisconnectState =
+    | { kind: "none" }
+    | { kind: "recoverable"; reason: string; failedReadyEpoch: number | null }
+    | { kind: "exited"; reason: string };
+
+  const [disconnectState, setDisconnectState] = useState<DisconnectState>({ kind: "none" });
+  const [connectAttempt, setConnectAttempt] = useState(0);
+  const [ctxMenu, setCtxMenu] = useState<TermContextMenuState | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchMatches, setSearchMatches] = useState<TerminalSearchMatch[]>([]);
+  const [searchIdx, setSearchIdx] = useState(0);
+
+  const isDrawerOpenRef = useRef(isDrawerOpen);
+  isDrawerOpenRef.current = isDrawerOpen;
+  const isFocusedRef = useRef(isFocused);
+  isFocusedRef.current = isFocused;
+  const searchOpenRef = useRef(searchOpen);
+  searchOpenRef.current = searchOpen;
+  const isLocalDeviceRef = useRef(isLocalDevice);
+  isLocalDeviceRef.current = isLocalDevice;
+  const devicePhaseRef = useRef(devicePhase);
+  devicePhaseRef.current = devicePhase;
+  const deviceEpochRef = useRef(deviceEpoch);
+  deviceEpochRef.current = deviceEpoch;
+  const deviceHasTransportRef = useRef(deviceHasTransport);
+  deviceHasTransportRef.current = deviceHasTransport;
+  const disconnectKindRef = useRef<TerminalDisconnectKind>("none");
+  disconnectKindRef.current = disconnectState.kind;
+  const sessionEpochRef = useRef<number>(deviceEpoch);
+  sessionIdRef.current = leaf.sessionId;
+
+  const manualReconnect = useCallback(() => {
+    disconnectKindRef.current = "none";
+    setDisconnectState({ kind: "none" });
+    setConnectAttempt((c) => c + 1);
+  }, []);
+
+  const focusTerminalIfAllowed = useCallback(() => {
+    const term = termRef.current;
+    if (!term || !isDrawerOpenRef.current || !isFocusedRef.current || searchOpenRef.current) {
+      return;
+    }
+    const state = useWorkbenchStore.getState();
+    if (
+      state.settingsOpen ||
+      state.fleetHubOpen ||
+      state.deviceModal.open ||
+      state.browserPopoverOpen ||
+      state.editorTarget
+    ) {
+      return;
+    }
+    if (term.textarea && document.activeElement !== term.textarea) {
+      term.focus();
+    }
+  }, []);
+
+  const openSearchWithSelection = useCallback(() => {
+    const term = termRef.current;
+    if (term?.hasSelection()) {
+      const sel = term.getSelection().trim();
+      if (sel.length > 0 && sel.length <= 80 && !sel.includes("\n")) {
+        setSearchQuery(sel);
+      }
+    }
+    setSearchOpen(true);
+  }, []);
+
+  const openSearchRef = useRef(openSearchWithSelection);
+  openSearchRef.current = openSearchWithSelection;
+
+  const copySelection = useCallback(() => {
+    const term = termRef.current;
+    if (!term || !term.hasSelection()) return;
+    const text = term.getSelection();
+    if (!text) return;
+    void writeClipboardText(text).catch((err) => {
+      console.warn("[terminal] copy clipboard failed:", err);
+    });
+  }, []);
+
+  const pasteClipboard = useCallback(() => {
+    const term = termRef.current;
+    if (!term) return;
+    void readClipboardText()
+      .then((text) => {
+        if (text) {
+          term.paste(text);
+        }
+        term.focus();
+      })
+      .catch((err) => {
+        console.warn("[terminal] paste clipboard failed:", err);
+        term.focus();
+      });
+  }, []);
+
+  const copySelectionRef = useRef(copySelection);
+  copySelectionRef.current = copySelection;
+  const pasteClipboardRef = useRef(pasteClipboard);
+  pasteClipboardRef.current = pasteClipboard;
+
+  // Initialize xterm instance once per pane mount
+  useEffect(() => {
+    const el = hostRef.current;
+    if (!el) return;
+
+    const mac = isMacPlatform();
+    const resolvedTheme = resolveTermTheme(termTheme, uiTheme);
+    const term = new Terminal({
+      cursorBlink: isFocusedRef.current && isDrawerOpenRef.current,
+      fontSize,
+      fontFamily: resolveMonoFontFamily(monoFont),
+      fontWeight: logFontWeight,
+      fontWeightBold: Math.min(700, logFontWeight + 200),
+      scrollback: 3000,
+      theme: resolvedTheme.xterm,
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(el);
+    try {
+      fit.fit();
+    } catch {
+      // ignore initial 0-size layout frame
+    }
+
+    termRef.current = term;
+    fitRef.current = fit;
+
+    const scheduleBackendResize = (force = false) => {
+      const sid = sessionIdRef.current;
+      const t = termRef.current;
+      if (!sid || !t || !isTauriRuntime()) return;
+      const cols = t.cols;
+      const rows = t.rows;
+      const last = lastSentSizeRef.current;
+      if (!force && last.sid === sid && last.cols === cols && last.rows === rows) {
+        return;
+      }
+      if (resizeTimerRef.current !== null) {
+        window.clearTimeout(resizeTimerRef.current);
+      }
+      resizeTimerRef.current = window.setTimeout(() => {
+        resizeTimerRef.current = null;
+        const curSid = sessionIdRef.current;
+        const curTerm = termRef.current;
+        if (!curSid || !curTerm || !isTauriRuntime()) return;
+        const curLast = lastSentSizeRef.current;
+        if (
+          !force &&
+          curLast.sid === curSid &&
+          curLast.cols === curTerm.cols &&
+          curLast.rows === curTerm.rows
+        ) {
+          return;
+        }
+        lastSentSizeRef.current = {
+          sid: curSid,
+          cols: curTerm.cols,
+          rows: curTerm.rows,
+        };
+        void api.resizeTerminal(curSid, curTerm.cols, curTerm.rows);
+      }, RESIZE_DEBOUNCE_MS);
+    };
+
+    let fitRaf: number | null = null;
+    let dragFitTimer: number | null = null;
+    let settleFitTimer: number | null = null;
+    let lastFitBox = { w: 0, h: 0 };
+    const runFitNow = (forceResize: boolean) => {
+      if (!fitRef.current || !termRef.current || !isDrawerOpenRef.current) return;
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (h < 24 || w < 40) return;
+      if (
+        !forceResize &&
+        Math.abs(w - lastFitBox.w) < 2 &&
+        Math.abs(h - lastFitBox.h) < 2
+      ) {
+        return;
+      }
+      lastFitBox = { w, h };
+      try {
+        fitRef.current.fit();
+        scheduleBackendResize(forceResize);
+      } catch {
+        // ignore hidden container fit errors
+      }
+    };
+    const fitAndSync = (forceResize = false) => {
+      // Freeze expensive xterm fit() + scrollback reflow during 260ms sidebar/layout CSS transitions;
+      // run a single clean fit once the transition settles (eliminates ~64 synchronous reflows across 4 panes).
+      if (document.body.classList.contains("layout-animating") && !forceResize) {
+        if (settleFitTimer !== null) window.clearTimeout(settleFitTimer);
+        settleFitTimer = window.setTimeout(() => {
+          settleFitTimer = null;
+          runFitNow(false);
+        }, 300);
+        return;
+      }
+      if (document.body.classList.contains("resizing") && !forceResize) {
+        if (dragFitTimer === null) {
+          dragFitTimer = window.setTimeout(() => {
+            dragFitTimer = null;
+            runFitNow(false);
+          }, 55);
+        }
+        return;
+      }
+      if (fitRaf !== null) cancelAnimationFrame(fitRaf);
+      fitRaf = requestAnimationFrame(() => {
+        fitRaf = null;
+        runFitNow(forceResize);
+      });
+    };
+    fitAndSyncRef.current = fitAndSync;
+    const onLayoutSettled = () => {
+      if (settleFitTimer !== null) {
+        window.clearTimeout(settleFitTimer);
+        settleFitTimer = null;
+      }
+      fitAndSync(false);
+    };
+    window.addEventListener("et:layout-settled", onLayoutSettled);
+
+    // Platform-aware terminal shortcuts:
+    // - macOS: Cmd+C/V/A/F/Shift+K work as standard terminal actions; ALL Ctrl+* pass to PTY (Vim/bash/tmux!)
+    // - Win/Linux: Ctrl+Shift+C/V/F/K, Shift+Insert, Ctrl+Insert work as terminal actions; ALL single Ctrl+* pass to PTY!
+    term.attachCustomKeyEventHandler((ev) => {
+      const action = classifyTerminalShortcut(ev, mac);
+      const isDown = ev.type === "keydown";
+
+      switch (action) {
+        case "copy":
+          if (isDown) {
+            if (!mac) ev.preventDefault();
+            copySelectionRef.current();
+          }
+          return false;
+        case "paste-native":
+          // Let native WebKit paste event flow into xterm (preserves bracketed paste for Vim).
+          // The textarea capture `paste` fallback below still catches empty clipboardData if needed.
+          return true;
+        case "paste-async":
+          if (isDown) {
+            ev.preventDefault();
+            pasteClipboardRef.current();
+          }
+          return false;
+        case "select-all":
+          if (isDown) term.selectAll();
+          return false;
+        case "search":
+          if (isDown) {
+            ev.preventDefault();
+            openSearchRef.current();
+          }
+          return false;
+        case "clear":
+          if (isDown) {
+            ev.preventDefault();
+            term.clear();
+          }
+          return false;
+        case "bubble-app":
+          return false;
+        case "pty":
+          return true;
+      }
+    });
+
+    // Guard against macOS WKWebView Chinese/CJK IME double-commit bug:
+    // On WebKit, confirming IME composition (e.g. Pinyin Enter -> "ls" or Hanzi) can fire
+    // BOTH `compositionend` and a duplicate textarea `input` within ~10-40ms, causing xterm
+    // to emit the exact same committed string twice in `onData`.
+    let imeCommit: { text: string; at: number; sentOnce: boolean } | null = null;
+    const textarea = term.textarea;
+    const onCompStart = () => {
+      imeCommit = null;
+    };
+    const onCompEnd = (ev: CompositionEvent) => {
+      const committed = ev.data || "";
+      if (committed.length > 0) {
+        imeCommit = { text: committed, at: performance.now(), sentOnce: false };
+      }
+    };
+    // Guard against Linux WebKitGTK / WKWebView native paste events where clipboardData is stripped empty
+    const onNativePasteCapture = (ev: ClipboardEvent) => {
+      if (!isTauriRuntime()) return;
+      const nativeText = ev.clipboardData?.getData("text/plain") ?? "";
+      if (nativeText.length > 0) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      pasteClipboardRef.current();
+    };
+    textarea?.addEventListener("compositionstart", onCompStart);
+    textarea?.addEventListener("compositionend", onCompEnd);
+    textarea?.addEventListener("paste", onNativePasteCapture, true);
+
+    // Input handler: supports single-pane AND broadcast across all panes in current tab!
+    const dataDisposable = term.onData((data) => {
+      // CRITICAL: Never send xterm's auto-responses to historical DA1/DA2/OSC11/CPR queries
+      // during scrollback replay back into a live Vim/shell session!
+      if (isHydratingRef.current) {
+        return;
+      }
+
+      if (imeCommit) {
+        const elapsed = performance.now() - imeCommit.at;
+        if (elapsed < 90 && data === imeCommit.text) {
+          if (imeCommit.sentOnce) {
+            imeCommit = null;
+            return; // Drop duplicate WKWebView IME commit
+          }
+          imeCommit.sentOnce = true;
+        } else if (elapsed >= 90) {
+          imeCommit = null;
+        }
+      }
+
+      if (!isTauriRuntime()) {
+        term.write(data === "\r" ? "\r\n" : data);
+        return;
+      }
+      const state = useWorkbenchStore.getState();
+      const tw = state.termWorkspaces[ownerDeviceId];
+      const curTab = tw?.tabs.find((t) => t.id === tabId);
+      if (tw?.broadcast && curTab) {
+        const sids = collectLeaves(curTab.root)
+          .map((l) => l.sessionId)
+          .filter((x): x is string => Boolean(x));
+        if (sids.length > 0) {
+          void api.broadcastTerminal(sids, data);
+          return;
+        }
+      }
+      if (sessionIdRef.current) {
+        void api.writeTerminal(sessionIdRef.current, data);
+      }
+    });
+
+    const resizeObserver = new ResizeObserver(() => fitAndSync(false));
+    resizeObserver.observe(el);
+
+    if (document.fonts?.ready) {
+      void document.fonts.ready.then(() => fitAndSync(false));
+    }
+
+    return () => {
+      window.removeEventListener("et:layout-settled", onLayoutSettled);
+      if (fitRaf !== null) cancelAnimationFrame(fitRaf);
+      if (dragFitTimer !== null) {
+        window.clearTimeout(dragFitTimer);
+        dragFitTimer = null;
+      }
+      if (settleFitTimer !== null) {
+        window.clearTimeout(settleFitTimer);
+        settleFitTimer = null;
+      }
+      if (resizeTimerRef.current !== null) {
+        window.clearTimeout(resizeTimerRef.current);
+        resizeTimerRef.current = null;
+      }
+      isHydratingRef.current = false;
+      attachGenRef.current += 1;
+      unsubRef.current();
+      unsubRef.current = () => {};
+      attachedSessionRef.current = null;
+      fitAndSyncRef.current = () => {};
+      textarea?.removeEventListener("compositionstart", onCompStart);
+      textarea?.removeEventListener("compositionend", onCompEnd);
+      textarea?.removeEventListener("paste", onNativePasteCapture, true);
+      resizeObserver.disconnect();
+      dataDisposable.dispose();
+      term.dispose();
+      termRef.current = null;
+      fitRef.current = null;
+    };
+    // Intentionally mount once per pane ID; theme/font updates are applied reactively below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [leaf.id]);
+
+  // Reactively update xterm theme, fontSize, unified monoFont & fontWeight + sync backend PTY size
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    const resolvedTheme = resolveTermTheme(termTheme, uiTheme);
+    term.options.theme = resolvedTheme.xterm;
+    term.options.fontSize = fontSize;
+    term.options.fontFamily = resolveMonoFontFamily(monoFont);
+    term.options.fontWeight = logFontWeight;
+    term.options.fontWeightBold = Math.min(700, logFontWeight + 200);
+    fitAndSyncRef.current(false);
+  }, [uiTheme, termTheme, fontSize, monoFont, logFontWeight]);
+
+  // Fit xterm only when drawer actually opens (not on every pane focus switch!)
+  useEffect(() => {
+    if (!isDrawerOpen) return;
+    fitAndSyncRef.current(true);
+    const settleFitTimer = window.setTimeout(() => {
+      fitAndSyncRef.current(false);
+    }, DRAWER_TRANSITION_SETTLE_MS);
+    return () => {
+      window.clearTimeout(settleFitTimer);
+    };
+  }, [isDrawerOpen]);
+
+  // Focus/blur xterm and blink cursor ONLY on the single active pane (kills N-1 idle repaint timers!)
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.cursorBlink = isFocused && isDrawerOpen;
+    if (!isDrawerOpen) {
+      term.blur();
+      return;
+    }
+    if (!isFocused) {
+      return;
+    }
+    const raf = requestAnimationFrame(() => {
+      focusTerminalIfAllowed();
+    });
+    // WebKit may ignore `.focus()` on frame 1 while `.dock` transitions from visibility:hidden/height:0;
+    // reaffirm focus once layout is visible and again after the slide transition settles.
+    const earlyFocusTimer = window.setTimeout(() => {
+      focusTerminalIfAllowed();
+    }, 65);
+    const settleTimer = window.setTimeout(() => {
+      focusTerminalIfAllowed();
+    }, DRAWER_TRANSITION_SETTLE_MS);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(earlyFocusTimer);
+      window.clearTimeout(settleTimer);
+    };
+  }, [isFocused, isDrawerOpen, searchOpen, focusTerminalIfAllowed]);
+
+  // Run buffer search whenever search query changes while open
+  useEffect(() => {
+    if (!searchOpen) return;
+    const term = termRef.current;
+    if (!term || !searchQuery) {
+      setSearchMatches([]);
+      setSearchIdx(0);
+      term?.clearSelection();
+      return;
+    }
+    const hits = searchTerminalBuffer(term.buffer.active, searchQuery);
+    setSearchMatches(hits);
+    if (hits.length > 0) {
+      const latestIdx = hits.length - 1;
+      setSearchIdx(latestIdx);
+      const hit = hits[latestIdx];
+      term.select(hit.col, hit.row, hit.length);
+      term.scrollToLine(Math.max(0, hit.row - Math.floor(term.rows / 3)));
+    } else {
+      setSearchIdx(0);
+      term.clearSelection();
+    }
+  }, [searchOpen, searchQuery]);
+
+  const jumpToSearchMatch = useCallback(
+    (nextIndex: number) => {
+      const term = termRef.current;
+      if (!term || searchMatches.length === 0) return;
+      const wrapped =
+        ((nextIndex % searchMatches.length) + searchMatches.length) % searchMatches.length;
+      setSearchIdx(wrapped);
+      const hit = searchMatches[wrapped];
+      term.select(hit.col, hit.row, hit.length);
+      term.scrollToLine(Math.max(0, hit.row - Math.floor(term.rows / 3)));
+    },
+    [searchMatches],
+  );
+
+  // Open or re-attach backend Rust PTY session with lossless seq-ordered, query-safe replay
+  useEffect(() => {
+    if (leaf.sessionId && attachedSessionRef.current === leaf.sessionId) {
+      return;
+    }
+    // Wait for either automatic device recovery or explicit user reconnect once exited/dropped
+    if (!leaf.sessionId && disconnectKindRef.current !== "none") {
+      return;
+    }
+
+    let cancelled = false;
+
+    const attachAndHydrate = async (sid: string, resetBeforeReplay: boolean) => {
+      const myGen = ++attachGenRef.current;
+      unsubRef.current();
+      let hydratedSeq: number | null = null;
+      const pendingLive: Array<{ bytes: Uint8Array; seq: number }> = [];
+
+      const unsubData = subscribeTerminalData(sid, (bytes, seq) => {
+        if (attachGenRef.current !== myGen) return;
+        if (hydratedSeq === null) {
+          if (pendingLive.length < 256) {
+            pendingLive.push({ bytes, seq });
+          }
+          return;
+        }
+        if (seq === 0 || seq > hydratedSeq) {
+          termRef.current?.write(bytes);
+        }
+      });
+
+      const unsubExit = subscribeTerminalExit(sid, (reason, recoverable) => {
+        if (attachGenRef.current !== myGen) return;
+        isHydratingRef.current = false;
+        termRef.current?.writeln(`\r\n\x1b[90m[${reason}]\x1b[0m`);
+        attachedSessionRef.current = null;
+        if (recoverable && !isLocalDeviceRef.current) {
+          disconnectKindRef.current = "recoverable";
+          setDisconnectState({
+            kind: "recoverable",
+            reason,
+            failedReadyEpoch: sessionEpochRef.current,
+          });
+        } else {
+          disconnectKindRef.current = "exited";
+          setDisconnectState({ kind: "exited", reason });
+        }
+        bindPaneSession(ownerDeviceId, tabId, leaf.id, null);
+      });
+
+      unsubRef.current = () => {
+        unsubData();
+        unsubExit();
+      };
+      attachedSessionRef.current = sid;
+      sessionIdRef.current = sid;
+
+      const snap = await api.terminalScrollback(sid);
+      // If a newer mount/attachment started or the pane unmounted, bail out WITHOUT touching their refs!
+      if (attachGenRef.current !== myGen || !termRef.current) {
+        return;
+      }
+
+      const term = termRef.current;
+      const replayBytes = decodeBase64ToBytes(snap.dataB64);
+
+      const finishHydration = () => {
+        // Only abort if the pane unmounted or a newer attachment superseded `myGen`.
+        // Do NOT abort merely because `bindPaneSession` updated `leaf.sessionId` to this exact `sid`!
+        if (attachGenRef.current !== myGen || !termRef.current) return;
+        isHydratingRef.current = false;
+        hasRenderedHistoryRef.current = true;
+        dropPendingTerminalDataUpTo(sid, snap.seq);
+        hydratedSeq = snap.seq;
+        const freshChunks = pendingLive.filter(
+          (item) => item.seq === 0 || item.seq > snap.seq,
+        );
+        pendingLive.length = 0;
+        if (freshChunks.length === 1) {
+          termRef.current?.write(freshChunks[0].bytes);
+        } else if (freshChunks.length > 1) {
+          let totalLen = 0;
+          for (const item of freshChunks) totalLen += item.bytes.length;
+          const merged = new Uint8Array(totalLen);
+          let offset = 0;
+          for (const item of freshChunks) {
+            merged.set(item.bytes, offset);
+            offset += item.bytes.length;
+          }
+          termRef.current?.write(merged);
+        }
+        if (termRef.current) {
+          lastSentSizeRef.current = {
+            sid,
+            cols: termRef.current.cols,
+            rows: termRef.current.rows,
+          };
+          void api.resizeTerminal(sid, termRef.current.cols, termRef.current.rows);
+        }
+        focusTerminalIfAllowed();
+      };
+
+      if (resetBeforeReplay) {
+        isHydratingRef.current = true;
+        term.reset();
+      }
+      if (replayBytes.length > 0) {
+        isHydratingRef.current = true;
+        await new Promise<void>((resolve) => {
+          term.write(replayBytes, () => {
+            finishHydration();
+            resolve();
+          });
+        });
+      } else {
+        finishHydration();
+      }
+    };
+
+    const boot = async () => {
+      disconnectKindRef.current = "none";
+      setDisconnectState({ kind: "none" });
+      if (!isTauriRuntime()) {
+        termRef.current?.writeln(
+          "\x1b[90m[浏览器预览模式 · 请在 Tauri 桌面端连接真实 SSH 终端]\x1b[0m",
+        );
+        return;
+      }
+
+      // Case 1: Re-attaching an existing session after drawer collapse / split / tab switch
+      if (leaf.sessionId) {
+        const sid = leaf.sessionId;
+        sessionEpochRef.current = deviceEpochRef.current;
+        try {
+          await attachAndHydrate(sid, true);
+          return;
+        } catch {
+          if (cancelled) return;
+          isHydratingRef.current = false;
+          unsubRef.current();
+          unsubRef.current = () => {};
+          attachedSessionRef.current = null;
+          // Fall straight through to Case 2 without clearing `leaf.sessionId` first so we don't
+          // trigger a racing second `openTerminal` effect call on the same pane.
+        }
+      }
+
+      // Case 2: Open a brand-new PTY session (continuing preserved per-pane scrollback history)
+      try {
+        const cols = termRef.current?.cols || 96;
+        const rows = termRef.current?.rows || 24;
+        const info = await api.openTerminal(leaf.deviceId, cols, rows, leaf.cwd, leaf.id);
+        if (cancelled) {
+          void api.closeTerminal(info.sessionId, leaf.id, false);
+          return;
+        }
+        sessionEpochRef.current = info.connEpoch;
+        // Attach & drain preserved history (if reconnecting) + early MOTD/prompt bytes BEFORE
+        // binding into store so the subsequent `leaf.sessionId` render hits the early-return guard cleanly.
+        await attachAndHydrate(info.sessionId, Boolean(info.inheritedHistory));
+        if (!cancelled) {
+          bindPaneSession(ownerDeviceId, tabId, leaf.id, info.sessionId);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          isHydratingRef.current = false;
+          if (leaf.sessionId) {
+            bindPaneSession(ownerDeviceId, tabId, leaf.id, null);
+          }
+          if (!hasRenderedHistoryRef.current) {
+            try {
+              const archived = await api.terminalScrollback(null, leaf.id);
+              if (!cancelled && termRef.current && archived.dataB64) {
+                const replayBytes = decodeBase64ToBytes(archived.dataB64);
+                if (replayBytes.length > 0) {
+                  hasRenderedHistoryRef.current = true;
+                  termRef.current.reset();
+                  termRef.current.write(replayBytes);
+                }
+              }
+            } catch {
+              // ignore archive fetch failure
+            }
+          }
+          const reason = extractErrorMessage(err);
+          if (!isLocalDeviceRef.current) {
+            const wasReady =
+              isDeviceRuntimeReady(devicePhaseRef.current) &&
+              deviceHasTransportRef.current;
+            disconnectKindRef.current = "recoverable";
+            setDisconnectState({
+              kind: "recoverable",
+              reason,
+              failedReadyEpoch: wasReady ? deviceEpochRef.current : null,
+            });
+          } else {
+            disconnectKindRef.current = "exited";
+            setDisconnectState({ kind: "exited", reason });
+          }
+        }
+      }
+    };
+
+    void boot();
+
+    return () => {
+      cancelled = true;
+      isHydratingRef.current = false;
+    };
+  }, [
+    leaf.id,
+    leaf.deviceId,
+    leaf.sessionId,
+    leaf.cwd,
+    ownerDeviceId,
+    tabId,
+    bindPaneSession,
+    connectAttempt,
+    focusTerminalIfAllowed,
+  ]);
+
+  // Automatically reopen sessions dropped by network/SSH disconnects once the device reconnects
+  useEffect(() => {
+    if (disconnectState.kind !== "recoverable") return;
+    if (
+      !shouldAutoReopenTerminal({
+        sessionId: leaf.sessionId,
+        disconnectKind: disconnectState.kind,
+        devicePhase,
+        deviceHasTransport,
+        deviceEpoch,
+        failedReadyEpoch: disconnectState.failedReadyEpoch,
+        isLocalDevice,
+      })
+    ) {
+      return;
+    }
+    termRef.current?.writeln("\r\n\x1b[90m[设备已恢复连接，正在自动重开会话…]\x1b[0m");
+    disconnectKindRef.current = "none";
+    setDisconnectState({ kind: "none" });
+    setConnectAttempt((c) => c + 1);
+  }, [
+    leaf.sessionId,
+    disconnectState,
+    devicePhase,
+    deviceHasTransport,
+    deviceEpoch,
+    isLocalDevice,
+  ]);
+
+  const handleCloseCtxMenu = useCallback(() => setCtxMenu(null), []);
+
+  const isDisconnected = disconnectState.kind !== "none" && !leaf.sessionId;
+  const isWaitingReconnect =
+    disconnectState.kind === "recoverable" && isDeviceRuntimeReconnecting(devicePhase);
+
+  return (
+    <div
+      style={{
+        flex: 1,
+        minHeight: 0,
+        display: "flex",
+        flexDirection: "column",
+        position: "relative",
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setCtxMenu({
+          x: e.clientX,
+          y: e.clientY,
+          hasSelection: Boolean(termRef.current?.hasSelection()),
+        });
+      }}
+    >
+      <div className="xterm-shell">
+        <div ref={hostRef} className="xterm-host" />
+      </div>
+
+      <TermSearchBar
+        open={searchOpen}
+        query={searchQuery}
+        matchCount={searchMatches.length}
+        activeIndex={searchIdx}
+        onQueryChange={setSearchQuery}
+        onPrev={() => jumpToSearchMatch(searchIdx - 1)}
+        onNext={() => jumpToSearchMatch(searchIdx + 1)}
+        onClose={() => {
+          setSearchOpen(false);
+          termRef.current?.clearSelection();
+          termRef.current?.focus();
+        }}
+      />
+
+      <TermContextMenu
+        menu={ctxMenu}
+        isDisconnected={isDisconnected}
+        onClose={handleCloseCtxMenu}
+        onCopy={copySelection}
+        onPaste={pasteClipboard}
+        onSelectAll={() => termRef.current?.selectAll()}
+        onSearch={openSearchWithSelection}
+        onClear={() => {
+          termRef.current?.clear();
+          if (isTauriRuntime()) {
+            void api.clearTerminalScrollback(leaf.id).catch(() => {});
+          }
+          termRef.current?.focus();
+        }}
+        onSplitRight={() =>
+          splitTerminalPane(ownerDeviceId, tabId, leaf.id, "right", leaf.deviceId)
+        }
+        onSplitBottom={() =>
+          splitTerminalPane(ownerDeviceId, tabId, leaf.id, "bottom", leaf.deviceId)
+        }
+        onReconnect={manualReconnect}
+      />
+
+      {isDisconnected && (
+        <div
+          className="dock-offline"
+          style={{
+            position: "absolute",
+            inset: 0,
+            background: "color-mix(in srgb, var(--term-bg) 90%, transparent)",
+          }}
+        >
+          {isWaitingReconnect ? (
+            <>
+              <b>设备重连中…</b>
+              <span className="small">连接恢复后将自动重开会话</span>
+              <button className="btn sm" style={{ marginTop: 6 }} disabled>
+                <RefreshCw className="ic xs spin" /> 等待设备重连…
+              </button>
+            </>
+          ) : (
+            <>
+              <b>{disconnectState.kind === "exited" ? "终端会话已结束" : "终端未连接"}</b>
+              <span className="small">
+                {disconnectState.reason}
+                {disconnectState.kind === "recoverable" && " · 设备恢复连接后将自动重开"}
+              </span>
+              <button
+                className="btn sm"
+                style={{ marginTop: 6 }}
+                onClick={manualReconnect}
+              >
+                <RefreshCw className="ic xs" /> 重新打开会话
+              </button>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
