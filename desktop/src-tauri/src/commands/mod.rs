@@ -1,6 +1,7 @@
 pub mod app;
 pub mod clipboard;
 pub mod devices;
+mod devweb_auth;
 pub mod files;
 pub mod logs;
 pub mod mqtt;

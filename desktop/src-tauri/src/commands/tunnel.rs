@@ -414,6 +414,8 @@ fn spawn_devweb_multi_window(
     let win_label = initial_state.win_label.clone();
     let bar_label = initial_state.bar_label.clone();
     let page_label = initial_state.page_label.clone();
+    #[cfg(target_os = "macos")]
+    let device_name_for_auth = initial_state.device_name.clone();
     let title = build_window_title(
         &initial_state.device_name,
         &initial_state.remote_host,
@@ -471,16 +473,25 @@ fn spawn_devweb_multi_window(
     let bar_for_load = bar_label.clone();
     let win_for_load = win_label.clone();
 
-    let mut page_builder = WebviewBuilder::new(&page_label, WebviewUrl::External(external_url))
+    #[cfg(target_os = "macos")]
+    let initial_page_url =
+        tauri::Url::parse("about:blank").expect("static about:blank URL must be valid");
+    #[cfg(not(target_os = "macos"))]
+    let initial_page_url = external_url;
+
+    let mut page_builder = WebviewBuilder::new(&page_label, WebviewUrl::External(initial_page_url))
         .initialization_script(DEVWEB_PAGE_SHORTCUT_JS)
         .on_page_load(move |_wv, payload| {
-            let loading = matches!(payload.event(), PageLoadEvent::Started);
             let loaded_url = payload.url();
+            let url_str = loaded_url.as_str().to_string();
+            if url_str == "about:blank" {
+                return;
+            }
+            let loading = matches!(payload.event(), PageLoadEvent::Started);
             let updated = {
                 let mut guard = state_for_load.devweb_windows.lock().unwrap();
                 if let Some(entry) = guard.get_mut(&bar_for_load) {
                     entry.loading = loading;
-                    let url_str = loaded_url.as_str().to_string();
                     if url_str.starts_with("http://") || url_str.starts_with("https://") {
                         entry.current_url = url_str;
                         let new_path = extract_path_with_query(loaded_url);
@@ -562,6 +573,14 @@ fn spawn_devweb_multi_window(
         }
     };
 
+    #[cfg(target_os = "macos")]
+    super::devweb_auth::attach_devweb_auth_delegate(
+        &page_wv,
+        page_label.clone(),
+        device_name_for_auth,
+        external_url,
+    );
+
     #[cfg(target_os = "linux")]
     configure_linux_gtk_packing(&bar_wv, &page_wv);
     #[cfg(not(target_os = "linux"))]
@@ -584,6 +603,13 @@ fn spawn_devweb_multi_window(
         }
         tauri::WindowEvent::Destroyed => {
             state_ev.devweb_windows.lock().unwrap().remove(&bar_ev);
+            #[cfg(target_os = "macos")]
+            {
+                let page_for_cleanup = page_ev.clone();
+                let _ = app_ev.run_on_main_thread(move || {
+                    super::devweb_auth::detach_devweb_auth_delegate(&page_for_cleanup);
+                });
+            }
             if let Some(cb) = destroy_cb.lock().unwrap().take() {
                 cb();
             }

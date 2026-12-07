@@ -52,8 +52,43 @@ gdk = "0.18"
 gtk = "0.18"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", features = ["NSPasteboard", "NSView", "NSWindow"] }
-objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSString"] }
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = [
+    "NSAlert",
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSFont",
+    "NSPasteboard",
+    "NSResponder",
+    "NSSecureTextField",
+    "NSTextField",
+    "NSView",
+    "NSWindow",
+    "block2",
+] }
+objc2-foundation = { version = "0.3", features = [
+    "NSGeometry",
+    "NSString",
+    "NSURL",
+    "NSURLAuthenticationChallenge",
+    "NSURLCredential",
+    "NSURLProtectionSpace",
+    "NSURLRequest",
+    "NSURLSession",
+    "block2",
+] }
+objc2-web-kit = { version = "0.3", features = [
+    "WKDownload",
+    "WKNavigation",
+    "WKNavigationAction",
+    "WKNavigationDelegate",
+    "WKNavigationResponse",
+    "WKWebView",
+    "block2",
+    "objc2-app-kit",
+] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = [
