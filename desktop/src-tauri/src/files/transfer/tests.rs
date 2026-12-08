@@ -578,3 +578,216 @@ async fn local_extract_zip_and_targz_emit_job_progress_and_unpack_safely() {
         "tar gz payload data"
     );
 }
+
+#[tokio::test]
+async fn run_cancellable_with_grace_aborts_hung_future_and_releases_permits() {
+    use super::queue::run_cancellable_with_grace;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = Storage::open(&tmp.path().join("data")).unwrap();
+    let runtime = DeviceRuntimeManager::new(storage, Arc::new(DummyRuntimeSink));
+    let mgr = TransferManager::new(runtime, Arc::new(NoopTransferSink));
+
+    // Occupy all MAX_CONCURRENT_PER_ENDPOINT permits for "local" with futures that ignore cancel
+    let cancel1 = CancellationToken::new();
+    let cancel2 = CancellationToken::new();
+
+    let mgr1 = mgr.clone();
+    let c1 = cancel1.clone();
+    let h1 = tokio::spawn(async move {
+        let _p = mgr1
+            .acquire_endpoint_permits(&[&FileEndpoint::Local], &c1)
+            .await
+            .unwrap();
+        let res = run_cancellable_with_grace(
+            std::future::pending::<crate::error::AppResult<u64>>(),
+            &c1,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(matches!(res, Err(crate::error::AppError::Cancelled(_))));
+    });
+
+    let mgr2 = mgr.clone();
+    let c2 = cancel2.clone();
+    let h2 = tokio::spawn(async move {
+        let _p = mgr2
+            .acquire_endpoint_permits(&[&FileEndpoint::Local], &c2)
+            .await
+            .unwrap();
+        let res = run_cancellable_with_grace(
+            std::future::pending::<crate::error::AppResult<u64>>(),
+            &c2,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(matches!(res, Err(crate::error::AppError::Cancelled(_))));
+    });
+
+    // Wait until both permits are actually held
+    for _ in 0..50 {
+        if mgr.endpoint_semaphore("local").available_permits() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(mgr.endpoint_semaphore("local").available_permits(), 0);
+
+    // Cancel both hung tasks; permits must be reclaimed within the short grace window
+    cancel1.cancel();
+    cancel2.cancel();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        h1.await.unwrap();
+        h2.await.unwrap();
+    })
+    .await
+    .expect("hung cancelled tasks must abort after grace window");
+
+    assert_eq!(
+        mgr.endpoint_semaphore("local").available_permits(),
+        model::MAX_CONCURRENT_PER_ENDPOINT
+    );
+}
+
+#[tokio::test]
+async fn cancelling_connecting_remote_jobs_never_leaves_next_job_stuck_queued() {
+    use crate::storage::CreateDeviceInput;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = Storage::open(&tmp.path().join("data")).unwrap();
+
+    // Seed a remote device pointing to a non-routable TEST-NET address so TCP connect stalls
+    let dev = storage
+        .create_device(CreateDeviceInput {
+            name: "hung-robot".into(),
+            short_code: None,
+            kind: Some("edge".into()),
+            group_id: None,
+            favorite: None,
+            host: "192.0.2.1".into(),
+            port: Some(22),
+            username: Some("root".into()),
+            auth_type: Some("password".into()),
+            key_path: None,
+            password: Some("secret".into()),
+            passphrase: None,
+            copy_secret_from_device_id: None,
+            jump_device_id: None,
+            is_jump_host: None,
+            host_device_id: None,
+            board_role: None,
+            log_root: Some("/tmp".into()),
+            default_dir: Some("/tmp".into()),
+            web_port: None,
+            notes: None,
+        })
+        .unwrap();
+
+    let runtime = DeviceRuntimeManager::new(storage, Arc::new(DummyRuntimeSink));
+    let mgr = TransferManager::new(runtime, Arc::new(NoopTransferSink));
+
+    let src_file = tmp.path().join("hello.txt");
+    std::fs::write(&src_file, "payload").unwrap();
+    let dst_dir = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    // Start 2 local->remote uploads that will stall waiting for the unreachable device
+    let j1 = mgr.start_transfer(
+        FileEndpoint::Local,
+        src_file.to_string_lossy().into_owned(),
+        FileEndpoint::Device {
+            device_id: dev.id.clone(),
+        },
+        "/tmp".into(),
+        "本机".into(),
+        "hung-robot".into(),
+    );
+    let j2 = mgr.start_transfer(
+        FileEndpoint::Local,
+        src_file.to_string_lossy().into_owned(),
+        FileEndpoint::Device {
+            device_id: dev.id.clone(),
+        },
+        "/tmp".into(),
+        "本机".into(),
+        "hung-robot".into(),
+    );
+
+    // Wait briefly so both enter Running and hold both "local" permits
+    for _ in 0..50 {
+        if mgr.endpoint_semaphore("local").available_permits() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Cancel both stalled jobs and immediately enqueue a 3rd local transfer
+    assert!(mgr.cancel_job(&j1.id));
+    assert!(mgr.cancel_job(&j2.id));
+
+    let j3 = mgr.start_transfer(
+        FileEndpoint::Local,
+        src_file.to_string_lossy().into_owned(),
+        FileEndpoint::Local,
+        dst_dir.to_string_lossy().into_owned(),
+        "本机".into(),
+        "本机".into(),
+    );
+
+    // j3 must NOT stay stuck in Queued; it should finish promptly once j1/j2 release permits
+    let mut finished = false;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        if let Some(j) = mgr.list_jobs().into_iter().find(|x| x.id == j3.id) {
+            if j.state == TransferState::Done {
+                finished = true;
+                break;
+            }
+            assert_ne!(j.state, TransferState::Failed, "j3 failed: {:?}", j.error);
+        }
+    }
+    assert!(
+        finished,
+        "subsequent transfer stayed stuck instead of completing: {:?}",
+        mgr.list_jobs()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dst_dir.join("hello.txt")).unwrap(),
+        "payload"
+    );
+}
+
+#[tokio::test]
+async fn try_mark_running_does_not_overwrite_cancelled_job() {
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = Storage::open(&tmp.path().join("data")).unwrap();
+    let runtime = DeviceRuntimeManager::new(storage, Arc::new(DummyRuntimeSink));
+    let mgr = TransferManager::new(runtime, Arc::new(NoopTransferSink));
+
+    // Hold all local permits so a new job stays Queued while we cancel it
+    let _p1 = mgr.endpoint_semaphore("local").acquire_owned().await.unwrap();
+    let _p2 = mgr.endpoint_semaphore("local").acquire_owned().await.unwrap();
+
+    let j = mgr.start_transfer(
+        FileEndpoint::Local,
+        "/tmp/nonexistent".into(),
+        FileEndpoint::Local,
+        "/tmp".into(),
+        "本机".into(),
+        "本机".into(),
+    );
+    assert!(mgr.cancel_job(&j.id));
+
+    let dummy_cancel = CancellationToken::new();
+    assert!(!mgr.try_mark_running(&j.id, &dummy_cancel));
+    let state = mgr
+        .list_jobs()
+        .into_iter()
+        .find(|x| x.id == j.id)
+        .unwrap()
+        .state;
+    assert_eq!(state, TransferState::Cancelled);
+}

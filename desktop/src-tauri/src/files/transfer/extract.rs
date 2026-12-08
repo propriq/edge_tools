@@ -3,7 +3,8 @@ use super::model::{
     extract_basename, JobEntry, ResolvedEndpoint, SpeedTracker, TransferJob, TransferJobKind,
     TransferState,
 };
-use super::remote_ops::{remote_has_cmd, wrap_low_priority_cmd};
+use super::queue::{run_cancellable_with_grace, CANCEL_GRACE_TIMEOUT};
+use super::remote_ops::{remote_has_cmd, wrap_low_priority_cmd, CANCEL_CLEANUP_TIMEOUT};
 use super::tar_codec::{sanitize_tar_rel_path, unpack_tar_safely};
 use super::{endpoint_key, TransferManager};
 use crate::error::{AppError, AppResult};
@@ -303,7 +304,7 @@ impl TransferManager {
         format: ArchiveFormat,
         cancel: CancellationToken,
     ) {
-        let _permits = match self.acquire_endpoint_permits(&[&endpoint], &cancel).await {
+        let permits = match self.acquire_endpoint_permits(&[&endpoint], &cancel).await {
             Ok(p) => p,
             Err(_) => {
                 self.update_job(&job_id, |j| {
@@ -314,8 +315,15 @@ impl TransferManager {
             }
         };
 
+        if !self.try_mark_running(&job_id, &cancel) {
+            drop(permits);
+            return;
+        }
+
         let lease = LeaseKind::ActiveTransfer(job_id.clone());
-        let leased_device = if let FileEndpoint::Device { ref device_id } = endpoint {
+        let leased_device = if cancel.is_cancelled() {
+            None
+        } else if let FileEndpoint::Device { ref device_id } = endpoint {
             if self
                 .runtime
                 .acquire_lease(device_id, lease.clone())
@@ -330,18 +338,25 @@ impl TransferManager {
             None
         };
 
-        self.update_job(&job_id, |j| j.state = TransferState::Running);
-
-        let res = self
-            .execute_extract_job(
-                &job_id,
-                &endpoint,
-                &archive_path,
-                target_dir.as_deref(),
-                format,
+        let res = if cancel.is_cancelled() {
+            Err(AppError::Cancelled("解压已取消".into()))
+        } else {
+            run_cancellable_with_grace(
+                self.execute_extract_job(
+                    &job_id,
+                    &endpoint,
+                    &archive_path,
+                    target_dir.as_deref(),
+                    format,
+                    &cancel,
+                ),
                 &cancel,
+                CANCEL_GRACE_TIMEOUT,
             )
-            .await;
+            .await
+        };
+
+        drop(permits);
 
         match res {
             Ok(total) => {
@@ -559,7 +574,7 @@ impl TransferManager {
         loop {
             let msg = tokio::select! {
                 _ = cancel.cancelled() => {
-                    let _ = channel.close().await;
+                    let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, channel.close()).await;
                     return Err(AppError::Cancelled("解压已取消".into()));
                 }
                 _ = conn.wait_closed() => {

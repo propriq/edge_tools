@@ -5,7 +5,7 @@ use super::model::{join_remote, SpeedTracker, STREAM_BUF_SIZE, TAR_GZIP_MIN_FILE
 use super::remote_ops::{
     check_remote_free_space, cleanup_remote_path_maybe_sudo, prepare_sudo_staged_path,
     probe_remote_dir_writable, remote_commit_staged_file, remote_has_cmd, spawn_channel_drain,
-    wrap_low_priority_cmd,
+    spawn_cleanup_remote_path_maybe_sudo, wrap_low_priority_cmd, CANCEL_CLEANUP_TIMEOUT,
 };
 use super::TransferManager;
 use crate::error::{AppError, AppResult};
@@ -301,16 +301,17 @@ impl TransferManager {
                     if cancelled {
                         reader_cancel.cancel();
                         drop(read_rx);
-                        let _ = write_half.close().await;
-                        let _ = reader_task.await;
-                        let _ = drain.handle.await;
+                        let _ =
+                            tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, write_half.close()).await;
+                        let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, reader_task).await;
+                        let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, drain.handle).await;
                         return Err(AppError::Cancelled("传输已取消".into()));
                     }
                     if transport_closed {
                         reader_cancel.cancel();
                         drop(read_rx);
-                        let _ = reader_task.await;
-                        let _ = drain.handle.await;
+                        let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, reader_task).await;
+                        let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, drain.handle).await;
                         return Err(AppError::Offline("SSH 连接已断开".into()));
                     }
                     if early_remote_exit || write_err.is_some() {
@@ -361,7 +362,11 @@ impl TransferManager {
                         Ok(bytes)
                     }
                     Err(err) => {
-                        cleanup_remote_path_maybe_sudo(conn, &staged, device_pw, use_sudo).await;
+                        if matches!(err, AppError::Cancelled(_)) {
+                            spawn_cleanup_remote_path_maybe_sudo(conn, &staged, device_pw, use_sudo);
+                        } else {
+                            cleanup_remote_path_maybe_sudo(conn, &staged, device_pw, use_sudo).await;
+                        }
                         Err(err)
                     }
                 }
@@ -427,26 +432,39 @@ impl TransferManager {
                 }
                 let n = tokio::select! {
                     _ = cancel.cancelled() => return Err(AppError::Cancelled("传输已取消".into())),
+                    _ = conn.wait_closed() => return Err(AppError::Offline("SSH 连接已断开".into())),
                     r = reader.read(&mut buf) => r?,
                 };
                 if n == 0 {
                     break;
                 }
-                writer.write_all(&buf[..n]).await?;
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(AppError::Cancelled("传输已取消".into())),
+                    _ = conn.wait_closed() => return Err(AppError::Offline("SSH 连接已断开".into())),
+                    w = writer.write_all(&buf[..n]) => w?,
+                }
                 done += n as u64;
                 if last_emit.elapsed() >= Duration::from_millis(120) {
                     self.emit_progress(job_id, done, speed.sample(done));
                     last_emit = Instant::now();
                 }
             }
-            writer.flush().await?;
-            writer.shutdown().await?;
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(AppError::Cancelled("传输已取消".into())),
+                _ = conn.wait_closed() => return Err(AppError::Offline("SSH 连接已断开".into())),
+                f = writer.flush() => f?,
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(AppError::Cancelled("传输已取消".into())),
+                _ = conn.wait_closed() => return Err(AppError::Offline("SSH 连接已断开".into())),
+                s = writer.shutdown() => s?,
+            }
             Ok(done)
         }
         .await;
 
         if res.is_err() {
-            let _ = sftp.remove_file(staged).await;
+            let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, sftp.remove_file(staged)).await;
         }
         res
     }

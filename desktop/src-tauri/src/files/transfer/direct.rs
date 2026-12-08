@@ -1,5 +1,5 @@
 use super::model::SpeedTracker;
-use super::remote_ops::{drain_channel, remote_has_cmd};
+use super::remote_ops::{drain_channel, remote_has_cmd, CANCEL_CLEANUP_TIMEOUT};
 use super::TransferManager;
 use crate::error::AppError;
 use crate::ssh::{shell_quote, SshConnection};
@@ -459,11 +459,14 @@ impl TransferManager {
         while listen_port.is_none() {
             let msg = tokio::select! {
                 _ = cancel.cancelled() => {
-                    let _ = dst_ch.close().await;
+                    let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, dst_ch.close()).await;
                     return DirectTransferOutcome::Fatal(AppError::Cancelled("传输已取消".into()));
                 }
+                _ = dst_conn.wait_closed() => {
+                    return DirectTransferOutcome::Fatal(AppError::Offline("目标设备 SSH 连接已断开".into()));
+                }
                 _ = tokio::time::sleep_until(ready_deadline) => {
-                    let _ = dst_ch.close().await;
+                    let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, dst_ch.close()).await;
                     return DirectTransferOutcome::Fallback("目标设备启动直连监听超时".into());
                 }
                 m = dst_ch.wait() => m,
@@ -553,9 +556,13 @@ impl TransferManager {
         loop {
             let msg = tokio::select! {
                 _ = cancel.cancelled() => {
-                    let _ = dst_ch.close().await;
-                    let _ = sender_task.await;
+                    let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, dst_ch.close()).await;
+                    let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, sender_task).await;
                     return DirectTransferOutcome::Fatal(AppError::Cancelled("传输已取消".into()));
+                }
+                _ = dst_conn.wait_closed() => {
+                    let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, sender_task).await;
+                    return DirectTransferOutcome::Fatal(AppError::Offline("目标设备 SSH 连接已断开".into()));
                 }
                 m = dst_ch.wait() => m,
             };

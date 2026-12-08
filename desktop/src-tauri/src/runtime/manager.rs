@@ -616,6 +616,30 @@ impl DeviceRuntimeManager {
         device_id: &str,
         wait_timeout: Duration,
     ) -> AppResult<(DeviceTransport, u64)> {
+        self.get_transport_inner(device_id, wait_timeout, None).await
+    }
+
+    /// Like `get_transport`, but aborts immediately if `cancel` is triggered while waiting
+    /// for a device connection to become ready.
+    pub async fn get_transport_cancellable(
+        &self,
+        device_id: &str,
+        wait_timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> AppResult<(DeviceTransport, u64)> {
+        self.get_transport_inner(device_id, wait_timeout, Some(cancel))
+            .await
+    }
+
+    async fn get_transport_inner(
+        &self,
+        device_id: &str,
+        wait_timeout: Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> AppResult<(DeviceTransport, u64)> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(AppError::Cancelled("传输已取消".into()));
+        }
         if let Some(pair) = self.try_get_transport_now(device_id) {
             return Ok(pair);
         }
@@ -627,6 +651,9 @@ impl DeviceRuntimeManager {
         let deadline = tokio::time::Instant::now() + wait_timeout;
         let mut last_retry_reason: Option<String> = None;
         loop {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(AppError::Cancelled("传输已取消".into()));
+            }
             if let Some(pair) = self.try_get_transport_now(device_id) {
                 return Ok(pair);
             }
@@ -652,7 +679,17 @@ impl DeviceRuntimeManager {
                 }
                 return Err(AppError::Timeout("等待设备连接就绪超时".into()));
             }
-            match tokio::time::timeout(remaining, rx.recv()).await {
+            let recv_res = if let Some(tok) = cancel {
+                tokio::select! {
+                    _ = tok.cancelled() => {
+                        return Err(AppError::Cancelled("传输已取消".into()));
+                    }
+                    r = tokio::time::timeout(remaining, rx.recv()) => r,
+                }
+            } else {
+                tokio::time::timeout(remaining, rx.recv()).await
+            };
+            match recv_res {
                 Ok(Ok(snap)) if snap.device_id == device_id => continue,
                 Ok(Ok(_)) => continue,
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
@@ -728,7 +765,9 @@ impl DeviceRuntimeManager {
         wait_timeout: Duration,
         cancel: &CancellationToken,
     ) -> AppResult<(DeviceTransport, u64)> {
-        let (primary, epoch) = self.get_transport(device_id, wait_timeout).await?;
+        let (primary, epoch) = self
+            .get_transport_cancellable(device_id, wait_timeout, cancel)
+            .await?;
         let DeviceTransport::Ssh(_) = primary else {
             return Ok((primary, epoch));
         };

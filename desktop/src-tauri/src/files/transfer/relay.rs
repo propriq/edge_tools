@@ -6,6 +6,7 @@ use super::remote_ops::{
     check_remote_free_space, cleanup_remote_path_maybe_sudo, estimate_remote_bytes,
     prepare_sudo_staged_path, probe_remote_dir_writable, remote_commit_staged_entries,
     remote_commit_staged_file, remote_has_cmd, spawn_channel_drain, wrap_low_priority_cmd,
+    CANCEL_CLEANUP_TIMEOUT,
 };
 use super::TransferManager;
 use crate::error::{AppError, AppResult};
@@ -465,6 +466,9 @@ impl TransferManager {
                     _ = cancel.cancelled() => {
                         return Err(AppError::Cancelled("传输已取消".into()));
                     }
+                    _ = src_conn.wait_closed() => {
+                        return Err(AppError::Offline("源设备 SSH 连接已断开".into()));
+                    }
                     _ = dst_drain.remote_closed.cancelled() => {
                         break;
                     }
@@ -479,6 +483,7 @@ impl TransferManager {
                         let vec = data.to_vec();
                         let send_ok = tokio::select! {
                             _ = cancel.cancelled() => return Err(AppError::Cancelled("传输已取消".into())),
+                            _ = src_conn.wait_closed() => return Err(AppError::Offline("源设备 SSH 连接已断开".into())),
                             _ = dst_drain.remote_closed.cancelled() => false,
                             s = pipe_tx.send(vec) => s.is_ok(),
                         };
@@ -506,7 +511,7 @@ impl TransferManager {
         .await;
 
         drop(pipe_tx);
-        let _ = src_ch.close().await;
+        let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, src_ch.close()).await;
         let write_stop = writer_task
             .await
             .map_err(|e| AppError::Internal(format!("中转写入任务异常: {e}")))?;
@@ -517,11 +522,11 @@ impl TransferManager {
                 | DstWriteStop::Cancelled(w)
                 | DstWriteStop::RemoteExited(w)
                 | DstWriteStop::WriteErr(w, _) => {
-                    let _ = w.close().await;
+                    let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, w.close()).await;
                 }
                 DstWriteStop::TransportClosed => {}
             }
-            let _ = dst_drain.handle.await;
+            let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, dst_drain.handle).await;
             return Err(err);
         }
 
@@ -554,12 +559,12 @@ impl TransferManager {
                 return Ok(done);
             }
             DstWriteStop::Cancelled(dst_write) => {
-                let _ = dst_write.close().await;
-                let _ = dst_drain.handle.await;
+                let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, dst_write.close()).await;
+                let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, dst_drain.handle).await;
                 return Err(AppError::Cancelled("传输已取消".into()));
             }
             DstWriteStop::TransportClosed => {
-                let _ = dst_drain.handle.await;
+                let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, dst_drain.handle).await;
                 return Err(AppError::Offline("目标设备 SSH 连接已断开".into()));
             }
             DstWriteStop::RemoteExited(dst_write) => {

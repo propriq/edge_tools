@@ -128,6 +128,10 @@ pub(super) async fn cleanup_remote_path(conn: &SshConnection, path: &str) {
     cleanup_remote_path_maybe_sudo(conn, path, None, false).await;
 }
 
+/// Bounded timeout for closing/joining SSH channels on cancel or error paths so a hung or
+/// half-open remote session can never stall transfer cleanup or hold semaphore permits.
+pub(super) const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
+
 pub(super) async fn cleanup_remote_path_maybe_sudo(
     conn: &SshConnection,
     path: &str,
@@ -146,6 +150,25 @@ pub(super) async fn cleanup_remote_path_maybe_sudo(
         let cmd = format!("sh -c {} _ {}", shell_quote(script), shell_quote(path));
         let _ = conn.exec(&cmd, Duration::from_secs(10)).await;
     }
+}
+
+/// Fire-and-forget remote staging cleanup used on cancellation paths so releasing endpoint
+/// concurrency slots never blocks waiting on an SSH round-trip to a busy/stalled device.
+pub(super) fn spawn_cleanup_remote_path_maybe_sudo(
+    conn: &std::sync::Arc<SshConnection>,
+    path: &str,
+    device_pw: Option<&str>,
+    use_sudo: bool,
+) {
+    if !path.contains(".edge-tools-") && !path.starts_with("/tmp/edge-tools-") {
+        return;
+    }
+    let conn = std::sync::Arc::clone(conn);
+    let path = path.to_string();
+    let pw = device_pw.map(ToString::to_string);
+    tokio::spawn(async move {
+        cleanup_remote_path_maybe_sudo(&conn, &path, pw.as_deref(), use_sudo).await;
+    });
 }
 
 pub(super) struct ChannelDrainOutcome {
@@ -259,7 +282,7 @@ pub(super) async fn drain_channel(
 ) -> AppResult<(i32, String, String)> {
     let (read_half, write_half) = channel.split();
     let res = drain_channel_read_half(read_half, cancel).await;
-    let _ = write_half.close().await;
+    let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, write_half.close()).await;
     let out = res?;
     Ok((out.exit_code, out.stdout, out.stderr))
 }

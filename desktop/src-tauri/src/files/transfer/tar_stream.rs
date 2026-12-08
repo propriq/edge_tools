@@ -2,7 +2,8 @@ use super::local_ops::local_commit_entries;
 use super::model::{is_permission_error, join_remote, SpeedTracker};
 use super::remote_ops::{
     cleanup_remote_path_maybe_sudo, prepare_sudo_staged_path, probe_remote_dir_writable,
-    remote_commit_staged_entries, spawn_channel_drain, wrap_low_priority_cmd,
+    remote_commit_staged_entries, spawn_channel_drain, spawn_cleanup_remote_path_maybe_sudo,
+    wrap_low_priority_cmd, CANCEL_CLEANUP_TIMEOUT,
 };
 use super::tar_codec::{
     append_local_to_tar, unpack_tar_safely, AsyncBridgeWriter, SyncChannelReader, TarStreamChunk,
@@ -172,16 +173,16 @@ impl TransferManager {
             if cancelled {
                 pack_cancel.cancel();
                 drop(rx);
-                let _ = write_half.close().await;
-                let _ = pack_handle.await;
-                let _ = drain.handle.await;
+                let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, write_half.close()).await;
+                let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, pack_handle).await;
+                let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, drain.handle).await;
                 return Err(AppError::Cancelled("传输已取消".into()));
             }
             if transport_closed {
                 pack_cancel.cancel();
                 drop(rx);
-                let _ = pack_handle.await;
-                let _ = drain.handle.await;
+                let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, pack_handle).await;
+                let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, drain.handle).await;
                 return Err(AppError::Offline("SSH 连接已断开".into()));
             }
             if early_remote_exit || write_err.is_some() {
@@ -230,7 +231,11 @@ impl TransferManager {
         .await;
 
         if let Err(err) = stream_res {
-            cleanup_remote_path_maybe_sudo(conn, &stage_dir, device_pw, use_sudo).await;
+            if matches!(err, AppError::Cancelled(_)) {
+                spawn_cleanup_remote_path_maybe_sudo(conn, &stage_dir, device_pw, use_sudo);
+            } else {
+                cleanup_remote_path_maybe_sudo(conn, &stage_dir, device_pw, use_sudo).await;
+            }
             return Err(err);
         }
 
@@ -352,8 +357,11 @@ impl TransferManager {
             loop {
                 let msg = tokio::select! {
                     _ = cancel.cancelled() => {
-                        let _ = channel.close().await;
+                        let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, channel.close()).await;
                         return Err(AppError::Cancelled("传输已取消".into()));
+                    }
+                    _ = conn.wait_closed() => {
+                        return Err(AppError::Offline("SSH 连接已断开".into()));
                     }
                     m = channel.wait() => m,
                 };
@@ -366,8 +374,11 @@ impl TransferManager {
                         let vec = data.to_vec();
                         tokio::select! {
                             _ = cancel.cancelled() => {
-                                let _ = channel.close().await;
+                                let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, channel.close()).await;
                                 return Err(AppError::Cancelled("传输已取消".into()));
+                            }
+                            _ = conn.wait_closed() => {
+                                return Err(AppError::Offline("SSH 连接已断开".into()));
                             }
                             res = tx.send(vec) => {
                                 res.map_err(|_| AppError::Io("本机解包线程提前退出".into()))?;

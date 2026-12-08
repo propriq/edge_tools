@@ -5,10 +5,36 @@ use super::{endpoint_key, TransferManager};
 use crate::error::{AppError, AppResult};
 use crate::files::service::FileEndpoint;
 use crate::runtime::{DeviceTransport, LeaseKind};
+use std::future::Future;
 use std::time::Duration;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+/// Grace window given to an in-flight transfer/extract future to finish local/SSH cleanup
+/// after cancellation before we drop it unconditionally so endpoint semaphore permits and
+/// device leases can never be leaked by a stalled channel or hung remote command.
+pub(super) const CANCEL_GRACE_TIMEOUT: Duration = Duration::from_millis(800);
+
+pub(super) async fn run_cancellable_with_grace<F>(
+    fut: F,
+    cancel: &CancellationToken,
+    grace: Duration,
+) -> AppResult<u64>
+where
+    F: Future<Output = AppResult<u64>>,
+{
+    tokio::pin!(fut);
+    tokio::select! {
+        res = &mut fut => res,
+        _ = cancel.cancelled() => {
+            match tokio::time::timeout(grace, &mut fut).await {
+                Ok(res) => res,
+                Err(_) => Err(AppError::Cancelled("传输已取消".into())),
+            }
+        }
+    }
+}
 
 impl TransferManager {
     pub(super) fn enqueue_job(
@@ -106,7 +132,7 @@ impl TransferManager {
         cancel: CancellationToken,
     ) {
         // Wait in `Queued` state until endpoint concurrency slots are available
-        let _permits = match self.acquire_endpoint_permits(&[&src, &dst], &cancel).await {
+        let permits = match self.acquire_endpoint_permits(&[&src, &dst], &cancel).await {
             Ok(p) => p,
             Err(_) => {
                 self.update_job(&job_id, |j| {
@@ -117,10 +143,18 @@ impl TransferManager {
             }
         };
 
+        if !self.try_mark_running(&job_id, &cancel) {
+            drop(permits);
+            return;
+        }
+
         let lease = LeaseKind::ActiveTransfer(job_id.clone());
         let mut leased_devices: Vec<String> = Vec::new();
 
         for ep in [&src, &dst] {
+            if cancel.is_cancelled() {
+                break;
+            }
             if let FileEndpoint::Device { device_id } = ep {
                 if !leased_devices.contains(device_id)
                     && self
@@ -134,11 +168,20 @@ impl TransferManager {
             }
         }
 
-        self.update_job(&job_id, |j| j.state = TransferState::Running);
+        let res = if cancel.is_cancelled() {
+            Err(AppError::Cancelled("传输已取消".into()))
+        } else {
+            run_cancellable_with_grace(
+                self.execute_job(&job_id, &src, &src_paths, &dst, &dst_dir, &cancel),
+                &cancel,
+                CANCEL_GRACE_TIMEOUT,
+            )
+            .await
+        };
 
-        let res = self
-            .execute_job(&job_id, &src, &src_paths, &dst, &dst_dir, &cancel)
-            .await;
+        // Release endpoint concurrency slots immediately once execution ends (or is force-aborted
+        // on cancel), without waiting on warm-pool lease eviction.
+        drop(permits);
 
         match res {
             Ok(total) => {
@@ -273,11 +316,46 @@ impl TransferManager {
         }
     }
 
+    /// Atomically transition a job from `Queued` -> `Running` unless it has already been cancelled.
+    pub(super) fn try_mark_running(&self, job_id: &str, cancel: &CancellationToken) -> bool {
+        let mut started = false;
+        let maybe_job = {
+            let mut guard = self.jobs.lock().unwrap();
+            if let Some(entry) = guard.get_mut(job_id) {
+                if !cancel.is_cancelled() && entry.job.state == TransferState::Queued {
+                    entry.job.state = TransferState::Running;
+                    started = true;
+                    Some(entry.job.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(job) = maybe_job {
+            self.sink.emit_job(job);
+        }
+        started
+    }
+
     pub(super) fn emit_progress(&self, job_id: &str, bytes_done: u64, speed_bps: u64) {
-        self.update_job(job_id, |j| {
-            j.bytes_done = bytes_done;
-            j.speed_bps = speed_bps;
-        });
+        let maybe_job = {
+            let mut guard = self.jobs.lock().unwrap();
+            if let Some(entry) = guard.get_mut(job_id) {
+                if entry.job.state != TransferState::Running {
+                    return;
+                }
+                entry.job.bytes_done = bytes_done;
+                entry.job.speed_bps = speed_bps;
+                Some(entry.job.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(job) = maybe_job {
+            self.sink.emit_job(job);
+        }
     }
 
     pub(super) fn update_job(&self, job_id: &str, f: impl FnOnce(&mut TransferJob)) {

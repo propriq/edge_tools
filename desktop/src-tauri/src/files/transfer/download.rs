@@ -3,7 +3,9 @@ use super::model::{
     extract_basename, is_permission_error, split_remote_common_parent, SpeedTracker,
     STREAM_BUF_SIZE,
 };
-use super::remote_ops::{estimate_remote_bytes, remote_has_cmd, wrap_low_priority_cmd};
+use super::remote_ops::{
+    estimate_remote_bytes, remote_has_cmd, wrap_low_priority_cmd, CANCEL_CLEANUP_TIMEOUT,
+};
 use super::TransferManager;
 use crate::error::{AppError, AppResult};
 use crate::files::service::{resolve_local, resolve_remote};
@@ -230,8 +232,11 @@ impl TransferManager {
             loop {
                 let msg = tokio::select! {
                     _ = cancel.cancelled() => {
-                        let _ = channel.close().await;
+                        let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, channel.close()).await;
                         return Err(AppError::Cancelled("传输已取消".into()));
+                    }
+                    _ = conn.wait_closed() => {
+                        return Err(AppError::Offline("SSH 连接已断开".into()));
                     }
                     m = channel.wait() => m,
                 };
@@ -244,8 +249,11 @@ impl TransferManager {
                         let vec = data.to_vec();
                         tokio::select! {
                             _ = cancel.cancelled() => {
-                                let _ = channel.close().await;
+                                let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, channel.close()).await;
                                 return Err(AppError::Cancelled("传输已取消".into()));
+                            }
+                            _ = conn.wait_closed() => {
+                                return Err(AppError::Offline("SSH 连接已断开".into()));
                             }
                             res = write_tx.send(vec) => {
                                 res.map_err(|_| AppError::Io("本机落盘写入线程提前退出".into()))?;
@@ -272,7 +280,7 @@ impl TransferManager {
         .await;
 
         drop(write_tx);
-        let _ = channel.close().await;
+        let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, channel.close()).await;
         let write_res = writer_task
             .await
             .map_err(|e| AppError::Internal(format!("写入任务异常: {e}")))?;
@@ -318,6 +326,7 @@ impl TransferManager {
                 }
                 let n = tokio::select! {
                     _ = cancel.cancelled() => return Err(AppError::Cancelled("传输已取消".into())),
+                    _ = conn.wait_closed() => return Err(AppError::Offline("SSH 连接已断开".into())),
                     r = reader.read(&mut buf) => r?,
                 };
                 if n == 0 {
