@@ -17,7 +17,10 @@ import type {
 import {
   exportMessagesToText,
   makeSubtopicKey,
+  mergeSavedBroker,
   pushPublishHistory,
+  removeBrokerFromList,
+  resolveEffectiveBrokerId,
   tryPrettyJson,
   validateMqttTopicFilter,
   type MqttDeviceUiState,
@@ -243,10 +246,7 @@ export function useMqttActions({
 
     try {
       const st = await api.mqttDeviceState(targetDevId);
-      const targetBrokerId =
-        (st.profile.brokerId && brokers.some((b) => b.id === st.profile.brokerId)
-          ? st.profile.brokerId
-          : null) || brokers[0]?.id;
+      const targetBrokerId = resolveEffectiveBrokerId(st.profile.brokerId, brokers);
       if (!targetBrokerId) {
         setBrokerModalOpen(true);
         toast("请先创建一个 MQTT Broker", undefined, "info");
@@ -674,21 +674,12 @@ export function useMqttActions({
   };
 
   const handleBrokerSaved = (saved: MqttBrokerRecord, options?: { connectNow?: boolean }) => {
-    setBrokers((prev) =>
-      prev.some((b) => b.id === saved.id)
-        ? prev.map((b) => (b.id === saved.id ? saved : b))
-        : [...prev, saved],
-    );
+    setBrokers((prev) => mergeSavedBroker(prev, saved));
     if (!activeDeviceId) return;
     if (options?.connectNow) {
       void connectDeviceToBroker(activeDeviceId, saved.id)
         .then(() => toast("Broker 已保存并连接", saved.name, "ok"))
         .catch((err) => toast("连接失败", extractErrorMessage(err), "warn"));
-    } else if (!activeProfile?.brokerId) {
-      void api
-        .mqttSaveProfile(activeDeviceId, saved.id, activeProfile?.clientId || "")
-        .then((prof) => setProfilesByDev((prev) => ({ ...prev, [activeDeviceId]: prof })))
-        .catch(() => {});
     } else if (isConnActive && activeSummary?.brokerId === saved.id) {
       void connectDeviceToBroker(activeDeviceId, saved.id)
         .then(() => toast("已应用新配置并重连", saved.name, "ok"))
@@ -696,8 +687,22 @@ export function useMqttActions({
     }
   };
 
+  const handleSetDefaultBroker = async (brokerId: string) => {
+    if (!brokerId) return;
+    const target = brokers.find((b) => b.id === brokerId);
+    if (target?.isDefault) return;
+    try {
+      const updated = await api.mqttSetDefaultBroker(brokerId);
+      setBrokers(updated);
+      const picked = updated.find((b) => b.id === brokerId) || target;
+      toast("已设为默认 Broker", picked ? `${picked.name}（新设备默认使用）` : undefined, "ok");
+    } catch (err) {
+      toast("设置默认 Broker 失败", extractErrorMessage(err), "warn");
+    }
+  };
+
   const handleBrokerDeleted = (id: string) => {
-    setBrokers((prev) => prev.filter((b) => b.id !== id));
+    setBrokers((prev) => removeBrokerFromList(prev, id));
   };
 
   return {
@@ -730,6 +735,7 @@ export function useMqttActions({
     handleResendFromMsg,
     handlePublish,
     handleBrokerSaved,
+    handleSetDefaultBroker,
     handleBrokerDeleted,
   };
 }

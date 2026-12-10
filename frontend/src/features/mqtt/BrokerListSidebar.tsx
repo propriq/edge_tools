@@ -1,5 +1,6 @@
-import { Copy, Plus, Trash2 } from "lucide-react";
+import { Copy, Plus, Star, Trash2 } from "lucide-react";
 import type { MqttBrokerRecord } from "../../core/types";
+import { resolveDefaultBroker } from "./mqttHelpers";
 
 interface BrokerListSidebarProps {
   brokers: MqttBrokerRecord[];
@@ -7,6 +8,7 @@ interface BrokerListSidebarProps {
   confirmDeleteId: string | null;
   onSelect: (b: MqttBrokerRecord) => void;
   onCreateNew: () => void;
+  onSetDefault: (b: MqttBrokerRecord) => void;
   onClone: (b: MqttBrokerRecord) => void;
   onAskDelete: (id: string) => void;
   onConfirmDelete: (b: MqttBrokerRecord) => void;
@@ -18,10 +20,13 @@ export function BrokerListSidebar({
   confirmDeleteId,
   onSelect,
   onCreateNew,
+  onSetDefault,
   onClone,
   onAskDelete,
   onConfirmDelete,
 }: BrokerListSidebarProps) {
+  const defaultBrokerId = resolveDefaultBroker(brokers)?.id || "";
+
   return (
     <aside className="mq-bm-list">
       <div className="mq-bm-list-h">
@@ -33,6 +38,7 @@ export function BrokerListSidebar({
       <div className="mq-bm-items">
         {brokers.map((b) => {
           const tr = (b.transport || (b.useTls ? "tls" : "tcp")).toUpperCase();
+          const isDef = b.id === defaultBrokerId;
           return (
             <div
               key={b.id}
@@ -42,6 +48,7 @@ export function BrokerListSidebar({
               <div className="mq-bm-item-main">
                 <div className="mq-bm-item-top">
                   <b>{b.name}</b>
+                  {isDef && <span className="mq-bm-badge is-default">默认</span>}
                   <span className="mq-bm-badge">{tr}</span>
                   {b.protocolVersion === "5.0" && (
                     <span className="mq-bm-badge is-v5">v5</span>
@@ -63,6 +70,16 @@ export function BrokerListSidebar({
                   </button>
                 ) : (
                   <>
+                    {!isDef && (
+                      <button
+                        type="button"
+                        className="mini"
+                        title="设为默认 Broker（新设备优先使用）"
+                        onClick={() => onSetDefault(b)}
+                      >
+                        <Star className="ic xs" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="mini"

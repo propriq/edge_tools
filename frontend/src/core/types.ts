@@ -573,6 +573,7 @@ export interface MqttBrokerRecord {
   viaDeviceSsh: boolean;
   keepAliveSecs: number;
   cleanSession: boolean;
+  isDefault?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -597,6 +598,7 @@ export interface UpsertMqttBrokerInput {
   viaDeviceSsh?: boolean;
   keepAliveSecs?: number;
   cleanSession?: boolean;
+  isDefault?: boolean;
 }
 
 export interface MqttBrokerTestInput {
@@ -619,6 +621,7 @@ export interface MqttBrokerTestInput {
   viaDeviceSsh?: boolean;
   keepAliveSecs?: number;
   cleanSession?: boolean;
+  isDefault?: boolean;
 }
 
 export interface MqttBrokerTestResult {

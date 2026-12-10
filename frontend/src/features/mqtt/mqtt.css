@@ -353,9 +353,106 @@
 .mq-cc-list {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   max-height: 176px;
   overflow-y: auto;
+}
+.mq-cc-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: 7px;
+  padding-right: 4px;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+.mq-cc-row:hover {
+  background: var(--bg-hover);
+}
+.mq-cc-row.is-on {
+  background: color-mix(in srgb, var(--accent-soft) 68%, transparent);
+}
+.mq-cc-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.mq-cc-row-name {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.mq-cc-row-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 520;
+}
+.mq-cc-row.is-on .mq-cc-row-label {
+  color: var(--accent);
+  font-weight: 600;
+}
+.mq-cc-row-main code {
+  font-size: 10.5px;
+  color: var(--fg-3);
+  flex-shrink: 0;
+}
+.mq-cc-row-check {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.mq-default-tag {
+  font-size: 9.5px;
+  font-weight: 620;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.mq-cc-row-star {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-3);
+  opacity: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    opacity var(--dur-fast) var(--ease-out),
+    background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+.mq-cc-row:hover .mq-cc-row-star,
+.mq-cc-row:focus-within .mq-cc-row-star,
+.mq-cc-row-star.is-default {
+  opacity: 1;
+}
+.mq-cc-row-star:hover:not(:disabled) {
+  background: var(--bg-surface);
+  color: var(--accent);
+}
+.mq-cc-row-star.is-default {
+  color: var(--accent);
+  cursor: default;
 }
 .mq-cc-cid {
   display: flex;
@@ -1769,6 +1866,45 @@
 .mq-bm-badge.is-v5 {
   background: var(--accent-soft);
   color: var(--accent);
+}
+.mq-bm-badge.is-default {
+  font-family: var(--font-sans);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.mq-bm-default-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-panel);
+  font-size: 12px;
+  color: var(--fg);
+  cursor: pointer;
+  user-select: none;
+}
+.mq-bm-default-toggle.is-locked {
+  cursor: default;
+}
+.mq-bm-default-toggle input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: inherit;
+}
+.mq-bm-default-toggle span {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px;
+  font-weight: 520;
+}
+.mq-bm-default-toggle em {
+  font-style: normal;
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--fg-3);
 }
 
 .mq-bm-form {

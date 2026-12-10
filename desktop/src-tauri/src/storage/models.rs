@@ -440,6 +440,8 @@ pub struct MqttBrokerRecord {
     pub via_device_ssh: bool,
     pub keep_alive_secs: u16,
     pub clean_session: bool,
+    #[serde(default)]
+    pub is_default: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -466,6 +468,7 @@ pub struct UpsertMqttBrokerInput {
     pub via_device_ssh: Option<bool>,
     pub keep_alive_secs: Option<u16>,
     pub clean_session: Option<bool>,
+    pub is_default: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -180,6 +180,16 @@ pub async fn mqtt_broker_upsert(
 }
 
 #[tauri::command]
+pub async fn mqtt_broker_set_default(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    id: String,
+) -> AppResult<Vec<MqttBrokerRecord>> {
+    require_trusted_window(&caller)?;
+    state.storage.set_default_mqtt_broker(&id)
+}
+
+#[tauri::command]
 pub async fn mqtt_broker_delete(
     caller: Webview,
     state: State<'_, AppCoreState>,

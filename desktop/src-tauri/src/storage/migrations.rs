@@ -195,6 +195,14 @@ CREATE TABLE IF NOT EXISTS web_shortcuts (
 CREATE INDEX IF NOT EXISTS idx_web_shortcuts_device ON web_shortcuts(device_id, sort_order);
 "#;
 
+const MIGRATION_009: &str = r#"
+ALTER TABLE mqtt_brokers ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0;
+UPDATE mqtt_brokers
+   SET is_default = 1
+ WHERE id = (SELECT id FROM mqtt_brokers ORDER BY created_at ASC, name ASC LIMIT 1)
+   AND NOT EXISTS (SELECT 1 FROM mqtt_brokers WHERE is_default != 0);
+"#;
+
 pub fn run_migrations(conn: &Connection) -> AppResult<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -218,6 +226,7 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
     apply_once(conn, "006_v2_mqtt_direction", MIGRATION_006)?;
     apply_once(conn, "007_v2_mqtt_broker_options", MIGRATION_007)?;
     apply_once(conn, "008_v2_web_shortcuts", MIGRATION_008)?;
+    apply_once(conn, "009_v2_mqtt_default_broker", MIGRATION_009)?;
     seed_defaults(conn)?;
     seed_default_highlights(conn)?;
     Ok(())

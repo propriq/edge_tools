@@ -376,6 +376,11 @@ impl Storage {
 
         if sections.mqtt {
             // MQTT Brokers (credentials are intentionally excluded from bundles; overwrite preserves local passwords)
+            let mut has_local_default: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mqtt_brokers WHERE is_default != 0)",
+                [],
+                |row| row.get(0),
+            )?;
             for broker in &bundle.mqtt_brokers {
                 let id = broker.id.trim();
                 let name = broker.name.trim();
@@ -404,12 +409,19 @@ impl Storage {
                 } else {
                     broker.updated_at.as_str()
                 };
+                let apply_default = broker.is_default && (overwrite || !has_local_default);
+                if apply_default {
+                    tx.execute(
+                        "UPDATE mqtt_brokers SET is_default = 0 WHERE id != ?1",
+                        [id],
+                    )?;
+                }
                 let sql = if overwrite {
                     "INSERT INTO mqtt_brokers (
                         id, name, host, port, client_id, protocol_version, transport, ws_path,
                         username, use_tls, tls_insecure, ca_cert_path, client_cert_path, client_key_path,
-                        via_device_ssh, keep_alive_secs, clean_session, created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                        via_device_ssh, keep_alive_secs, clean_session, is_default, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                      ON CONFLICT(id) DO UPDATE SET
                         name = excluded.name,
                         host = excluded.host,
@@ -427,13 +439,14 @@ impl Storage {
                         via_device_ssh = excluded.via_device_ssh,
                         keep_alive_secs = excluded.keep_alive_secs,
                         clean_session = excluded.clean_session,
+                        is_default = excluded.is_default,
                         updated_at = excluded.updated_at"
                 } else {
                     "INSERT OR IGNORE INTO mqtt_brokers (
                         id, name, host, port, client_id, protocol_version, transport, ws_path,
                         username, use_tls, tls_insecure, ca_cert_path, client_cert_path, client_key_path,
-                        via_device_ssh, keep_alive_secs, clean_session, created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"
+                        via_device_ssh, keep_alive_secs, clean_session, is_default, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)"
                 };
                 let changed = tx.execute(
                     sql,
@@ -455,11 +468,28 @@ impl Storage {
                         i64::from(broker.via_device_ssh),
                         i64::from(keep_alive_secs),
                         i64::from(broker.clean_session),
+                        i64::from(apply_default),
                         created_at,
                         updated_at,
                     ],
                 )?;
+                if apply_default && changed > 0 {
+                    has_local_default = true;
+                }
                 report.mqtt_brokers_imported += changed;
+            }
+            let has_any_default: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mqtt_brokers WHERE is_default != 0)",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_any_default {
+                tx.execute(
+                    "UPDATE mqtt_brokers
+                        SET is_default = 1
+                      WHERE id = (SELECT id FROM mqtt_brokers ORDER BY created_at ASC, name ASC LIMIT 1)",
+                    [],
+                )?;
             }
 
             // Per-device MQTT subscription groups (skip any orphaned device_id safely)
@@ -659,6 +689,7 @@ mod tests {
                 via_device_ssh: Some(true),
                 keep_alive_secs: Some(45),
                 clean_session: Some(false),
+                is_default: None,
             })
             .unwrap();
 

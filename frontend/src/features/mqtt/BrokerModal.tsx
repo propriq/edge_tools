@@ -26,6 +26,8 @@ import {
   defaultPortForTransport,
   formatBrokerEndpoint,
   generateRandomClientId,
+  removeBrokerFromList,
+  resolveDefaultBroker,
 } from "./mqttHelpers";
 
 interface BrokerModalProps {
@@ -36,6 +38,7 @@ interface BrokerModalProps {
   activeDeviceName?: string;
   onClose: () => void;
   onSaved: (broker: MqttBrokerRecord, options?: { connectNow?: boolean }) => void;
+  onSetDefault: (brokerId: string) => void;
   onDeleted: (brokerId: string) => void;
   onToast: (title: string, desc?: string, tone?: "info" | "ok" | "warn") => void;
 }
@@ -50,6 +53,7 @@ export function BrokerModal({
   activeDeviceName,
   onClose,
   onSaved,
+  onSetDefault,
   onDeleted,
   onToast,
 }: BrokerModalProps) {
@@ -72,6 +76,7 @@ export function BrokerModal({
   const [caCertPath, setCaCertPath] = useState("");
   const [clientCertPath, setClientCertPath] = useState("");
   const [clientKeyPath, setClientKeyPath] = useState("");
+  const [isDefault, setIsDefault] = useState(false);
 
   const [advOpen, setAdvOpen] = useState(false);
   const [fieldError, setFieldError] = useState<string | null>(null);
@@ -104,6 +109,7 @@ export function BrokerModal({
       setCaCertPath("");
       setClientCertPath("");
       setClientKeyPath("");
+      setIsDefault(brokers.length === 0);
       setAdvOpen(false);
     } else {
       const tr: MqttTransport = b.transport || (b.useTls ? "tls" : "tcp");
@@ -125,6 +131,7 @@ export function BrokerModal({
       setCaCertPath(b.caCertPath || "");
       setClientCertPath(b.clientCertPath || "");
       setClientKeyPath(b.clientKeyPath || "");
+      setIsDefault(Boolean(b.isDefault));
       setAdvOpen(
         Boolean(
           b.viaDeviceSsh ||
@@ -143,12 +150,17 @@ export function BrokerModal({
     if (!open) return;
     const found =
       (initialBrokerId ? brokers.find((b) => b.id === initialBrokerId) : null) ||
-      brokers[0] ||
-      null;
+      resolveDefaultBroker(brokers);
     hydrate(found);
   }, [open, initialBrokerId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const editing = selectedId ? brokers.find((b) => b.id === selectedId) || null : null;
+  const editingIsDefault = Boolean(editing && resolveDefaultBroker(brokers)?.id === editing.id);
+
+  useEffect(() => {
+    if (!open || !editing) return;
+    setIsDefault(editingIsDefault);
+  }, [open, editing?.id, editingIsDefault]);
   const isTls = transport === "tls" || transport === "wss";
   const isWs = transport === "ws" || transport === "wss";
   const parsedPort = Number(port);
@@ -192,6 +204,7 @@ export function BrokerModal({
     setClientId("");
     setPassword("");
     setClearPassword(false);
+    setIsDefault(false);
     setTestResult(null);
   };
 
@@ -246,6 +259,7 @@ export function BrokerModal({
         viaDeviceSsh,
         keepAliveSecs: Math.max(5, Math.min(3600, Number(keepAliveSecs) || 30)),
         cleanSession,
+        isDefault,
       });
       setTestResult(res);
     } catch (e) {
@@ -290,6 +304,7 @@ export function BrokerModal({
         viaDeviceSsh,
         keepAliveSecs: Math.max(5, Math.min(3600, Number(keepAliveSecs) || 30)),
         cleanSession,
+        isDefault,
       });
       onSaved(saved, { connectNow });
       if (connectNow) {
@@ -309,8 +324,8 @@ export function BrokerModal({
     try {
       await api.mqttDeleteBroker(b.id);
       onDeleted(b.id);
-      const next = brokers.find((x) => x.id !== b.id) || null;
-      hydrate(next);
+      const remaining = removeBrokerFromList(brokers, b.id);
+      hydrate(resolveDefaultBroker(remaining));
       onToast("已删除 Broker", b.name, "info");
     } catch (e) {
       onToast("删除失败", extractErrorMessage(e), "warn");
@@ -345,6 +360,7 @@ export function BrokerModal({
             confirmDeleteId={confirmDeleteId}
             onSelect={hydrate}
             onCreateNew={() => hydrate(null)}
+            onSetDefault={(b) => onSetDefault(b.id)}
             onClone={handleCloneBroker}
             onAskDelete={setConfirmDeleteId}
             onConfirmDelete={(b) => void handleDelete(b)}
@@ -549,6 +565,27 @@ export function BrokerModal({
               </div>
             </div>
           </div>
+
+          <label
+            className={`mq-bm-default-toggle ${editingIsDefault || brokers.length === 0 ? "is-locked" : ""}`}
+          >
+            <input
+              type="checkbox"
+              checked={isDefault}
+              disabled={editingIsDefault || brokers.length === 0}
+              onChange={(e) => setIsDefault(e.target.checked)}
+            />
+            <span>
+              设为默认 Broker
+              <em>
+                {brokers.length === 0
+                  ? "（首个 Broker 将自动设为默认）"
+                  : editingIsDefault
+                    ? "（当前默认，可在左侧列表将其他档案设为默认）"
+                    : "（新建或未指定 Broker 的设备将优先使用）"}
+              </em>
+            </span>
+          </label>
 
           <BrokerAdvancedSection
             open={advOpen}

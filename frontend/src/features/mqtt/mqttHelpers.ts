@@ -734,6 +734,51 @@ export function buildBrokerCloneName(baseName: string, existingNames: Set<string
   return `${clean} 副本 ${Date.now().toString().slice(-3)}`;
 }
 
+export function resolveDefaultBroker(
+  brokers: readonly MqttBrokerRecord[],
+): MqttBrokerRecord | null {
+  if (brokers.length === 0) return null;
+  return brokers.find((b) => b.isDefault) || brokers[0];
+}
+
+export function resolveEffectiveBrokerId(
+  profileBrokerId: string | null | undefined,
+  brokers: readonly MqttBrokerRecord[],
+): string {
+  if (profileBrokerId && brokers.some((b) => b.id === profileBrokerId)) {
+    return profileBrokerId;
+  }
+  return resolveDefaultBroker(brokers)?.id || "";
+}
+
+export function mergeSavedBroker(
+  brokers: readonly MqttBrokerRecord[],
+  saved: MqttBrokerRecord,
+): MqttBrokerRecord[] {
+  const exists = brokers.some((b) => b.id === saved.id);
+  const next = exists
+    ? brokers.map((b) => (b.id === saved.id ? saved : b))
+    : [...brokers, saved];
+  if (saved.isDefault) {
+    return next.map((b) => (b.id === saved.id ? { ...b, isDefault: true } : { ...b, isDefault: false }));
+  }
+  if (next.length > 0 && !next.some((b) => b.isDefault)) {
+    return next.map((b, idx) => ({ ...b, isDefault: idx === 0 }));
+  }
+  return next;
+}
+
+export function removeBrokerFromList(
+  brokers: readonly MqttBrokerRecord[],
+  deletedId: string,
+): MqttBrokerRecord[] {
+  const remaining = brokers.filter((b) => b.id !== deletedId);
+  if (remaining.length > 0 && !remaining.some((b) => b.isDefault)) {
+    return remaining.map((b, idx) => ({ ...b, isDefault: idx === 0 }));
+  }
+  return remaining;
+}
+
 /**
  * Validate MQTT 3.1.1 / 5.0 Topic Filter syntax (§4.7).
  * Returns an actionable error string, or null when valid.

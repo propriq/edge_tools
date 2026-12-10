@@ -5,7 +5,7 @@ import {
   decideScrollEventAction,
   decideWheelFollowAction,
 } from "../logScrollFollow";
-import type { MqttMessageRecord } from "../types";
+import type { MqttBrokerRecord, MqttMessageRecord } from "../types";
 import {
   buildBrokerCloneName,
   buildCompositeMutedKeys,
@@ -28,8 +28,12 @@ import {
   getMqttFormatCacheStats,
   getMqttLineFoldLimit,
   makeSubtopicKey,
+  mergeSavedBroker,
   normalizeSelectedMqttTopic,
   pushPublishHistory,
+  removeBrokerFromList,
+  resolveDefaultBroker,
+  resolveEffectiveBrokerId,
   shouldSkipMqttDiff,
   validateMqttTopicFilter,
 } from "../../features/mqtt/mqttHelpers";
@@ -365,5 +369,55 @@ describe("MQTT Topic Selection, JSON Diff & Bidirectional Correlation Helpers", 
     expect(full.lines.length).toBeGreaterThan(200);
     expect(getMqttLineFoldLimit("all")).toBe(Number.POSITIVE_INFINITY);
     expect(getMqttLineFoldLimit("compact")).toBe(20);
+  });
+
+  it("resolves default broker for new devices and keeps exactly one default across save/delete", () => {
+    const mk = (id: string, name: string, isDefault = false): MqttBrokerRecord => ({
+      id,
+      name,
+      host: "10.0.0.1",
+      port: 1883,
+      clientId: "",
+      protocolVersion: "3.1.1",
+      transport: "tcp",
+      wsPath: "/mqtt",
+      username: "",
+      hasPassword: false,
+      useTls: false,
+      tlsInsecure: false,
+      caCertPath: "",
+      clientCertPath: "",
+      clientKeyPath: "",
+      viaDeviceSsh: false,
+      keepAliveSecs: 30,
+      cleanSession: true,
+      isDefault,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    });
+
+    const a = mk("b1", "Alpha", false);
+    const b = mk("b2", "Beta", true);
+    const c = mk("b3", "Gamma", false);
+
+    // Unbound (new) device prefers the explicit default broker instead of index 0
+    expect(resolveDefaultBroker([a, b, c])?.id).toBe("b2");
+    expect(resolveEffectiveBrokerId(null, [a, b, c])).toBe("b2");
+    expect(resolveEffectiveBrokerId("deleted-id", [a, b, c])).toBe("b2");
+    // Device with an explicit valid binding keeps its chosen broker
+    expect(resolveEffectiveBrokerId("b3", [a, b, c])).toBe("b3");
+
+    // Saving a new non-default broker does not steal default from Beta
+    const d = mk("b4", "Delta", false);
+    const afterAddNonDefault = mergeSavedBroker([a, b, c], d);
+    expect(afterAddNonDefault.filter((x) => x.isDefault).map((x) => x.id)).toEqual(["b2"]);
+
+    // Saving a broker with isDefault = true clears previous default
+    const afterPromote = mergeSavedBroker(afterAddNonDefault, { ...c, isDefault: true });
+    expect(afterPromote.filter((x) => x.isDefault).map((x) => x.id)).toEqual(["b3"]);
+
+    // Deleting the default broker falls back to promoting the first remaining broker
+    const afterDeleteDefault = removeBrokerFromList(afterPromote, "b3");
+    expect(afterDeleteDefault.filter((x) => x.isDefault).map((x) => x.id)).toEqual(["b1"]);
   });
 });

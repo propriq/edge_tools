@@ -167,6 +167,7 @@ export function MqttWorkbench() {
           c.patchGlobalUi({ autoConnectOnSwitch: !c.globalUi.autoConnectOnSwitch })
         }
         onSelectBrokerAndApply={(id) => void c.handleSelectBrokerAndApply(id)}
+        onSetDefaultBroker={(id) => void c.handleSetDefaultBroker(id)}
         onSaveClientId={(cid, reconnect) => void c.handleSaveClientId(cid, reconnect)}
         onToggleConnect={() => void c.handleToggleConnect()}
         onToggleDeviceConnection={(id, live) => void c.handleToggleDeviceConnection(id, live)}
@@ -519,6 +520,7 @@ export function MqttWorkbench() {
         activeDeviceName={c.activeDevice?.name}
         onClose={() => c.setBrokerModalOpen(false)}
         onSaved={c.handleBrokerSaved}
+        onSetDefault={(id) => void c.handleSetDefaultBroker(id)}
         onDeleted={c.handleBrokerDeleted}
         onToast={c.toast}
       />

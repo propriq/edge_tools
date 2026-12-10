@@ -255,6 +255,7 @@ pub fn run() {
             commands::mqtt_bootstrap,
             commands::mqtt_device_state,
             commands::mqtt_broker_upsert,
+            commands::mqtt_broker_set_default,
             commands::mqtt_broker_delete,
             commands::mqtt_test_broker,
             commands::mqtt_profile_save,

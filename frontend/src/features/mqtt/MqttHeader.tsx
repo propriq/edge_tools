@@ -16,6 +16,7 @@ import {
   Search,
   Send,
   Settings2,
+  Star,
   Unplug,
   X,
 } from "lucide-react";
@@ -31,6 +32,7 @@ import type {
 import { MqttTypographyPopover } from "./MqttTypographyPopover";
 import {
   formatBrokerEndpoint,
+  resolveDefaultBroker,
   type MqttJsonFoldMode,
   type MqttLayoutMode,
 } from "./mqttHelpers";
@@ -72,6 +74,7 @@ interface MqttHeaderProps {
   onToggleFollowMain: () => void;
   onToggleAutoConnect: () => void;
   onSelectBrokerAndApply: (brokerId: string) => void;
+  onSetDefaultBroker: (brokerId: string) => void;
   onSaveClientId: (clientId: string, reconnectNow?: boolean) => void;
   onToggleConnect: () => void;
   onToggleDeviceConnection?: (deviceId: string, currentlyConnected: boolean) => void;
@@ -122,6 +125,7 @@ export function MqttHeader({
   onToggleFollowMain,
   onToggleAutoConnect,
   onSelectBrokerAndApply,
+  onSetDefaultBroker,
   onSaveClientId,
   onToggleConnect,
   onToggleDeviceConnection,
@@ -143,6 +147,7 @@ export function MqttHeader({
   const [clientIdDraft, setClientIdDraft] = useState("");
 
   const activeBroker = brokers.find((b) => b.id === effectiveBrokerId) || null;
+  const defaultBrokerId = resolveDefaultBroker(brokers)?.id || "";
   const isConnActive =
     activeSummary?.state === "connected" ||
     activeSummary?.state === "connecting" ||
@@ -462,29 +467,46 @@ export function MqttHeader({
             <div className="mq-cc-list">
               {brokers.map((b) => {
                 const isCur = b.id === effectiveBrokerId;
+                const isDef = b.id === defaultBrokerId;
                 return (
-                  <button
-                    key={b.id}
-                    type="button"
-                    className={`pop-item ${isCur ? "is-on" : ""}`}
-                    onClick={() => {
-                      setConnCardOpen(false);
-                      onSelectBrokerAndApply(b.id);
-                    }}
-                  >
-                    <span className="jump-item-name">
-                      {b.name}
-                      {b.viaDeviceSsh && (
-                        <span className="mq-ssh-tag" style={{ marginLeft: 5 }}>
-                          SSH
-                        </span>
-                      )}
-                    </span>
-                    <code>
-                      {b.host}:{b.port}
-                    </code>
-                    {isCur && <Check className="ic xs" />}
-                  </button>
+                  <div key={b.id} className={`mq-cc-row ${isCur ? "is-on" : ""}`}>
+                    <button
+                      type="button"
+                      className="mq-cc-row-main"
+                      onClick={() => {
+                        setConnCardOpen(false);
+                        onSelectBrokerAndApply(b.id);
+                      }}
+                    >
+                      <span className="mq-cc-row-name">
+                        <span className="mq-cc-row-label">{b.name}</span>
+                        {isDef && <span className="mq-default-tag">默认</span>}
+                        {b.viaDeviceSsh && <span className="mq-ssh-tag">SSH</span>}
+                      </span>
+                      <code>
+                        {b.host}:{b.port}
+                      </code>
+                      {isCur && <Check className="ic xs mq-cc-row-check" />}
+                    </button>
+                    {brokers.length > 1 && (
+                      <button
+                        type="button"
+                        className={`mq-cc-row-star ${isDef ? "is-default" : ""}`}
+                        disabled={isDef}
+                        title={
+                          isDef
+                            ? "当前默认 Broker（新设备优先使用）"
+                            : "设为默认 Broker（新设备优先使用）"
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSetDefaultBroker(b.id);
+                        }}
+                      >
+                        <Star className="ic xs" fill={isDef ? "currentColor" : "none"} />
+                      </button>
+                    )}
+                  </div>
                 );
               })}
             </div>

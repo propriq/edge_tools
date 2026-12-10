@@ -276,6 +276,8 @@ export const api = {
     call<MqttDeviceStatePayload>("mqtt_device_state", { deviceId }),
   mqttUpsertBroker: (input: UpsertMqttBrokerInput) =>
     call<MqttBrokerRecord>("mqtt_broker_upsert", { input }),
+  mqttSetDefaultBroker: (id: string) =>
+    call<MqttBrokerRecord[]>("mqtt_broker_set_default", { id }),
   mqttDeleteBroker: (id: string) => call<void>("mqtt_broker_delete", { id }),
   mqttTestBroker: (input: MqttBrokerTestInput) =>
     call<MqttBrokerTestResult>("mqtt_test_broker", { input }),

@@ -15,7 +15,7 @@ impl Storage {
         let mut stmt = conn.prepare(
             "SELECT id, name, host, port, client_id, protocol_version, transport, ws_path,
                     username, use_tls, tls_insecure, ca_cert_path, client_cert_path, client_key_path,
-                    via_device_ssh, keep_alive_secs, clean_session, created_at, updated_at
+                    via_device_ssh, keep_alive_secs, clean_session, is_default, created_at, updated_at
              FROM mqtt_brokers
              ORDER BY created_at ASC, name ASC",
         )?;
@@ -48,12 +48,24 @@ impl Storage {
                     via_device_ssh: row.get::<_, i64>(14)? != 0,
                     keep_alive_secs: row.get::<_, i64>(15)?.clamp(5, 3600) as u16,
                     clean_session: row.get::<_, i64>(16)? != 0,
-                    created_at: row.get(17)?,
-                    updated_at: row.get(18)?,
+                    is_default: row.get::<_, i64>(17)? != 0,
+                    created_at: row.get(18)?,
+                    updated_at: row.get(19)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn get_default_mqtt_broker_id(&self) -> AppResult<Option<String>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT id FROM mqtt_brokers ORDER BY is_default DESC, created_at ASC, name ASC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn get_mqtt_broker(&self, id: &str) -> AppResult<MqttBrokerRecord> {
@@ -62,7 +74,7 @@ impl Storage {
         conn.query_row(
             "SELECT id, name, host, port, client_id, protocol_version, transport, ws_path,
                     username, use_tls, tls_insecure, ca_cert_path, client_cert_path, client_key_path,
-                    via_device_ssh, keep_alive_secs, clean_session, created_at, updated_at
+                    via_device_ssh, keep_alive_secs, clean_session, is_default, created_at, updated_at
              FROM mqtt_brokers WHERE id = ?1",
             [id],
             |row| {
@@ -93,8 +105,9 @@ impl Storage {
                     via_device_ssh: row.get::<_, i64>(14)? != 0,
                     keep_alive_secs: row.get::<_, i64>(15)?.clamp(5, 3600) as u16,
                     clean_session: row.get::<_, i64>(16)? != 0,
-                    created_at: row.get(17)?,
-                    updated_at: row.get(18)?,
+                    is_default: row.get::<_, i64>(17)? != 0,
+                    created_at: row.get(18)?,
+                    updated_at: row.get(19)?,
                 })
             },
         )
@@ -144,12 +157,42 @@ impl Storage {
         {
             let mut conn = self.lock_conn()?;
             let tx = conn.transaction()?;
+
+            let existing_default: Option<bool> = tx
+                .query_row(
+                    "SELECT is_default != 0 FROM mqtt_brokers WHERE id = ?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let has_other_default: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mqtt_brokers WHERE id != ?1 AND is_default != 0)",
+                [&id],
+                |row| row.get(0),
+            )?;
+            let has_other_broker: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mqtt_brokers WHERE id != ?1)",
+                [&id],
+                |row| row.get(0),
+            )?;
+            let final_is_default = match input.is_default {
+                Some(true) => true,
+                Some(false) => !has_other_broker,
+                None => existing_default.unwrap_or(!has_other_default),
+            };
+            if final_is_default {
+                tx.execute(
+                    "UPDATE mqtt_brokers SET is_default = 0 WHERE id != ?1",
+                    [&id],
+                )?;
+            }
+
             tx.execute(
                 "INSERT INTO mqtt_brokers
                     (id, name, host, port, client_id, protocol_version, transport, ws_path,
                      username, use_tls, tls_insecure, ca_cert_path, client_cert_path, client_key_path,
-                     via_device_ssh, keep_alive_secs, clean_session, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)
+                     via_device_ssh, keep_alive_secs, clean_session, is_default, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     host = excluded.host,
@@ -167,6 +210,7 @@ impl Storage {
                     via_device_ssh = excluded.via_device_ssh,
                     keep_alive_secs = excluded.keep_alive_secs,
                     clean_session = excluded.clean_session,
+                    is_default = excluded.is_default,
                     updated_at = excluded.updated_at",
                 params![
                     id,
@@ -186,9 +230,29 @@ impl Storage {
                     i64::from(via_device_ssh),
                     i64::from(keep_alive_secs),
                     i64::from(clean_session),
+                    i64::from(final_is_default),
                     now
                 ],
             )?;
+
+            // Invariant: whenever at least one broker exists, exactly one is default.
+            let has_any_default: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mqtt_brokers WHERE is_default != 0)",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_any_default {
+                tx.execute(
+                    "UPDATE mqtt_brokers
+                        SET is_default = 1
+                      WHERE id = (
+                          SELECT id FROM mqtt_brokers
+                           ORDER BY CASE WHEN id = ?1 THEN 1 ELSE 0 END ASC, created_at ASC, name ASC
+                           LIMIT 1
+                      )",
+                    [&id],
+                )?;
+            }
 
             let skey = mqtt_broker_secret_key(&id);
             if input.clear_password.unwrap_or(false) {
@@ -204,6 +268,27 @@ impl Storage {
         self.get_mqtt_broker(&id)
     }
 
+    pub fn set_default_mqtt_broker(&self, id: &str) -> AppResult<Vec<MqttBrokerRecord>> {
+        {
+            let mut conn = self.lock_conn()?;
+            let tx = conn.transaction()?;
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mqtt_brokers WHERE id = ?1)",
+                [id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(AppError::NotFound(format!("MQTT Broker {id} 不存在")));
+            }
+            tx.execute(
+                "UPDATE mqtt_brokers SET is_default = CASE WHEN id = ?1 THEN 1 ELSE 0 END",
+                [id],
+            )?;
+            tx.commit()?;
+        }
+        self.list_mqtt_brokers()
+    }
+
     pub fn delete_mqtt_broker(&self, id: &str) -> AppResult<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
@@ -212,6 +297,19 @@ impl Storage {
             "DELETE FROM device_secrets WHERE secret_key = ?1",
             [mqtt_broker_secret_key(id)],
         )?;
+        let has_any_default: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mqtt_brokers WHERE is_default != 0)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_any_default {
+            tx.execute(
+                "UPDATE mqtt_brokers
+                    SET is_default = 1
+                  WHERE id = (SELECT id FROM mqtt_brokers ORDER BY created_at ASC, name ASC LIMIT 1)",
+                [],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -497,6 +595,7 @@ mod tests {
                 via_device_ssh: Some(false),
                 keep_alive_secs: Some(30),
                 clean_session: Some(true),
+                is_default: None,
             })
             .unwrap();
 
@@ -532,5 +631,69 @@ mod tests {
 
         store.delete_mqtt_broker(&broker.id).unwrap();
         assert!(store.get_mqtt_broker_password(&broker.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn mqtt_broker_default_selection_and_deletion_fallback() {
+        let dir = tempdir().unwrap();
+        let store = Storage::open(dir.path()).unwrap();
+
+        let make_input = |name: &str, host: &str, is_default: Option<bool>| UpsertMqttBrokerInput {
+            name: name.into(),
+            host: host.into(),
+            port: Some(1883),
+            is_default,
+            ..Default::default()
+        };
+
+        // First created broker becomes default automatically
+        let a = store
+            .upsert_mqtt_broker(make_input("Broker A", "10.0.0.1", None))
+            .unwrap();
+        assert!(a.is_default);
+        assert_eq!(
+            store.get_default_mqtt_broker_id().unwrap().as_deref(),
+            Some(a.id.as_str())
+        );
+
+        // Creating a second broker without setting default keeps A as default
+        let b = store
+            .upsert_mqtt_broker(make_input("Broker B", "10.0.0.2", Some(false)))
+            .unwrap();
+        assert!(!b.is_default);
+        assert!(store.get_mqtt_broker(&a.id).unwrap().is_default);
+
+        // Switching default explicitly moves default marker to B
+        let after_switch = store.set_default_mqtt_broker(&b.id).unwrap();
+        assert_eq!(after_switch.len(), 2);
+        assert!(!after_switch.iter().find(|x| x.id == a.id).unwrap().is_default);
+        assert!(after_switch.iter().find(|x| x.id == b.id).unwrap().is_default);
+        assert_eq!(
+            store.get_default_mqtt_broker_id().unwrap().as_deref(),
+            Some(b.id.as_str())
+        );
+
+        // Creating a third broker with is_default = true promotes C and clears B
+        let c = store
+            .upsert_mqtt_broker(make_input("Broker C", "10.0.0.3", Some(true)))
+            .unwrap();
+        assert!(c.is_default);
+        assert!(!store.get_mqtt_broker(&b.id).unwrap().is_default);
+
+        // Deleting current default promotes earliest remaining broker to default
+        store.delete_mqtt_broker(&c.id).unwrap();
+        let remaining = store.list_mqtt_brokers().unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining.iter().filter(|x| x.is_default).count(), 1);
+        assert_eq!(
+            store.get_default_mqtt_broker_id().unwrap().as_deref(),
+            Some(a.id.as_str())
+        );
+
+        // Setting default on a non-existent broker returns NotFound
+        assert!(matches!(
+            store.set_default_mqtt_broker("mqb-missing"),
+            Err(AppError::NotFound(_))
+        ));
     }
 }

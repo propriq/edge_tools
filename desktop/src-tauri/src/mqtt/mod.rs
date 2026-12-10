@@ -1217,10 +1217,16 @@ impl MqttService {
         broker_id: Option<String>,
     ) -> AppResult<MqttDeviceSummary> {
         let profile = self.storage.get_device_mqtt_profile(device_id)?;
-        let resolved_broker_id = broker_id
+        let resolved_broker_id = match broker_id
             .filter(|s| !s.trim().is_empty())
             .or(profile.broker_id.clone())
-            .ok_or_else(|| AppError::InvalidInput("请先选择或新建一个 MQTT Broker".into()))?;
+        {
+            Some(id) => id,
+            None => self
+                .storage
+                .get_default_mqtt_broker_id()?
+                .ok_or_else(|| AppError::InvalidInput("请先选择或新建一个 MQTT Broker".into()))?,
+        };
 
         // Persist device -> broker link
         self.storage.save_device_mqtt_profile(
@@ -1819,6 +1825,7 @@ impl MqttService {
             via_device_ssh: via_ssh,
             keep_alive_secs: input.keep_alive_secs.unwrap_or(15).clamp(5, 3600),
             clean_session: input.clean_session.unwrap_or(true),
+            is_default: false,
             created_at: String::new(),
             updated_at: String::new(),
         };

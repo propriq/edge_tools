@@ -29,6 +29,7 @@ import {
   loadGlobalUiState,
   parseSubtopicKey,
   prefixFromSubscriptionFilter,
+  resolveEffectiveBrokerId,
   saveAllDeviceUiState,
   saveGlobalUiState,
   type MqttDeviceUiState,
@@ -159,10 +160,7 @@ export function useMqttWorkbenchController() {
           !manuallyDisconnectedRef.current.has(devId) &&
           !autoConnectingRef.current.has(devId)
         ) {
-          const targetBrokerId =
-            (st.profile.brokerId && availBrokers.some((b) => b.id === st.profile.brokerId)
-              ? st.profile.brokerId
-              : null) || availBrokers[0]?.id;
+          const targetBrokerId = resolveEffectiveBrokerId(st.profile.brokerId, availBrokers);
           if (targetBrokerId) {
             autoConnectingRef.current.add(devId);
             void api
@@ -412,12 +410,7 @@ export function useMqttWorkbenchController() {
     setAnchor(null);
   }, [activeDeviceId]);
 
-  const effectiveBrokerId =
-    (activeProfile?.brokerId && brokers.some((b) => b.id === activeProfile.brokerId)
-      ? activeProfile.brokerId
-      : null) ||
-    brokers[0]?.id ||
-    "";
+  const effectiveBrokerId = resolveEffectiveBrokerId(activeProfile?.brokerId, brokers);
 
   const isConnActive =
     activeSummary?.state === "connected" ||
