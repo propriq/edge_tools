@@ -253,7 +253,6 @@ jobs:
           if [ -z "$TAG_NAME" ]; then
             TAG_NAME="v0.2.0-${GITHUB_RUN_NUMBER}"
           fi
-          VER="${TAG_NAME#v}"
           cat dist-all/SHA256SUMS-*.txt > dist-all/SHA256SUMS.txt
           rm -f dist-all/SHA256SUMS-*.txt
 
@@ -261,14 +260,10 @@ jobs:
           TAG_BODY="$(git for-each-ref "refs/tags/${TAG_NAME}" --format='%(contents:body)' | sed '/^[[:space:]]*$/d' || true)"
 
           {
-            echo "## Edge Tools ${TAG_NAME}"
-            echo ""
-            echo "面向机器人与边缘计算设备调试的跨平台桌面工作台（纯 Rust / Tauri v2 + React 18，零 Python / Node 运行时依赖）。"
-            echo ""
             if [ -n "$PREV_TAG" ]; then
-              echo "### 更新内容（${PREV_TAG} → ${TAG_NAME}）"
+              echo "## 更新内容（${PREV_TAG} → ${TAG_NAME}）"
             else
-              echo "### 更新内容"
+              echo "## 更新内容"
             fi
             echo ""
             if [ -n "$TAG_BODY" ]; then
@@ -283,22 +278,11 @@ jobs:
                 echo "- 常规维护与构建更新"
               fi
               echo ""
-              echo "> 完整提交对比：[${PREV_TAG}...${TAG_NAME}](https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG_NAME})"
+              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG_NAME}"
             else
               git log -n 15 --no-merges --pretty=format:'- %s (`%h`)'
               echo ""
             fi
-            echo ""
-            echo "### 三端安装包"
-            echo "- **macOS (Apple Silicon)**：\`Edge.Tools_${VER}_aarch64.dmg\` / \`Edge-Tools-macOS-arm64.app.zip\`"
-            echo "- **Windows x64**：NSIS \`Edge.Tools_${VER}_x64-setup.exe\`"
-            echo "- **Linux x64 (Ubuntu 22.04+)**：\`Edge.Tools_${VER}_amd64.AppImage\` / \`Edge.Tools_${VER}_amd64.deb\`"
-            echo ""
-            echo "> 下载后可配合 \`SHA256SUMS.txt\` 校验文件完整性。"
-            echo ""
-            echo "### 旧版（v1）数据迁移"
-            echo "- **同机升级**：首次启动自动只读迁移旧版设备、加密凭据与跳板机配置。"
-            echo "- **换机导入**：在 **设置 → 备份与迁移 → 选择旧版数据库…** 中导入旧版 \`edge_tools.db\` 即可。"
           } > release-notes.md
 
           PRERELEASE_FLAG=()
