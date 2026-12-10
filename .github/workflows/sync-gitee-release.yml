@@ -77,6 +77,18 @@ jobs:
               --output "$response" \
               --write-out '%{http_code}' \
               "${api}/releases")
+          else
+            existing_id=$(jq --exit-status --raw-output '.id' "$response")
+            status=$(curl --silent --show-error \
+              --request PATCH \
+              --header "Authorization: Bearer ${GITEE_TOKEN}" \
+              --data-urlencode "tag_name=${TAG_NAME}" \
+              --data-urlencode "name=Edge Tools ${TAG_NAME}" \
+              --data-urlencode "body=$(cat release-notes.md)" \
+              --data-urlencode "prerelease=${PRERELEASE}" \
+              --output "$response" \
+              --write-out '%{http_code}' \
+              "${api}/releases/${existing_id}")
           fi
 
           case "$status" in

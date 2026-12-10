@@ -233,6 +233,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout repository history for release notes
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v8
         with:
@@ -248,31 +253,54 @@ jobs:
           if [ -z "$TAG_NAME" ]; then
             TAG_NAME="v0.2.0-${GITHUB_RUN_NUMBER}"
           fi
+          VER="${TAG_NAME#v}"
           cat dist-all/SHA256SUMS-*.txt > dist-all/SHA256SUMS.txt
           rm -f dist-all/SHA256SUMS-*.txt
-          cat <<'EOF' | sed 's/^          //' > release-notes.md
-          ## Edge Tools
 
-          面向机器人与边缘计算设备调试的跨平台桌面工作台（纯 Rust / Tauri v2 + React 18，零 Python / Node 运行时依赖）。
+          PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)"
+          TAG_BODY="$(git for-each-ref "refs/tags/${TAG_NAME}" --format='%(contents:body)' | sed '/^[[:space:]]*$/d' || true)"
 
-          ### 三端安装包
-          - **macOS (Apple Silicon)**：`Edge Tools_*_aarch64.dmg` / `Edge-Tools-macOS-arm64.app.zip`
-          - **Windows x64**：NSIS `Edge Tools_*_x64-setup.exe`
-          - **Linux x64 (Ubuntu 22.04+)**：`Edge Tools_*_amd64.AppImage` / `Edge Tools_*_amd64.deb`
+          {
+            echo "## Edge Tools ${TAG_NAME}"
+            echo ""
+            echo "面向机器人与边缘计算设备调试的跨平台桌面工作台（纯 Rust / Tauri v2 + React 18，零 Python / Node 运行时依赖）。"
+            echo ""
+            if [ -n "$PREV_TAG" ]; then
+              echo "### 更新内容（${PREV_TAG} → ${TAG_NAME}）"
+            else
+              echo "### 更新内容"
+            fi
+            echo ""
+            if [ -n "$TAG_BODY" ]; then
+              echo "$TAG_BODY"
+              echo ""
+            fi
+            if [ -n "$PREV_TAG" ]; then
+              CHANGES="$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:'- %s (`%h`)' | grep -vE '^- chore\(release\):' || true)"
+              if [ -n "$CHANGES" ]; then
+                echo "$CHANGES"
+              else
+                echo "- 常规维护与构建更新"
+              fi
+              echo ""
+              echo "> 完整提交对比：[${PREV_TAG}...${TAG_NAME}](https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG_NAME})"
+            else
+              git log -n 15 --no-merges --pretty=format:'- %s (`%h`)'
+              echo ""
+            fi
+            echo ""
+            echo "### 三端安装包"
+            echo "- **macOS (Apple Silicon)**：\`Edge.Tools_${VER}_aarch64.dmg\` / \`Edge-Tools-macOS-arm64.app.zip\`"
+            echo "- **Windows x64**：NSIS \`Edge.Tools_${VER}_x64-setup.exe\`"
+            echo "- **Linux x64 (Ubuntu 22.04+)**：\`Edge.Tools_${VER}_amd64.AppImage\` / \`Edge.Tools_${VER}_amd64.deb\`"
+            echo ""
+            echo "> 下载后可配合 \`SHA256SUMS.txt\` 校验文件完整性。"
+            echo ""
+            echo "### 旧版（v1）数据迁移"
+            echo "- **同机升级**：首次启动自动只读迁移旧版设备、加密凭据与跳板机配置。"
+            echo "- **换机导入**：在 **设置 → 备份与迁移 → 选择旧版数据库…** 中导入旧版 \`edge_tools.db\` 即可。"
+          } > release-notes.md
 
-          > 下载后可配合 `SHA256SUMS.txt` 校验文件完整性。
-
-          ### 核心特性
-          - **单连接 SSH 多路复用与多跳跳板机**：一机一条底层通道，日志、分屏终端、文件传输、设备网页穿透与 MQTT SSH 隧道共享复用，支持整机与机内多板卡拓扑管理。
-          - **虚拟滚动高吞吐日志工作台**：按天归组、双窗格对比、正则/通配多关键字高亮、嵌入式 JSON 展开与全文件分布 Minimap。
-          - **高速双窗格文件与批量分发引擎**：大目录自动走 `tar` 流式管道 + 原子落盘，支持远端直传/中转、多机批量广播分发、远程解压与内置 CodeMirror 6 编辑器。
-          - **设备网页全代理与内置导航窗**：窗口级 SOCKS5 全代理 + WebRTC 媒体中继，透明穿透内网 Web / 相机 / 视频流；内置顶部导航栏，外部页面零 Tauri IPC 权限沙箱隔离，网页收藏持久化至 SQLite 并支持团队配置包同步。
-          - **独立 MQTT 调试台**：按子话题独立环形缓冲抗 100Hz+ 高频洪峰，支持相邻消息 JSON Diff、一键静音与经 SSH 隧道接入。
-
-          ### 旧版（v1）数据迁移
-          - **同机升级**：首次启动自动只读迁移旧版设备、加密凭据与跳板机配置。
-          - **换机导入**：在 **设置 → 备份与迁移 → 选择旧版数据库…** 中导入旧版 `edge_tools.db` 即可。
-          EOF
           PRERELEASE_FLAG=()
           if [[ "$TAG_NAME" == *-* ]]; then
             PRERELEASE_FLAG=(--prerelease)
