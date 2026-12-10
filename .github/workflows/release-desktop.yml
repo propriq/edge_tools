@@ -65,7 +65,16 @@ jobs:
           cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Build macOS bundle
-        run: npm --prefix desktop run build:mac
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        run: |
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            npm --prefix desktop run build:mac -- --config src-tauri/tauri.updater.conf.json
+          else
+            npm --prefix desktop run build:mac
+          fi
 
       - name: Package macOS release assets
         run: |
@@ -75,7 +84,12 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent \
             "desktop/src-tauri/target/release/bundle/macos/Edge Tools.app" \
             "release-macos/Edge-Tools-macOS-arm64.app.zip"
-          (cd release-macos && shasum -a 256 * > SHA256SUMS-macos.txt)
+          UPD_TAR="$(find desktop/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app.tar.gz' | head -n 1 || true)"
+          if [ -n "$UPD_TAR" ] && [ -f "${UPD_TAR}.sig" ]; then
+            cp "$UPD_TAR" "release-macos/Edge-Tools_aarch64.app.tar.gz"
+            cp "${UPD_TAR}.sig" "release-macos/Edge-Tools_aarch64.app.tar.gz.sig"
+          fi
+          (cd release-macos && shasum -a 256 *.dmg *.zip $(ls *.app.tar.gz 2>/dev/null || true) > SHA256SUMS-macos.txt)
           ls -lh release-macos/
 
       - name: Upload macOS artifact
@@ -127,7 +141,17 @@ jobs:
           cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Build Windows installer
-        run: npm --prefix desktop run build:win
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        run: |
+          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+            npm --prefix desktop run build:win -- --config src-tauri/tauri.updater.conf.json
+          } else {
+            npm --prefix desktop run build:win
+          }
 
       - name: Package Windows release assets
         shell: pwsh
@@ -137,9 +161,14 @@ jobs:
           if (-not $installer) {
             throw "Windows NSIS installer was not generated."
           }
-          Copy-Item -LiteralPath $installer.FullName -Destination "release-windows/$($installer.Name)"
-          $hash = Get-FileHash -LiteralPath "release-windows/$($installer.Name)" -Algorithm SHA256
-          "$($hash.Hash)  $($installer.Name)" | Set-Content -LiteralPath "release-windows/SHA256SUMS-windows.txt" -Encoding ascii
+          $safeName = $installer.Name -replace ' ', '-'
+          Copy-Item -LiteralPath $installer.FullName -Destination "release-windows/$safeName"
+          $sigPath = "$($installer.FullName).sig"
+          if (Test-Path -LiteralPath $sigPath) {
+            Copy-Item -LiteralPath $sigPath -Destination "release-windows/$safeName.sig"
+          }
+          $hash = Get-FileHash -LiteralPath "release-windows/$safeName" -Algorithm SHA256
+          "$($hash.Hash)  $safeName" | Set-Content -LiteralPath "release-windows/SHA256SUMS-windows.txt" -Encoding ascii
           Get-ChildItem release-windows
 
       - name: Upload Windows artifact
@@ -206,14 +235,34 @@ jobs:
           cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Build Linux packages
-        run: npm --prefix desktop run build:linux
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        run: |
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            npm --prefix desktop run build:linux -- --config src-tauri/tauri.updater.conf.json
+          else
+            npm --prefix desktop run build:linux
+          fi
 
       - name: Package Linux release assets
         run: |
           set -euo pipefail
           mkdir -p release-linux
-          cp desktop/src-tauri/target/release/bundle/appimage/*.AppImage release-linux/
-          cp desktop/src-tauri/target/release/bundle/deb/*.deb release-linux/
+          for f in desktop/src-tauri/target/release/bundle/appimage/*.AppImage; do
+            [ -f "$f" ] || continue
+            base="$(basename "$f" | tr ' ' '-')"
+            cp "$f" "release-linux/${base}"
+            if [ -f "${f}.sig" ]; then
+              cp "${f}.sig" "release-linux/${base}.sig"
+            fi
+          done
+          for f in desktop/src-tauri/target/release/bundle/deb/*.deb; do
+            [ -f "$f" ] || continue
+            base="$(basename "$f" | tr ' ' '-')"
+            cp "$f" "release-linux/${base}"
+          done
           (cd release-linux && sha256sum *.AppImage *.deb > SHA256SUMS-linux.txt)
           ls -lh release-linux/
 
@@ -284,6 +333,50 @@ jobs:
               echo ""
             fi
           } > release-notes.md
+
+          python3 - <<'PY'
+          import datetime, glob, json, os, urllib.parse
+
+          tag = os.environ["TAG_NAME"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          version = tag.lstrip("vV")
+          with open("release-notes.md", "r", encoding="utf-8") as f:
+              notes = f.read().strip()
+
+          def find_signed(pattern):
+              for path in sorted(glob.glob(os.path.join("dist-all", pattern))):
+                  sig_path = path + ".sig"
+                  if os.path.isfile(sig_path):
+                      name = os.path.basename(path)
+                      with open(sig_path, "r", encoding="utf-8") as sf:
+                          sig = sf.read().strip()
+                      url = f"https://github.com/{repo}/releases/download/{urllib.parse.quote(tag)}/{urllib.parse.quote(name)}"
+                      return {"signature": sig, "url": url}
+              return None
+
+          platforms = {}
+          for target, pat in [
+              ("darwin-aarch64", "*.app.tar.gz"),
+              ("windows-x86_64", "*-setup.exe"),
+              ("linux-x86_64", "*.AppImage"),
+          ]:
+              entry = find_signed(pat)
+              if entry:
+                  platforms[target] = entry
+
+          if platforms:
+              manifest = {
+                  "version": version,
+                  "notes": notes,
+                  "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "platforms": platforms,
+              }
+              with open("dist-all/latest.json", "w", encoding="utf-8") as out:
+                  json.dump(manifest, out, ensure_ascii=False, indent=2)
+              print("Generated signed dist-all/latest.json for:", list(platforms.keys()))
+          else:
+              print("No .sig artifacts found; skipping latest.json generation.")
+          PY
 
           PRERELEASE_FLAG=()
           if [[ "$TAG_NAME" == *-* ]]; then
@@ -402,5 +495,67 @@ jobs:
           if [ "$failed" -ne 0 ]; then
             echo "One or more Gitee uploads failed."
             exit 1
+          fi
+
+          # Generate and upload latest-gitee.json pointing to Gitee mirror URLs with identical minisign signatures
+          curl --fail --silent --show-error \
+            --header "Authorization: Bearer ${GITEE_TOKEN}" \
+            --output "$assets" \
+            "${api}/releases/${release_id}/attach_files"
+          TAG_NAME="$TAG_NAME" ASSETS_JSON="$assets" python3 - <<'PY'
+          import datetime, glob, json, os
+
+          tag = os.environ["TAG_NAME"]
+          version = tag.lstrip("vV")
+          with open("release-notes.md", "r", encoding="utf-8") as f:
+              notes = f.read().strip()
+          with open(os.environ["ASSETS_JSON"], "r", encoding="utf-8") as af:
+              gitee_assets = {a.get("name"): a.get("browser_download_url") for a in json.load(af) if a.get("name")}
+
+          def find_signed(pattern):
+              for path in sorted(glob.glob(os.path.join("dist-all", pattern))):
+                  sig_path = path + ".sig"
+                  name = os.path.basename(path)
+                  dl_url = gitee_assets.get(name)
+                  if os.path.isfile(sig_path) and dl_url:
+                      with open(sig_path, "r", encoding="utf-8") as sf:
+                          sig = sf.read().strip()
+                      return {"signature": sig, "url": dl_url}
+              return None
+
+          platforms = {}
+          for target, pat in [
+              ("darwin-aarch64", "*.app.tar.gz"),
+              ("windows-x86_64", "*-setup.exe"),
+              ("linux-x86_64", "*.AppImage"),
+          ]:
+              entry = find_signed(pat)
+              if entry:
+                  platforms[target] = entry
+
+          if platforms:
+              manifest = {
+                  "version": version,
+                  "notes": notes,
+                  "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "platforms": platforms,
+              }
+              with open("latest-gitee.json", "w", encoding="utf-8") as out:
+                  json.dump(manifest, out, ensure_ascii=False, indent=2)
+              print("Generated latest-gitee.json for:", list(platforms.keys()))
+          PY
+          if [ -f "latest-gitee.json" ]; then
+            OLD_ID="$(jq -r '.[] | select(.name == "latest-gitee.json") | .id' "$assets" | head -n 1 || true)"
+            if [ -n "$OLD_ID" ]; then
+              curl --silent --show-error --request DELETE \
+                --header "Authorization: Bearer ${GITEE_TOKEN}" \
+                "${api}/releases/${release_id}/attach_files/${OLD_ID}" >/dev/null || true
+            fi
+            curl --fail --silent --show-error \
+              --retry 3 \
+              --header "Authorization: Bearer ${GITEE_TOKEN}" \
+              --form "file=@latest-gitee.json" \
+              "${api}/releases/${release_id}/attach_files" >/dev/null
+            echo "Uploaded latest-gitee.json to Gitee Release."
           fi
           echo "Gitee Release: https://gitee.com/${GITEE_OWNER}/${GITEE_REPO}/releases/tag/${TAG_NAME}"

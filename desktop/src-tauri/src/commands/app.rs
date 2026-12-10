@@ -6,6 +6,7 @@ use crate::storage::{
     AppPreferences, Bookmark, DeviceGroup, DeviceRecord, HighlightRule, LegacyImportReport,
     TerminalSnippet, WebShortcutRecord,
 };
+use crate::updater::detect_package_format;
 use serde::Serialize;
 use tauri::{AppHandle, State, Webview};
 use tauri_plugin_opener::OpenerExt;
@@ -25,7 +26,11 @@ pub struct BootstrapPayload {
     pub transfers: Vec<TransferJob>,
     pub legacy_import: Option<LegacyImportReport>,
     pub app_version: String,
+    pub git_commit: String,
     pub platform: String,
+    pub arch: String,
+    pub package_format: String,
+    pub updater_configured: bool,
     pub data_dir: String,
     pub log_dir: String,
     pub render_mode: String,
@@ -51,7 +56,11 @@ pub async fn app_bootstrap(
         transfers: state.transfers.list_jobs(),
         legacy_import: state.legacy_import.clone(),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        git_commit: env!("EDGE_TOOLS_GIT_COMMIT").to_string(),
         platform: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        package_format: detect_package_format().to_string(),
+        updater_configured: state.updater.is_pubkey_configured(),
         data_dir: state.data_dir.to_string_lossy().into_owned(),
         log_dir: state.log_dir.to_string_lossy().into_owned(),
         render_mode: describe_render_mode(),
@@ -81,5 +90,19 @@ pub async fn open_log_directory(
     let _ = std::fs::create_dir_all(&state.log_dir);
     app.opener()
         .open_path(state.log_dir.to_string_lossy().into_owned(), None::<String>)
+        .map_err(|e| AppError::Io(e.to_string()))
+}
+
+#[tauri::command]
+pub async fn open_external_url(app: AppHandle, caller: Webview, url: String) -> AppResult<()> {
+    require_main(&caller)?;
+    let trimmed = url.trim();
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| AppError::InvalidInput("无效的外部链接地址".into()))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(AppError::InvalidInput("仅允许打开 http:// 或 https:// 链接".into()));
+    }
+    app.opener()
+        .open_url(parsed.as_str(), None::<String>)
         .map_err(|e| AppError::Io(e.to_string()))
 }

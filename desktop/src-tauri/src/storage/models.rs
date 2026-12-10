@@ -205,6 +205,12 @@ pub struct AppPreferences {
     pub terminal_idle_timeout_secs: u64,
     /// SSH keepalive interval in seconds for rapid disconnect detection
     pub keepalive_interval_secs: u64,
+    /// Update source strategy: "auto" (Gitee -> GitHub) | "gitee" | "github" | "custom"
+    pub update_source: String,
+    /// Optional custom LAN/mirror `latest.json` endpoint URL when `update_source == "custom"`
+    pub update_custom_url: String,
+    /// Silently check for updates once on startup (shows subtle badge only, never modal popup)
+    pub update_auto_check: bool,
 }
 
 impl Default for AppPreferences {
@@ -224,6 +230,9 @@ impl Default for AppPreferences {
             warm_idle_timeout_secs: 300,
             terminal_idle_timeout_secs: 3600,
             keepalive_interval_secs: 5,
+            update_source: "auto".into(),
+            update_custom_url: String::new(),
+            update_auto_check: true,
         }
     }
 }

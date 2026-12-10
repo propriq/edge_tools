@@ -235,6 +235,48 @@ export interface AppPreferences {
   warmIdleTimeoutSecs: number;
   terminalIdleTimeoutSecs: number;
   keepaliveIntervalSecs: number;
+  updateSource: "auto" | "gitee" | "github" | "custom" | string;
+  updateCustomUrl: string;
+  updateAutoCheck: boolean;
+}
+
+export type UpdateInstallMode = "inApp" | "debInstaller" | "installer" | "manual";
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  sourceUsed: string;
+  installMode: UpdateInstallMode;
+  packageFormat: string;
+  target: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string | null;
+  assetName: string | null;
+  assetSize: number | null;
+  signed: boolean;
+  pubkeyConfigured: boolean;
+  checkedAt: string;
+  warning: string | null;
+}
+
+export interface UpdateProgressEvent {
+  phase:
+    | "checking"
+    | "downloading"
+    | "verifying"
+    | "installing"
+    | "readyToRestart"
+    | "downloaded"
+    | "cancelled"
+    | "error";
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  message: string;
+  filePath: string | null;
+  sha256Verified: boolean;
 }
 
 export interface LegacyImportReport {
@@ -498,7 +540,11 @@ export interface BootstrapPayload {
   transfers: TransferJob[];
   legacyImport: LegacyImportReport | null;
   appVersion: string;
+  gitCommit?: string;
   platform: string;
+  arch?: string;
+  packageFormat?: string;
+  updaterConfigured?: boolean;
   dataDir: string;
   logDir?: string;
   renderMode?: string;

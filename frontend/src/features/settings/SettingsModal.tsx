@@ -7,6 +7,7 @@ import {
   Database,
   FolderOpen,
   Highlighter,
+  Info,
   Palette,
   Plus,
   RotateCcw,
@@ -28,6 +29,7 @@ import {
 import type { HighlightTone } from "../../core/types";
 import { DOCK_DENSITY_PRESETS } from "../chrome/dockTelemetry";
 import { useWorkbenchStore } from "../../store/useWorkbenchStore";
+import { AboutUpdateSection } from "./AboutUpdateSection";
 import { TeamBundleSection } from "./TeamBundleSection";
 
 const TONES: Array<{ id: HighlightTone; label: string }> = [
@@ -57,6 +59,11 @@ export function SettingsModal() {
   const setOpen = useWorkbenchStore((s) => s.setSettingsOpen);
 
   const prefs = useWorkbenchStore((s) => s.prefs);
+  const appVersion = useWorkbenchStore((s) => s.appVersion);
+  const gitCommit = useWorkbenchStore((s) => s.gitCommit);
+  const updateHasNew = useWorkbenchStore(
+    (s) => Boolean(s.updateState.result?.hasUpdate) || s.updateState.readyToRestart,
+  );
   const platform = useWorkbenchStore((s) => s.platform);
   const dataDir = useWorkbenchStore((s) => s.dataDir);
   const logDir = useWorkbenchStore((s) => s.logDir);
@@ -106,13 +113,20 @@ export function SettingsModal() {
   const uiThemes = getUiThemes();
   const termThemes = getTermThemes();
 
-  const navItems = [
+  const navItems: Array<{
+    id: string;
+    label: string;
+    icon: JSX.Element;
+    count?: number;
+    badgeDot?: boolean;
+  }> = [
     { id: "appearance", label: "外观与主题", icon: <Palette className="ic xs" /> },
     { id: "bookmarks", label: "目录书签", icon: <Bookmark className="ic xs" />, count: bookmarks.length },
     { id: "snippets", label: "常用命令", icon: <Terminal className="ic xs" />, count: snippets.length },
     { id: "highlights", label: "关键字高亮", icon: <Highlighter className="ic xs" />, count: highlightRules.length },
     { id: "connection", label: "日志与连接", icon: <Sliders className="ic xs" /> },
     { id: "team", label: "导入与导出", icon: <ArrowLeftRight className="ic xs" /> },
+    { id: "about", label: "关于与更新", icon: <Info className="ic xs" />, badgeDot: updateHasNew },
   ];
 
   const handleImportLegacyDb = async () => {
@@ -157,9 +171,19 @@ export function SettingsModal() {
               >
                 {item.icon}
                 <span>{item.label}</span>
+                {item.badgeDot && <i className="set-tab-dot" aria-hidden="true" />}
                 {item.count !== undefined && item.count > 0 && <em>{item.count}</em>}
               </button>
             ))}
+            <button
+              type="button"
+              className="set-nav-ver"
+              onClick={() => setOpen(true, "about")}
+              title="查看版本与检查更新"
+            >
+              <span>v{appVersion}</span>
+              {gitCommit && gitCommit !== "dev" && <code>{gitCommit}</code>}
+            </button>
           </nav>
 
           <div key={tab} className="set-pane is-tab-enter">
@@ -974,6 +998,8 @@ export function SettingsModal() {
                 </div>
               </>
             )}
+
+            {tab === "about" && <AboutUpdateSection />}
           </div>
         </div>
     </ModalDialog>

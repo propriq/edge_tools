@@ -152,6 +152,9 @@ export const useWorkbenchStore = create<WorkbenchState>()((...a) => {
         onBrowserTunnelsChanged: (count) => {
           set({ browserTunnelCount: count });
         },
+        onUpdateProgress: (ev) => {
+          get().handleUpdateProgress(ev);
+        },
       });
 
       try {
@@ -180,7 +183,11 @@ export const useWorkbenchStore = create<WorkbenchState>()((...a) => {
           booted: true,
           tauriMode: true,
           appVersion: boot.appVersion,
+          gitCommit: boot.gitCommit || "dev",
           platform: boot.platform,
+          arch: boot.arch || "",
+          packageFormat: boot.packageFormat || "",
+          updaterConfigured: Boolean(boot.updaterConfigured),
           dataDir: boot.dataDir || "",
           logDir: boot.logDir || "",
           renderMode: boot.renderMode || "",
@@ -240,6 +247,13 @@ export const useWorkbenchStore = create<WorkbenchState>()((...a) => {
         if (firstDev) {
           setBootAutoDeviceId(firstDev.id);
           await get().selectDevice(firstDev.id, { fromBoot: true });
+        }
+
+        // Silent non-intrusive startup update check (shows subtle dot on Settings icon only)
+        if (boot.preferences.updateAutoCheck !== false) {
+          window.setTimeout(() => {
+            void get().checkForUpdates({ silent: true });
+          }, 4000);
         }
       } catch (err) {
         applyWindowAppearance(DEFAULT_PREFS, get().monoFont, get().logFontWeight);

@@ -1,0 +1,55 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildDebInstallCommand,
+  buildDiagnosticsSummary,
+  formatInstallActionLabel,
+  formatPackageFormatLabel,
+  formatUpdateBytes,
+  formatUpdateSourceLabel,
+} from "../updateHelpers";
+
+describe("Update Helpers", () => {
+  it("formats package format, update source, and install action labels accurately", () => {
+    expect(formatPackageFormatLabel("macos-app", "macos")).toBe("macOS App");
+    expect(formatPackageFormatLabel("windows-nsis", "windows")).toBe("Windows NSIS");
+    expect(formatPackageFormatLabel("linux-appimage", "linux")).toBe("Linux AppImage");
+    expect(formatPackageFormatLabel("linux-deb", "linux")).toBe("Linux DEB");
+
+    expect(formatUpdateSourceLabel("gitee")).toBe("Gitee 镜像");
+    expect(formatUpdateSourceLabel("github")).toBe("GitHub Release");
+    expect(formatUpdateSourceLabel("custom")).toBe("自定义更新源");
+
+    expect(formatInstallActionLabel("inApp")).toBe("下载并应用内更新");
+    expect(formatInstallActionLabel("debInstaller")).toBe("下载 .deb 安装包");
+    expect(formatInstallActionLabel("installer")).toBe("下载新版安装包");
+    expect(formatInstallActionLabel("manual")).toBe("前往发布页下载");
+  });
+
+  it("formats byte sizes and safely shell-quotes Linux .deb install commands", () => {
+    expect(formatUpdateBytes(0)).toBe("0 B");
+    expect(formatUpdateBytes(512)).toBe("512 B");
+    expect(formatUpdateBytes(1536)).toBe("1.5 KB");
+    expect(formatUpdateBytes(14.5 * 1024 * 1024)).toBe("14.5 MB");
+
+    expect(buildDebInstallCommand("/home/user/Downloads/Edge-Tools_0.2.2_amd64.deb")).toBe(
+      "sudo apt install -y '/home/user/Downloads/Edge-Tools_0.2.2_amd64.deb'",
+    );
+    expect(buildDebInstallCommand("/tmp/o'reilly/pkg.deb")).toBe(
+      "sudo apt install -y '/tmp/o'\\''reilly/pkg.deb'",
+    );
+  });
+
+  it("builds a concise diagnostics summary for bug reports", () => {
+    const out = buildDiagnosticsSummary({
+      appVersion: "0.2.1",
+      gitCommit: "21ca674",
+      platform: "linux",
+      arch: "x86_64",
+      packageFormat: "linux-deb",
+      renderMode: "GPU 原生 DMA-BUF 加速",
+    });
+    expect(out).toContain("Edge Tools v0.2.1 (21ca674)");
+    expect(out).toContain("Platform: linux/x86_64 (Linux DEB)");
+    expect(out).toContain("Renderer: GPU 原生 DMA-BUF 加速");
+  });
+});

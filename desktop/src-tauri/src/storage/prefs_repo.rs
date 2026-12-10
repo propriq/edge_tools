@@ -292,6 +292,13 @@ impl Storage {
             clean.terminal_idle_timeout_secs = clean.terminal_idle_timeout_secs.clamp(60, 86_400);
         }
         clean.keepalive_interval_secs = clean.keepalive_interval_secs.clamp(2, 60);
+        if !matches!(
+            clean.update_source.as_str(),
+            "auto" | "gitee" | "github" | "custom"
+        ) {
+            clean.update_source = "auto".into();
+        }
+        clean.update_custom_url = clean.update_custom_url.trim().to_string();
         self.set_pref_raw("app_preferences", &serde_json::to_string(&clean)?)?;
         Ok(clean)
     }

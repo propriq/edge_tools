@@ -9,6 +9,7 @@ pub mod runtime;
 pub mod settings;
 pub mod terminal;
 pub mod tunnel;
+pub mod updater;
 
 pub use app::*;
 pub use clipboard::*;
@@ -20,6 +21,7 @@ pub use runtime::*;
 pub use settings::*;
 pub use terminal::*;
 pub use tunnel::*;
+pub use updater::*;
 
 use crate::error::{AppError, AppResult};
 use crate::files::{FileService, TransferEventSink, TransferJob, TransferManager};
@@ -29,6 +31,7 @@ use crate::runtime::{DeviceRuntimeManager, DeviceRuntimeSnapshot, RuntimeEventSi
 use crate::storage::{LegacyImportReport, Storage};
 use crate::terminal::{TerminalDataEvent, TerminalEventSink, TerminalExitEvent, TerminalService};
 use crate::tunnel::{DevWebWindowState, PortForwardService};
+use crate::updater::{UpdateEventSink, UpdateProgressEvent, UpdateService};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,6 +97,7 @@ pub struct AppCoreState {
     pub tunnels: PortForwardService,
     pub devweb_windows: Arc<Mutex<HashMap<String, DevWebWindowState>>>,
     pub mqtt: MqttService,
+    pub updater: UpdateService,
     pub main_device_id: Arc<Mutex<Option<String>>>,
     pub shutdown: CancellationToken,
     pub shutdown_started: Arc<AtomicBool>,
@@ -206,6 +210,15 @@ impl MqttEventSink for TauriEventBridge {
         let _ = self
             .app
             .emit_to("main", "mqtt:active-devices", active_device_ids);
+    }
+}
+
+impl UpdateEventSink for TauriEventBridge {
+    fn emit_update_progress(&self, ev: UpdateProgressEvent) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        let _ = self.app.emit_to("main", "update:progress", ev);
     }
 }
 

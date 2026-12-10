@@ -5,6 +5,7 @@ import { applyDockDensityToRoot } from "../../features/chrome/dockTelemetry";
 import {
   DEFAULT_LAYOUT,
   DEFAULT_PREFS,
+  DEFAULT_UPDATE_STATE,
   uid,
   type UiSlice,
   type WorkbenchSliceCreator,
@@ -13,11 +14,16 @@ import {
 export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
   booted: false,
   tauriMode: isTauriRuntime(),
-  appVersion: "0.2.0",
+  appVersion: "0.2.1",
+  gitCommit: "dev",
   platform: "macos",
+  arch: "",
+  packageFormat: "",
+  updaterConfigured: false,
   dataDir: "",
   logDir: "",
   renderMode: "",
+  updateState: DEFAULT_UPDATE_STATE,
 
   bookmarks: [],
   webShortcuts: [],
@@ -231,4 +237,138 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
   setBrowserPopoverOpen: (open) => set({ browserPopoverOpen: open }),
   setBrowserTunnelCount: (count) => set({ browserTunnelCount: count }),
   setDragPayload: (payload) => set({ dragPayload: payload }),
+
+  checkForUpdates: async (opts) => {
+    if (!isTauriRuntime()) return null;
+    if (get().updateState.checking || get().updateState.downloading) {
+      return get().updateState.result;
+    }
+    set((s) => ({
+      updateState: {
+        ...s.updateState,
+        checking: true,
+        error: opts?.silent ? s.updateState.error : null,
+      },
+    }));
+    try {
+      const res = await api.checkForUpdates(opts?.source, opts?.customUrl);
+      set((s) => ({
+        updateState: {
+          ...s.updateState,
+          checking: false,
+          result: res,
+          error: null,
+          readyToRestart: res.hasUpdate ? s.updateState.readyToRestart : false,
+        },
+      }));
+      return res;
+    } catch (err) {
+      const msg = extractErrorMessage(err);
+      set((s) => ({
+        updateState: {
+          ...s.updateState,
+          checking: false,
+          error: opts?.silent ? s.updateState.error : msg,
+        },
+      }));
+      return null;
+    }
+  },
+
+  startUpdateDownload: async () => {
+    if (!isTauriRuntime() || get().updateState.downloading) return;
+    set((s) => ({
+      updateState: {
+        ...s.updateState,
+        downloading: true,
+        error: null,
+        downloadedPath: null,
+        sha256Verified: false,
+        progress: {
+          phase: "downloading",
+          downloadedBytes: 0,
+          totalBytes: s.updateState.result?.assetSize ?? null,
+          percent: 0,
+          message: "正在准备下载更新…",
+          filePath: null,
+          sha256Verified: false,
+        },
+      },
+    }));
+    try {
+      const done = await api.downloadAndInstallUpdate();
+      set((s) => ({
+        updateState: {
+          ...s.updateState,
+          downloading: false,
+          progress: done,
+          readyToRestart: done.phase === "readyToRestart" || s.updateState.readyToRestart,
+          downloadedPath: done.filePath ?? s.updateState.downloadedPath,
+          sha256Verified: done.sha256Verified,
+          error: null,
+        },
+      }));
+      if (done.phase === "readyToRestart") {
+        get().toast("更新已就绪", "点击重启应用即可切换到新版本", "ok");
+      } else if (done.phase === "downloaded") {
+        get().toast("安装包已下载", done.message, "ok");
+      }
+    } catch (err) {
+      const msg = extractErrorMessage(err);
+      const isCancelled = msg.includes("已取消");
+      set((s) => ({
+        updateState: {
+          ...s.updateState,
+          downloading: false,
+          error: isCancelled ? null : msg,
+          progress: isCancelled ? null : s.updateState.progress,
+        },
+      }));
+      if (!isCancelled) {
+        get().toast("更新失败", msg, "warn");
+      }
+    }
+  },
+
+  cancelUpdateDownload: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      await api.cancelUpdateDownload();
+    } catch {
+      // ignore cancel errors
+    }
+  },
+
+  openDownloadedUpdate: async (revealFolder = false) => {
+    if (!isTauriRuntime()) return;
+    try {
+      await api.openDownloadedUpdate(revealFolder);
+    } catch (err) {
+      get().toast("打开安装包失败", extractErrorMessage(err), "warn");
+    }
+  },
+
+  restartToApplyUpdate: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      await api.restartToApplyUpdate();
+    } catch (err) {
+      get().toast("重启失败", extractErrorMessage(err), "warn");
+    }
+  },
+
+  handleUpdateProgress: (ev) => {
+    set((s) => ({
+      updateState: {
+        ...s.updateState,
+        downloading:
+          ev.phase === "downloading" || ev.phase === "verifying" || ev.phase === "installing",
+        readyToRestart: ev.phase === "readyToRestart" ? true : s.updateState.readyToRestart,
+        downloadedPath: ev.filePath ?? s.updateState.downloadedPath,
+        sha256Verified: ev.sha256Verified || s.updateState.sha256Verified,
+        progress: ev,
+        error: ev.phase === "error" ? ev.message : ev.phase === "cancelled" ? null : s.updateState.error,
+      },
+    }));
+  },
 });

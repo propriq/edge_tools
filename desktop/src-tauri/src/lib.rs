@@ -8,6 +8,7 @@ pub mod ssh;
 pub mod storage;
 pub mod terminal;
 pub mod tunnel;
+pub mod updater;
 
 use commands::{AppCoreState, TauriEventBridge};
 use files::{FileService, TransferManager};
@@ -19,6 +20,7 @@ use tauri::{Manager, RunEvent};
 use terminal::TerminalService;
 use tokio_util::sync::CancellationToken;
 use tunnel::PortForwardService;
+use updater::UpdateService;
 
 #[cfg(target_os = "macos")]
 fn disable_macos_press_and_hold() {
@@ -190,12 +192,14 @@ pub fn run() {
     let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             commands::app_bootstrap,
             commands::clipboard_read_text,
             commands::clipboard_write_text,
             commands::open_data_directory,
             commands::open_log_directory,
+            commands::open_external_url,
             commands::group_list,
             commands::group_create,
             commands::group_rename,
@@ -280,6 +284,11 @@ pub fn run() {
             commands::team_bundle_export,
             commands::team_bundle_import,
             commands::legacy_import_from_file,
+            commands::update_check,
+            commands::update_download_and_install,
+            commands::update_cancel,
+            commands::update_open_downloaded,
+            commands::update_restart_app,
         ])
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
@@ -322,7 +331,17 @@ pub fn run() {
             let files = FileService::new(runtime.clone());
             let transfers = TransferManager::new(runtime.clone(), bridge.clone());
             let tunnels = PortForwardService::new(runtime.clone());
-            let mqtt = MqttService::new(storage.clone(), tunnels.clone(), bridge);
+            let mqtt = MqttService::new(storage.clone(), tunnels.clone(), bridge.clone());
+            let configured_pubkey = app
+                .config()
+                .plugins
+                .0
+                .get("updater")
+                .and_then(|v| v.get("pubkey"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let updater = UpdateService::new(bridge, configured_pubkey);
 
             app.manage(AppCoreState {
                 storage,
@@ -336,6 +355,7 @@ pub fn run() {
                     std::collections::HashMap::new(),
                 )),
                 mqtt,
+                updater,
                 main_device_id: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 shutdown,
                 shutdown_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

@@ -42,5 +42,16 @@
       "signingIdentity": "-",
       "hardenedRuntime": false
     }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENGNTBCNEFCNzZFREFFQzgKUldUSXJ1MTJxN1JRenpvblFBMTVrdWYzWjFRVkJYYjlVZFhUdGR0ZXNTdXF0aTZ1Z2JsZkNqN1MK",
+      "endpoints": [
+        "https://github.com/propriq/edge_tools/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
   }
 }

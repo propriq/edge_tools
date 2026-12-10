@@ -46,6 +46,9 @@ export const TitleBar = memo(function TitleBar() {
   const toggleTerminal = useWorkbenchStore((s) => s.toggleTerminal);
   const setFileStudioOpen = useWorkbenchStore((s) => s.setFileStudioOpen);
   const setSettingsOpen = useWorkbenchStore((s) => s.setSettingsOpen);
+  const updateHasNew = useWorkbenchStore((s) => Boolean(s.updateState.result?.hasUpdate));
+  const updateLatestVer = useWorkbenchStore((s) => s.updateState.result?.latestVersion ?? "");
+  const updateReadyToRestart = useWorkbenchStore((s) => s.updateState.readyToRestart);
   const setBrowserPopoverOpen = useWorkbenchStore((s) => s.setBrowserPopoverOpen);
   const setDeviceModal = useWorkbenchStore((s) => s.setDeviceModal);
   const toast = useWorkbenchStore((s) => s.toast);
@@ -228,10 +231,24 @@ export const TitleBar = memo(function TitleBar() {
         <button
           type="button"
           className="tb-tool"
-          onClick={() => setSettingsOpen(true)}
-          title="设置 (⌘,)"
+          onClick={() =>
+            setSettingsOpen(true, updateReadyToRestart ? "about" : undefined)
+          }
+          title={
+            updateReadyToRestart
+              ? "新版本已就绪 · 点击前往重启生效"
+              : updateHasNew
+                ? `设置 (⌘,) · 发现新版本 v${updateLatestVer}`
+                : "设置 (⌘,)"
+          }
         >
           <Settings className="ic sm" />
+          {(updateHasNew || updateReadyToRestart) && (
+            <span
+              className={`tb-update-dot ${updateReadyToRestart ? "is-ready" : ""}`}
+              aria-hidden="true"
+            />
+          )}
         </button>
       </div>
     </header>

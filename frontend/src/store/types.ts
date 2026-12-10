@@ -186,6 +186,31 @@ export const DEFAULT_PREFS: AppPreferences = {
   warmIdleTimeoutSecs: 300,
   terminalIdleTimeoutSecs: 3600,
   keepaliveIntervalSecs: 5,
+  updateSource: "auto",
+  updateCustomUrl: "",
+  updateAutoCheck: true,
+};
+
+export interface AppUpdateState {
+  checking: boolean;
+  downloading: boolean;
+  readyToRestart: boolean;
+  downloadedPath: string | null;
+  sha256Verified: boolean;
+  result: import("../core/types").UpdateCheckResult | null;
+  progress: import("../core/types").UpdateProgressEvent | null;
+  error: string | null;
+}
+
+export const DEFAULT_UPDATE_STATE: AppUpdateState = {
+  checking: false,
+  downloading: false,
+  readyToRestart: false,
+  downloadedPath: null,
+  sha256Verified: false,
+  result: null,
+  progress: null,
+  error: null,
 };
 
 export const DEFAULT_POOL_STATS: RuntimePoolStats = {
@@ -412,10 +437,15 @@ export interface UiSlice {
   booted: boolean;
   tauriMode: boolean;
   appVersion: string;
+  gitCommit: string;
   platform: string;
+  arch: string;
+  packageFormat: string;
+  updaterConfigured: boolean;
   dataDir: string;
   logDir: string;
   renderMode: string;
+  updateState: AppUpdateState;
 
   bookmarks: Bookmark[];
   webShortcuts: import("../core/types").WebShortcutRecord[];
@@ -481,6 +511,16 @@ export interface UiSlice {
   setBrowserPopoverOpen: (open: boolean) => void;
   setBrowserTunnelCount: (count: number) => void;
   setDragPayload: (payload: DragPayload | null) => void;
+  checkForUpdates: (opts?: {
+    silent?: boolean;
+    source?: string;
+    customUrl?: string;
+  }) => Promise<import("../core/types").UpdateCheckResult | null>;
+  startUpdateDownload: () => Promise<void>;
+  cancelUpdateDownload: () => Promise<void>;
+  openDownloadedUpdate: (revealFolder?: boolean) => Promise<void>;
+  restartToApplyUpdate: () => Promise<void>;
+  handleUpdateProgress: (ev: import("../core/types").UpdateProgressEvent) => void;
 }
 
 export interface WorkbenchState

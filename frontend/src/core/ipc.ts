@@ -414,6 +414,20 @@ export const api = {
     call<BundleImportReport>("team_bundle_import", { bundle, options }),
   importLegacyDbFile: (dbPath: string) =>
     call<import("./types").LegacyImportReport>("legacy_import_from_file", { dbPath }),
+
+  // Updater
+  checkForUpdates: (source?: string, customUrl?: string) =>
+    call<import("./types").UpdateCheckResult>("update_check", {
+      source: source ?? null,
+      customUrl: customUrl ?? null,
+    }),
+  downloadAndInstallUpdate: () =>
+    call<import("./types").UpdateProgressEvent>("update_download_and_install"),
+  cancelUpdateDownload: () => call<void>("update_cancel"),
+  openDownloadedUpdate: (revealFolder = false) =>
+    call<void>("update_open_downloaded", { revealFolder }),
+  restartToApplyUpdate: () => call<void>("update_restart_app"),
+  openExternalUrl: (url: string) => call<void>("open_external_url", { url }),
 };
 
 export async function subscribeCoreEvents(handlers: {
@@ -425,6 +439,7 @@ export async function subscribeCoreEvents(handlers: {
   onTransfer: (job: TransferJob) => void;
   onMqttActiveDevices?: (deviceIds: string[]) => void;
   onBrowserTunnelsChanged?: (count: number) => void;
+  onUpdateProgress?: (ev: import("./types").UpdateProgressEvent) => void;
 }): Promise<() => void> {
   if (!isTauriRuntime()) {
     return () => {};
@@ -440,6 +455,9 @@ export async function subscribeCoreEvents(handlers: {
     listen<TransferJob>("transfer:update", (e) => handlers.onTransfer(e.payload)),
     listen<string[]>("mqtt:active-devices", (e) => handlers.onMqttActiveDevices?.(e.payload)),
     listen<number>("browser:tunnels-changed", (e) => handlers.onBrowserTunnelsChanged?.(e.payload)),
+    listen<import("./types").UpdateProgressEvent>("update:progress", (e) =>
+      handlers.onUpdateProgress?.(e.payload),
+    ),
   ]);
   return () => {
     for (const fn of unlisteners) fn();
