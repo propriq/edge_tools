@@ -8,7 +8,8 @@ import { api, extractErrorMessage, isTauriRuntime } from "../../core/ipc";
 import { collectLeaves, type TermPaneLeaf } from "../../core/splitTree";
 import {
   decodeBase64ToBytes,
-  dropPendingTerminalDataUpTo,
+  pauseTerminalSession,
+  resumeTerminalSession,
   subscribeTerminalData,
   subscribeTerminalExit,
 } from "../../core/terminalBus";
@@ -17,6 +18,7 @@ import {
   isDeviceRuntimeReady,
   isDeviceRuntimeReconnecting,
   isMacPlatform,
+  SAFE_EXIT_MODE_RESET,
   searchTerminalBuffer,
   shouldAutoReopenTerminal,
   type TerminalDisconnectKind,
@@ -40,8 +42,21 @@ interface XtermPaneProps {
 const RESIZE_DEBOUNCE_MS = 80;
 const DRAWER_TRANSITION_SETTLE_MS = 240;
 const ALT_REDRAW_NUDGE_MS = 45;
-const SAFE_EXIT_MODE_RESET =
-  "\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[r\x1b[0m";
+
+interface FitSyncOptions {
+  forceFit?: boolean;
+  forceResize?: boolean;
+  remeasureFont?: boolean;
+}
+
+function remeasureXtermCharSize(term: Terminal): void {
+  const core = (
+    term as unknown as {
+      _core?: { _charSizeService?: { measure?: () => void } };
+    }
+  )._core;
+  core?._charSizeService?.measure?.();
+}
 
 export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, isFocused }: XtermPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -66,7 +81,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
   });
   const resizeTimerRef = useRef<number | null>(null);
   const redrawNudgeTimerRef = useRef<number | null>(null);
-  const fitAndSyncRef = useRef<(forceResize?: boolean) => void>(() => {});
+  const fitAndSyncRef = useRef<(opts?: FitSyncOptions) => void>(() => {});
 
   const uiTheme = useWorkbenchStore((s) => s.prefs.uiTheme);
   const termTheme = useWorkbenchStore((s) => s.prefs.termTheme);
@@ -76,6 +91,10 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
   const isDrawerOpen = useWorkbenchStore(
     (s) => Boolean(s.termWorkspaces[ownerDeviceId]?.open),
   );
+  const isDrawerMax = useWorkbenchStore(
+    (s) => Boolean(s.termWorkspaces[ownerDeviceId]?.max),
+  );
+  const dockPos = useWorkbenchStore((s) => s.layout.dockPos);
   const isLocalDevice = useWorkbenchStore(
     (s) => s.devices.find((d) => d.id === leaf.deviceId)?.kind === "local",
   );
@@ -262,12 +281,15 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
     let dragFitTimer: number | null = null;
     let settleFitTimer: number | null = null;
     let lastFitBox = { w: 0, h: 0 };
-    const runFitNow = (forceResize: boolean) => {
+    const runFitNow = (opts?: FitSyncOptions) => {
       if (!fitRef.current || !termRef.current || !isDrawerOpenRef.current) return;
       const w = el.clientWidth;
       const h = el.clientHeight;
       if (h < 24 || w < 40) return;
+      const forceFit = Boolean(opts?.forceFit);
+      const forceResize = Boolean(opts?.forceResize);
       if (
+        !forceFit &&
         !forceResize &&
         Math.abs(w - lastFitBox.w) < 2 &&
         Math.abs(h - lastFitBox.h) < 2
@@ -276,28 +298,32 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
       }
       lastFitBox = { w, h };
       try {
+        if (opts?.remeasureFont) {
+          remeasureXtermCharSize(termRef.current);
+        }
         fitRef.current.fit();
         scheduleBackendResize(forceResize);
       } catch {
         // ignore hidden container fit errors
       }
     };
-    const fitAndSync = (forceResize = false) => {
+    const fitAndSync = (opts?: FitSyncOptions) => {
+      const bypassFreeze = Boolean(opts?.forceFit || opts?.forceResize);
       // Freeze expensive xterm fit() + scrollback reflow during 260ms sidebar/layout CSS transitions;
       // run a single clean fit once the transition settles (eliminates ~64 synchronous reflows across 4 panes).
-      if (document.body.classList.contains("layout-animating") && !forceResize) {
+      if (document.body.classList.contains("layout-animating") && !bypassFreeze) {
         if (settleFitTimer !== null) window.clearTimeout(settleFitTimer);
         settleFitTimer = window.setTimeout(() => {
           settleFitTimer = null;
-          runFitNow(false);
+          runFitNow({ forceFit: true });
         }, 300);
         return;
       }
-      if (document.body.classList.contains("resizing") && !forceResize) {
+      if (document.body.classList.contains("resizing") && !bypassFreeze) {
         if (dragFitTimer === null) {
           dragFitTimer = window.setTimeout(() => {
             dragFitTimer = null;
-            runFitNow(false);
+            runFitNow();
           }, 55);
         }
         return;
@@ -305,7 +331,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
       if (fitRaf !== null) cancelAnimationFrame(fitRaf);
       fitRaf = requestAnimationFrame(() => {
         fitRaf = null;
-        runFitNow(forceResize);
+        runFitNow(opts);
       });
     };
     fitAndSyncRef.current = fitAndSync;
@@ -314,7 +340,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
         window.clearTimeout(settleFitTimer);
         settleFitTimer = null;
       }
-      fitAndSync(false);
+      fitAndSync({ forceFit: true });
     };
     window.addEventListener("et:layout-settled", onLayoutSettled);
 
@@ -437,11 +463,13 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
       }
     });
 
-    const resizeObserver = new ResizeObserver(() => fitAndSync(false));
+    const resizeObserver = new ResizeObserver(() => fitAndSync());
     resizeObserver.observe(el);
 
     if (document.fonts?.ready) {
-      void document.fonts.ready.then(() => fitAndSync(false));
+      void document.fonts.ready.then(() =>
+        fitAndSync({ forceFit: true, remeasureFont: true }),
+      );
     }
 
     return () => {
@@ -492,20 +520,22 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
     term.options.fontFamily = resolveMonoFontFamily(monoFont);
     term.options.fontWeight = logFontWeight;
     term.options.fontWeightBold = Math.min(700, logFontWeight + 200);
-    fitAndSyncRef.current(false);
+    // Container pixel box does not change when font metrics change, so force a real refit
+    // and let `scheduleBackendResize` sync TIOCSWINSZ whenever cols/rows actually changed.
+    fitAndSyncRef.current({ forceFit: true, remeasureFont: true });
   }, [uiTheme, termTheme, fontSize, monoFont, logFontWeight]);
 
-  // Fit xterm only when drawer actually opens (not on every pane focus switch!)
+  // Fit xterm when drawer opens, maximizes/restores, or switches dock position
   useEffect(() => {
     if (!isDrawerOpen) return;
-    fitAndSyncRef.current(true);
+    fitAndSyncRef.current({ forceFit: true });
     const settleFitTimer = window.setTimeout(() => {
-      fitAndSyncRef.current(false);
+      fitAndSyncRef.current({ forceFit: true });
     }, DRAWER_TRANSITION_SETTLE_MS);
     return () => {
       window.clearTimeout(settleFitTimer);
     };
-  }, [isDrawerOpen]);
+  }, [isDrawerOpen, isDrawerMax, dockPos]);
 
   // Focus/blur xterm and blink cursor ONLY on the single active pane (kills N-1 idle repaint timers!)
   useEffect(() => {
@@ -591,20 +621,17 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
       const myGen = ++attachGenRef.current;
       unsubRef.current();
       let hydratedSeq: number | null = null;
-      const pendingLive: Array<{ bytes: Uint8Array; seq: number }> = [];
 
       const unsubData = subscribeTerminalData(sid, (bytes, seq) => {
         if (attachGenRef.current !== myGen) return;
-        if (hydratedSeq === null) {
-          if (pendingLive.length < 256) {
-            pendingLive.push({ bytes, seq });
-          }
-          return;
-        }
+        if (hydratedSeq === null) return;
         if (seq === 0 || seq > hydratedSeq) {
           termRef.current?.write(bytes);
         }
       });
+      // Preserve per-chunk `seq` boundaries in terminalBus while fetching & replaying scrollback
+      // so rAF coalescing can never merge an already-hydrated chunk with a newer live chunk.
+      pauseTerminalSession(sid);
 
       const unsubExit = subscribeTerminalExit(sid, (reason, recoverable) => {
         if (attachGenRef.current !== myGen) return;
@@ -656,26 +683,24 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
         if (attachGenRef.current !== myGen || !termRef.current) return;
         isHydratingRef.current = false;
         hasRenderedHistoryRef.current = true;
-        dropPendingTerminalDataUpTo(sid, snap.seq);
         hydratedSeq = snap.seq;
-        const freshChunks = pendingLive.filter(
-          (item) => item.seq === 0 || item.seq > snap.seq,
-        );
-        pendingLive.length = 0;
-        if (freshChunks.length === 1) {
-          termRef.current?.write(freshChunks[0].bytes);
-        } else if (freshChunks.length > 1) {
-          let totalLen = 0;
-          for (const item of freshChunks) totalLen += item.bytes.length;
-          const merged = new Uint8Array(totalLen);
-          let offset = 0;
-          for (const item of freshChunks) {
-            merged.set(item.bytes, offset);
-            offset += item.bytes.length;
-          }
-          termRef.current?.write(merged);
-        }
+        // Atomically drop chunks already included in `snap` and deliver strictly newer live chunks
+        resumeTerminalSession(sid, snap.seq);
         if (termRef.current) {
+          const el = hostRef.current;
+          if (
+            fitRef.current &&
+            isDrawerOpenRef.current &&
+            el &&
+            el.clientWidth >= 40 &&
+            el.clientHeight >= 24
+          ) {
+            try {
+              fitRef.current.fit();
+            } catch {
+              // ignore hidden container fit errors
+            }
+          }
           const cols = termRef.current.cols;
           const rows = termRef.current.rows;
           lastSentSizeRef.current = { sid, cols, rows };
@@ -708,17 +733,28 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
         focusTerminalIfAllowed();
       };
 
+      let wrotePreExit = false;
       if (resetBeforeReplay) {
         isHydratingRef.current = true;
         term.reset();
       } else if (term.buffer.active.type === "alternate") {
         isHydratingRef.current = true;
-        term.write(`\x1b[?1049l${SAFE_EXIT_MODE_RESET}`);
+        wrotePreExit = true;
+        if (replayBytes.length > 0) {
+          term.write(`\x1b[?1049l${SAFE_EXIT_MODE_RESET}`);
+        }
       }
       if (replayBytes.length > 0) {
         isHydratingRef.current = true;
         await new Promise<void>((resolve) => {
           term.write(replayBytes, () => {
+            finishHydration();
+            resolve();
+          });
+        });
+      } else if (wrotePreExit) {
+        await new Promise<void>((resolve) => {
+          term.write(`\x1b[?1049l${SAFE_EXIT_MODE_RESET}`, () => {
             finishHydration();
             resolve();
           });

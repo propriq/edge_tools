@@ -9,8 +9,13 @@ const MAX_ESC_INTERMEDIATE_LEN: usize = 16;
 /// Safe terminal mode sanitizer emitted at session disconnect/reconnect boundaries.
 /// Deliberately omits `?1049l` so it never triggers a bogus `DECRC` cursor jump to (1,1)
 /// on the normal screen buffer; alternate-screen exit is handled structurally by `ScrollbackState`.
+/// CRITICAL: `DECOM` (`?6l`) and `DECSTBM` (`\x1b[r`) BOTH unconditionally home the cursor to
+/// (1,1) per VT100/xterm.js spec without clearing the screen — wrapping them in `DECSC` (`\x1b7`)
+/// / `DECRC` (`\x1b8`) resets any stuck margins/origin mode while preserving the exact cursor
+/// row/col so reconnect banners and new login MOTD never overwrite prior output from row 1.
+/// SGR reset (`\x1b[0m`) runs AFTER `\x1b8` because `DECRC` restores saved SGR attributes.
 pub const SAFE_MODE_RESET_SEQ: &[u8] =
-    b"\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[r\x1b[0m";
+    b"\x1b[?25h\x1b[?7h\x1b[?1l\x1b>\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?2026l\x1b7\x1b[?6l\x1b[r\x1b8\x1b[0m";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScrollbackSnapshot {
@@ -613,5 +618,27 @@ mod tests {
         sb.append(b"\x1b[?1049htui-stuff\x1bcafter-reset$ ");
         assert!(!sb.in_alt_screen);
         assert_eq!(sb.snapshot().bytes, b"after-reset$ ");
+    }
+
+    #[test]
+    fn safe_mode_reset_guards_decstbm_and_decom_inside_decsc_decrc() {
+        let seq = std::str::from_utf8(SAFE_MODE_RESET_SEQ).expect("valid utf8");
+        let decsc = seq.find("\x1b7").expect("must contain DECSC before DECSTBM");
+        let decrc = seq.find("\x1b8").expect("must contain DECRC after DECSTBM");
+        assert!(decsc < decrc);
+
+        // Both DECOM (`?6l`) and DECSTBM (`[r`) home the cursor to (1,1) in VT100/xterm.js;
+        // they MUST sit strictly inside `\x1b7 ... \x1b8` so reconnect banners never overwrite row 1.
+        let decom = seq.find("\x1b[?6l").expect("must reset origin mode");
+        let decstbm = seq.find("\x1b[r").expect("must reset scroll region");
+        assert!(decsc < decom && decom < decrc);
+        assert!(decsc < decstbm && decstbm < decrc);
+
+        // SGR reset must come AFTER DECRC because DECRC restores saved SGR attributes.
+        let sgr_reset = seq.rfind("\x1b[0m").expect("must reset SGR");
+        assert!(sgr_reset > decrc);
+
+        // Must never emit `?1049l` on the normal buffer.
+        assert!(!seq.contains("?1049l"));
     }
 }

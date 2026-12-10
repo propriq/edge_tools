@@ -3,6 +3,19 @@ import type { DeviceLifecyclePhase, DeviceRuntimeSnapshot } from "./types";
 
 export type TerminalDisconnectKind = "none" | "recoverable" | "exited";
 
+/**
+ * Safe terminal mode sanitizer emitted at session disconnect/reconnect boundaries.
+ *
+ * CRITICAL: `DECOM` (`\x1b[?6l`) and `DECSTBM` (`\x1b[r`) BOTH unconditionally home the cursor
+ * to `(1, 1)` in xterm.js without clearing the screen. Wrapping them inside `DECSC` (`\x1b7`) /
+ * `DECRC` (`\x1b8`) resets any stuck scroll margins or origin mode while preserving the exact
+ * cursor position so disconnect banners, reconnect dividers, and the new login MOTD never
+ * overwrite earlier terminal output from row 1. SGR reset (`\x1b[0m`) runs after `\x1b8`
+ * because `DECRC` restores saved attributes.
+ */
+export const SAFE_EXIT_MODE_RESET =
+  "\x1b[?25h\x1b[?7h\x1b[?1l\x1b>\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?2026l\x1b7\x1b[?6l\x1b[r\x1b8\x1b[0m";
+
 export interface TerminalSearchMatch {
   row: number;
   col: number;

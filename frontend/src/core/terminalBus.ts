@@ -15,10 +15,12 @@ interface PendingSessionBatch {
   maxSeq: number;
 }
 const pendingBatches = new Map<string, PendingSessionBatch>();
+const pausedSessions = new Set<string>();
 let flushScheduled = false;
 let flushRafId: number | null = null;
 let flushFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 const BACKGROUND_FLUSH_FALLBACK_MS = 120;
+const MAX_PAUSED_CHUNKS = 512;
 
 function cancelScheduledFlush(): void {
   if (flushRafId !== null && typeof cancelAnimationFrame === "function") {
@@ -31,35 +33,66 @@ function cancelScheduledFlush(): void {
   }
 }
 
+function deliverSessionBatch(sessionId: string, batch: PendingSessionBatch): void {
+  const set = dataListeners.get(sessionId);
+  if (!set || set.size === 0 || batch.chunks.length === 0) return;
+  let payload: Uint8Array;
+  if (batch.chunks.length === 1) {
+    payload = batch.chunks[0].bytes;
+  } else {
+    payload = new Uint8Array(batch.totalBytes);
+    let offset = 0;
+    for (const c of batch.chunks) {
+      payload.set(c.bytes, offset);
+      offset += c.bytes.length;
+    }
+  }
+  for (const fn of set) {
+    try {
+      fn(payload, batch.maxSeq);
+    } catch (err) {
+      console.error("[terminalBus] listener error", sessionId, err);
+    }
+  }
+}
+
 function flushPendingTerminalData(): void {
   flushScheduled = false;
   cancelScheduledFlush();
   if (pendingBatches.size === 0) return;
-  const entries = Array.from(pendingBatches.entries());
-  pendingBatches.clear();
-
-  for (const [sessionId, batch] of entries) {
-    const set = dataListeners.get(sessionId);
-    if (!set || set.size === 0 || batch.chunks.length === 0) continue;
-    let payload: Uint8Array;
-    if (batch.chunks.length === 1) {
-      payload = batch.chunks[0].bytes;
-    } else {
-      payload = new Uint8Array(batch.totalBytes);
-      let offset = 0;
-      for (const c of batch.chunks) {
-        payload.set(c.bytes, offset);
-        offset += c.bytes.length;
-      }
-    }
-    for (const fn of set) {
-      try {
-        fn(payload, batch.maxSeq);
-      } catch (err) {
-        console.error("[terminalBus] listener error", sessionId, err);
-      }
-    }
+  const ready: Array<[string, PendingSessionBatch]> = [];
+  for (const [sessionId, batch] of pendingBatches.entries()) {
+    if (pausedSessions.has(sessionId)) continue;
+    ready.push([sessionId, batch]);
+    pendingBatches.delete(sessionId);
   }
+  for (const [sessionId, batch] of ready) {
+    deliverSessionBatch(sessionId, batch);
+  }
+}
+
+/**
+ * Holds per-chunk `seq` boundaries in `pendingBatches` while a pane is awaiting and replaying
+ * its backend scrollback snapshot. Prevents rAF coalescing from merging an already-hydrated
+ * chunk (`seq <= snap.seq`) with a newer chunk (`seq > snap.seq`), which would duplicate output.
+ */
+export function pauseTerminalSession(sessionId: string): void {
+  pausedSessions.add(sessionId);
+}
+
+/**
+ * Drops all buffered chunks already covered by `hydratedSeq`, lifts the hydration pause, and
+ * immediately delivers any strictly newer chunks (`seq > hydratedSeq`) in FIFO order.
+ */
+export function resumeTerminalSession(sessionId: string, hydratedSeq: number): void {
+  if (hydratedSeq > 0) {
+    dropPendingTerminalDataUpTo(sessionId, hydratedSeq);
+  }
+  pausedSessions.delete(sessionId);
+  const batch = pendingBatches.get(sessionId);
+  if (!batch) return;
+  pendingBatches.delete(sessionId);
+  deliverSessionBatch(sessionId, batch);
 }
 
 /**
@@ -111,6 +144,7 @@ export function subscribeTerminalData(sessionId: string, fn: DataListener): () =
     if (set && set.size === 0) {
       dataListeners.delete(sessionId);
       pendingBatches.delete(sessionId);
+      pausedSessions.delete(sessionId);
     }
   };
 }
@@ -140,10 +174,14 @@ export function dispatchTerminalData(sessionId: string, dataB64: string, seq = 0
   if (!batch) {
     batch = { chunks: [{ bytes, seq }], totalBytes: bytes.length, maxSeq: seq };
     pendingBatches.set(sessionId, batch);
-  } else {
+  } else if (!pausedSessions.has(sessionId) || batch.chunks.length < MAX_PAUSED_CHUNKS) {
     batch.chunks.push({ bytes, seq });
     batch.totalBytes += bytes.length;
     if (seq > batch.maxSeq) batch.maxSeq = seq;
+  }
+
+  if (pausedSessions.has(sessionId)) {
+    return;
   }
 
   if (!flushScheduled) {
@@ -165,8 +203,11 @@ export function dispatchTerminalExit(
   recoverable = false,
 ): void {
   // Flush any buffered bytes before emitting exit banner so final output isn't lost or reordered
-  if (pendingBatches.has(sessionId)) {
-    flushPendingTerminalData();
+  pausedSessions.delete(sessionId);
+  const exitBatch = pendingBatches.get(sessionId);
+  if (exitBatch) {
+    pendingBatches.delete(sessionId);
+    deliverSessionBatch(sessionId, exitBatch);
   }
   const set = exitListeners.get(sessionId);
   if (!set || set.size === 0) return;

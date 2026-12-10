@@ -11,6 +11,8 @@ import {
 import {
   dispatchTerminalData,
   dropPendingTerminalDataUpTo,
+  pauseTerminalSession,
+  resumeTerminalSession,
   subscribeTerminalData,
 } from "../terminalBus";
 import {
@@ -20,6 +22,7 @@ import {
   isDeviceRuntimeReady,
   isDeviceRuntimeReconnecting,
   resolveTermTabDotClass,
+  SAFE_EXIT_MODE_RESET,
   searchTerminalBuffer,
   shouldAutoReopenTerminal,
 } from "../terminalHelpers";
@@ -357,5 +360,55 @@ describe("Terminal Helpers", () => {
     expect(
       classifyTerminalShortcut({ ...base, ctrlKey: true, key: "v", code: "KeyV" }, true),
     ).toBe("pty");
+  });
+
+  it("wraps DECSTBM/DECOM inside DECSC/DECRC in SAFE_EXIT_MODE_RESET and stays aligned with Rust", () => {
+    const decsc = SAFE_EXIT_MODE_RESET.indexOf("\x1b7");
+    const decrc = SAFE_EXIT_MODE_RESET.indexOf("\x1b8");
+    const decom = SAFE_EXIT_MODE_RESET.indexOf("\x1b[?6l");
+    const decstbm = SAFE_EXIT_MODE_RESET.indexOf("\x1b[r");
+    const sgrReset = SAFE_EXIT_MODE_RESET.lastIndexOf("\x1b[0m");
+
+    expect(decsc).toBeGreaterThanOrEqual(0);
+    expect(decrc).toBeGreaterThan(decsc);
+    expect(decom).toBeGreaterThan(decsc);
+    expect(decom).toBeLessThan(decrc);
+    expect(decstbm).toBeGreaterThan(decsc);
+    expect(decstbm).toBeLessThan(decrc);
+    expect(sgrReset).toBeGreaterThan(decrc);
+    expect(SAFE_EXIT_MODE_RESET).not.toContain("?1049l");
+
+    // Verify exact parity with Rust `SAFE_MODE_RESET_SEQ`
+    const rustScrollback = readFileSync(
+      resolve(__dirname, "../../../../desktop/src-tauri/src/terminal/scrollback.rs"),
+      "utf8",
+    );
+    const escaped = SAFE_EXIT_MODE_RESET.replace(/\x1b/g, "\\x1b");
+    expect(rustScrollback).toContain(`b"${escaped}"`);
+  });
+
+  it("pauses terminalBus during hydration so rAF never merges pre- and post-snapshot chunks", async () => {
+    const sid = "term-bus-pause-hydration-test";
+    const received: Array<{ text: string; seq: number }> = [];
+    const decoder = new TextDecoder();
+    const unsub = subscribeTerminalData(sid, (bytes, seq) => {
+      received.push({ text: decoder.decode(bytes), seq });
+    });
+
+    try {
+      pauseTerminalSession(sid);
+      dispatchTerminalData(sid, btoa("already-in-snapshot\r\n"), 5);
+      dispatchTerminalData(sid, btoa("fresh-after-snapshot\r\n"), 6);
+
+      // Even after an animation frame / timer elapses, paused chunks must NOT flush or merge early
+      await new Promise((r) => setTimeout(r, 40));
+      expect(received).toEqual([]);
+
+      // Resume with hydratedSeq = 5 -> drops seq 5 cleanly and delivers ONLY seq 6
+      resumeTerminalSession(sid, 5);
+      expect(received).toEqual([{ text: "fresh-after-snapshot\r\n", seq: 6 }]);
+    } finally {
+      unsub();
+    }
   });
 });
