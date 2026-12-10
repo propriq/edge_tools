@@ -195,6 +195,9 @@ fn extract_path_with_query(url: &tauri::Url) -> String {
 }
 
 fn emit_tunnels_changed(app: &AppHandle, state: &AppCoreState) {
+    if state.shutdown.is_cancelled() {
+        return;
+    }
     let count = state.tunnels.list_browser_tunnels().len();
     let _ = app.emit_to("main", "browser:tunnels-changed", count);
 }

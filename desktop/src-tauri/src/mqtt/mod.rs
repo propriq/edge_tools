@@ -1560,7 +1560,11 @@ impl MqttService {
         let active = sess.conn.lock().unwrap().take();
         if let Some(conn) = active {
             conn.cancel.cancel();
-            let _ = conn.client.disconnect().await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(300),
+                conn.client.disconnect(),
+            )
+            .await;
             if let Some(fid) = conn.forward_id.as_deref() {
                 self.tunnels.close_forward(fid).await;
             }
@@ -1639,9 +1643,14 @@ impl MqttService {
 
     pub async fn disconnect_all(&self) {
         let device_ids: Vec<String> = self.sessions.lock().unwrap().keys().cloned().collect();
+        let mut set = tokio::task::JoinSet::new();
         for did in device_ids {
-            let _ = self.disconnect(&did).await;
+            let svc = self.clone();
+            set.spawn(async move {
+                let _ = svc.disconnect(&did).await;
+            });
         }
+        while set.join_next().await.is_some() {}
     }
 
     /// Synchronize live MQTT subscriptions after any add / edit / toggle / delete on a device.

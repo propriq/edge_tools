@@ -791,3 +791,40 @@ async fn try_mark_running_does_not_overwrite_cancelled_job() {
         .state;
     assert_eq!(state, TransferState::Cancelled);
 }
+
+#[tokio::test]
+async fn cancel_all_marks_all_active_jobs_cancelled_for_shutdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = Storage::open(&tmp.path().join("data")).unwrap();
+    let runtime = DeviceRuntimeManager::new(storage, Arc::new(DummyRuntimeSink));
+    let mgr = TransferManager::new(runtime, Arc::new(NoopTransferSink));
+
+    // Hold local permits so queued jobs remain active until cancel_all()
+    let _p1 = mgr.endpoint_semaphore("local").acquire_owned().await.unwrap();
+    let _p2 = mgr.endpoint_semaphore("local").acquire_owned().await.unwrap();
+
+    let j1 = mgr.start_transfer(
+        FileEndpoint::Local,
+        "/tmp/nonexistent-a".into(),
+        FileEndpoint::Local,
+        "/tmp".into(),
+        "本机".into(),
+        "本机".into(),
+    );
+    let j2 = mgr.start_transfer(
+        FileEndpoint::Local,
+        "/tmp/nonexistent-b".into(),
+        FileEndpoint::Local,
+        "/tmp".into(),
+        "本机".into(),
+        "本机".into(),
+    );
+
+    mgr.cancel_all();
+
+    let jobs = mgr.list_jobs();
+    for id in [&j1.id, &j2.id] {
+        let state = &jobs.iter().find(|x| &x.id == id).unwrap().state;
+        assert_eq!(state, &TransferState::Cancelled);
+    }
+}

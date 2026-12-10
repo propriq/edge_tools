@@ -31,6 +31,7 @@ use crate::terminal::{TerminalDataEvent, TerminalEventSink, TerminalExitEvent, T
 use crate::tunnel::{DevWebWindowState, PortForwardService};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Webview};
 use tokio_util::sync::CancellationToken;
@@ -95,66 +96,99 @@ pub struct AppCoreState {
     pub mqtt: MqttService,
     pub main_device_id: Arc<Mutex<Option<String>>>,
     pub shutdown: CancellationToken,
+    pub shutdown_started: Arc<AtomicBool>,
     pub data_dir: PathBuf,
     pub log_dir: PathBuf,
     pub legacy_import: Option<LegacyImportReport>,
 }
 
 impl AppCoreState {
+    /// Atomically claim the one-shot shutdown sequence so `ExitRequested` / `Exit`
+    /// never execute teardown twice.
+    pub fn claim_shutdown(&self) -> bool {
+        self.shutdown.cancel();
+        !self.shutdown_started.swap(true, Ordering::SeqCst)
+    }
+
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
         self.logs.stop_all();
-        self.terminal.close_all().await;
-        self.mqtt.disconnect_all().await;
-        self.tunnels.close_all().await;
+        self.transfers.cancel_all();
+        tokio::join!(
+            self.terminal.close_all(),
+            self.mqtt.disconnect_all(),
+            self.tunnels.close_all(),
+        );
         self.runtime.shutdown_all().await;
     }
 }
 
 pub struct TauriEventBridge {
     app: AppHandle,
+    shutdown: CancellationToken,
 }
 
 impl TauriEventBridge {
-    pub fn new(app: AppHandle) -> Arc<Self> {
-        Arc::new(Self { app })
+    pub fn new(app: AppHandle, shutdown: CancellationToken) -> Arc<Self> {
+        Arc::new(Self { app, shutdown })
     }
 }
 
 impl RuntimeEventSink for TauriEventBridge {
     fn emit_snapshot(&self, snapshot: DeviceRuntimeSnapshot) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
         let _ = self.app.emit_to("main", "runtime:state", snapshot);
     }
 }
 
 impl LogEventSink for TauriEventBridge {
     fn emit_chunk(&self, chunk: LogChunkEvent) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
         let _ = self.app.emit_to("main", "log:chunk", chunk);
     }
 
     fn emit_stream_status(&self, status: LogStreamStatusEvent) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
         let _ = self.app.emit_to("main", "log:stream-status", status);
     }
 }
 
 impl TerminalEventSink for TauriEventBridge {
     fn emit_data(&self, ev: TerminalDataEvent) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
         let _ = self.app.emit_to("main", "terminal:data", ev);
     }
 
     fn emit_exit(&self, ev: TerminalExitEvent) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
         let _ = self.app.emit_to("main", "terminal:exit", ev);
     }
 }
 
 impl TransferEventSink for TauriEventBridge {
     fn emit_job(&self, job: TransferJob) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
         let _ = self.app.emit_to("main", "transfer:update", job);
     }
 }
 
 impl MqttEventSink for TauriEventBridge {
     fn emit_summary(&self, summary: MqttDeviceSummary) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
         // Skip JSON serialization & IPC dispatch whenever the standalone MQTT window is closed or hidden.
         let Some(win) = tauri::Manager::get_webview_window(&self.app, "mqtt") else {
             return;
@@ -166,6 +200,9 @@ impl MqttEventSink for TauriEventBridge {
     }
 
     fn emit_active_devices(&self, active_device_ids: Vec<String>) {
+        if self.shutdown.is_cancelled() {
+            return;
+        }
         let _ = self
             .app
             .emit_to("main", "mqtt:active-devices", active_device_ids);

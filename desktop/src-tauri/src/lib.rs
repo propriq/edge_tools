@@ -125,6 +125,53 @@ fn init_app_logging(log_dir: &std::path::Path) {
         .try_init();
 }
 
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(any(not(debug_assertions), target_os = "macos"))]
+fn focus_or_restore_main_window(app: &tauri::AppHandle) {
+    if app
+        .try_state::<AppCoreState>()
+        .is_some_and(|s| s.shutdown.is_cancelled())
+    {
+        return;
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+    // Defensive fallback: if the main window was somehow destroyed while the process remained alive,
+    // recreate it on an async worker thread (never synchronously on the UI thread inside WM_COPYDATA).
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(cfg) = app_clone
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|w| w.label == "main")
+            .cloned()
+        {
+            if let Ok(win) = tauri::WebviewWindowBuilder::from_config(&app_clone, &cfg)
+                .and_then(|b| b.build())
+            {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }
+    });
+}
+
+fn destroy_auxiliary_windows(app: &tauri::AppHandle) {
+    for (label, win) in app.windows() {
+        if label != "main" {
+            let _ = win.destroy();
+        }
+    }
+}
+
 pub fn run() {
     #[cfg(target_os = "macos")]
     disable_macos_press_and_hold();
@@ -136,11 +183,7 @@ pub fn run() {
     #[cfg(not(debug_assertions))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(
         |app, _args, _working_directory| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            focus_or_restore_main_window(app);
         },
     ));
 
@@ -263,9 +306,9 @@ pub fn run() {
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
             let legacy_import = import_legacy_if_present(&storage, &data_dir).ok();
 
-            let bridge = TauriEventBridge::new(app.handle().clone());
-            let runtime = DeviceRuntimeManager::new(storage.clone(), bridge.clone());
             let shutdown = CancellationToken::new();
+            let bridge = TauriEventBridge::new(app.handle().clone(), shutdown.clone());
+            let runtime = DeviceRuntimeManager::new(storage.clone(), bridge.clone());
             {
                 let rt_sweeper = runtime.clone();
                 let sd_sweeper = shutdown.clone();
@@ -295,6 +338,7 @@ pub fn run() {
                 mqtt,
                 main_device_id: std::sync::Arc::new(std::sync::Mutex::new(None)),
                 shutdown,
+                shutdown_started: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 data_dir,
                 log_dir,
                 legacy_import,
@@ -304,14 +348,63 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Edge Tools");
 
-    app.run(|app_handle, event| {
-        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
-            if let Some(state) = app_handle.try_state::<AppCoreState>() {
-                let core = state.inner().clone();
-                tauri::async_runtime::block_on(async move {
-                    core.shutdown().await;
+    app.run(|app_handle, event| match event {
+        // Clicking the Dock icon on macOS must always unminimize & raise the primary workbench
+        // window even when a secondary MQTT / devweb window is open (otherwise AppKit sees
+        // `hasVisibleWindows == true` and only surfaces the auxiliary window).
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => {
+            focus_or_restore_main_window(app_handle);
+            // Re-assert on the next runloop turn after `applicationShouldHandleReopen:` returns
+            // so AppKit's default reopen activation does not put `"mqtt"` back above `"main"`.
+            let app_next = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let app_ui = app_next.clone();
+                let _ = app_next.run_on_main_thread(move || {
+                    focus_or_restore_main_window(&app_ui);
                 });
+            });
+        }
+        // Closing the primary workbench window must tear down any hidden MQTT or devweb child
+        // windows and exit the process cleanly so single-instance never leaves a ghost process.
+        RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed,
+            ..
+        } if label == "main" => {
+            if let Some(state) = app_handle.try_state::<AppCoreState>() {
+                state.shutdown.cancel();
+            }
+            destroy_auxiliary_windows(app_handle);
+            app_handle.exit(0);
+        }
+        RunEvent::ExitRequested { .. } => {
+            if let Some(state) = app_handle.try_state::<AppCoreState>() {
+                state.shutdown.cancel();
+            }
+            destroy_auxiliary_windows(app_handle);
+        }
+        // Run bounded teardown ONLY on `RunEvent::Exit`, AFTER `tauri_plugin_single_instance`
+        // has already released its mutex/HWND in plugin `on_event`, so relaunching immediately
+        // after close is never swallowed by an exiting process.
+        RunEvent::Exit => {
+            if let Some(state) = app_handle.try_state::<AppCoreState>() {
+                if state.claim_shutdown() {
+                    let core = state.inner().clone();
+                    tauri::async_runtime::block_on(async move {
+                        if tokio::time::timeout(SHUTDOWN_TIMEOUT, core.shutdown())
+                            .await
+                            .is_err()
+                        {
+                            tracing::warn!(
+                                timeout_ms = SHUTDOWN_TIMEOUT.as_millis() as u64,
+                                "App shutdown timed out; forcing exit"
+                            );
+                        }
+                    });
+                }
             }
         }
+        _ => {}
     });
 }

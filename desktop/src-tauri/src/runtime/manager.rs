@@ -1292,9 +1292,16 @@ impl DeviceRuntimeManager {
             }
             list
         };
+        let mut set = tokio::task::JoinSet::new();
         for t in transports {
-            t.disconnect().await;
+            set.spawn(async move {
+                t.disconnect().await;
+            });
         }
+        let _ = tokio::time::timeout(Duration::from_millis(1200), async {
+            while set.join_next().await.is_some() {}
+        })
+        .await;
     }
 
     // ------------------------------------------------------------------
@@ -1926,5 +1933,35 @@ mod tests {
             1,
             "concurrent get_transport calls must share a single handshake"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_disconnects_all_transports_and_resets_phases_to_cold() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let d1 = seed_device(&storage, "robot-sd-1", "10.72.0.40");
+        let d2 = seed_device(&storage, "robot-sd-2", "10.72.0.41");
+
+        let connector = Arc::new(MockConnector::new());
+        let mgr = DeviceRuntimeManager::with_connector(
+            storage,
+            connector.clone(),
+            Arc::new(NoopEventSink),
+        );
+
+        mgr.focus_device(&d1).await.unwrap();
+        let (t1, _) = mgr.get_transport(&d1, Duration::from_secs(1)).await.unwrap();
+        mgr.focus_device(&d2).await.unwrap();
+        let (t2, _) = mgr.get_transport(&d2, Duration::from_secs(1)).await.unwrap();
+
+        assert!(!t1.is_closed());
+        assert!(!t2.is_closed());
+
+        mgr.shutdown_all().await;
+
+        assert!(t1.is_closed());
+        assert!(t2.is_closed());
+        assert!(matches!(mgr.snapshot(&d1).phase, DeviceLifecyclePhase::Cold));
+        assert!(matches!(mgr.snapshot(&d2).phase, DeviceLifecyclePhase::Cold));
     }
 }

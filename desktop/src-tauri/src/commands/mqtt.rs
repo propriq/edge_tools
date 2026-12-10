@@ -89,11 +89,18 @@ pub async fn mqtt_open_window(
         .map_err(|e| AppError::Internal(format!("创建 MQTT 独立窗口失败: {e}")))?;
 
     let mqtt_svc = state.mqtt.clone();
+    let shutdown = state.shutdown.clone();
+    let app_handle = app.clone();
     let win_handle = win.clone();
     win.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-            // Keep connected MQTT devices receiving in background: hide instead of destroying.
-            if !mqtt_svc.list_active_device_ids().is_empty() {
+            // Keep connected MQTT devices receiving in background ONLY while the main window
+            // is still open and the application is not shutting down.
+            let main_alive = app_handle.get_webview_window("main").is_some();
+            if main_alive
+                && !shutdown.is_cancelled()
+                && !mqtt_svc.list_active_device_ids().is_empty()
+            {
                 api.prevent_close();
                 let _ = win_handle.hide();
             }

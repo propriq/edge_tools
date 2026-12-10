@@ -87,6 +87,19 @@ impl TransferManager {
         false
     }
 
+    pub fn cancel_all(&self) {
+        let mut guard = self.jobs.lock().unwrap();
+        for entry in guard.values_mut() {
+            entry.cancel.cancel();
+            if matches!(
+                entry.job.state,
+                TransferState::Queued | TransferState::Running
+            ) {
+                entry.job.state = TransferState::Cancelled;
+            }
+        }
+    }
+
     pub fn dismiss_job(&self, job_id: &str) -> bool {
         let mut guard = self.jobs.lock().unwrap();
         let can_remove = guard
