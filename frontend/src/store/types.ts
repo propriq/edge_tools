@@ -14,6 +14,7 @@ import type {
   HighlightRule,
   HighlightTone,
   LogChunkEvent,
+  LogStreamStatusEvent,
   LogTreeResponse,
   RuntimePoolStats,
   TerminalSnippet,
@@ -326,6 +327,7 @@ export interface LogSlice {
   logBuffers: Record<string, LogBuffer>;
   logViews: Record<string, LogTabViewState>;
   activeLogStreams: Record<string, { deviceId: string; path: string }>;
+  logStreamStates: Record<string, LogStreamStatusEvent>;
 
   refreshLogTree: (deviceId: string, overrideRoot?: string) => Promise<void>;
   browseExplorerDir: (deviceId: string, path: string) => Promise<void>;
@@ -348,6 +350,8 @@ export interface LogSlice {
   ) => Promise<void>;
   loadEarlierLog: (tab: LogTabMeta, chunkBytes?: number) => Promise<number>;
   evictInactiveLogBuffers: () => void;
+  syncVisibleLogStreams: () => void;
+  restartLogStream: (tab: LogTabMeta) => Promise<void>;
   closeLogTab: (deviceId: string, paneIdx: number, tabKey: string) => void;
   closeOtherLogTabs: (deviceId: string, paneIdx: number, keepKey: string) => void;
   reorderLogTabs: (deviceId: string, paneIdx: number, orderedKeys: string[]) => void;
@@ -357,6 +361,7 @@ export interface LogSlice {
   updateLogView: (tabKey: string, patch: Partial<LogTabViewState>) => void;
   handleLogChunk: (chunk: LogChunkEvent) => void;
   handleLogChunkBatch: (chunks: LogChunkEvent[]) => void;
+  handleLogStreamStatus: (status: LogStreamStatusEvent) => void;
 }
 
 export interface TerminalSlice {

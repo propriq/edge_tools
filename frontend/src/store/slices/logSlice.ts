@@ -30,7 +30,7 @@ import {
 
 const explorerDirReqSeq: Record<string, number> = {};
 
-function pauseHiddenLogStreams(
+function syncVisibleStreams(
   get: () => import("../types").WorkbenchState,
   set: (
     partial:
@@ -42,31 +42,90 @@ function pauseHiddenLogStreams(
   const state = get();
   const activeDevId = state.activeDeviceId;
   const visibleKeys = new Set<string>();
+  const visibleTabs: Array<{ tab: LogTabMeta; paneIdx: number }> = [];
+
   if (activeDevId) {
     const ws = state.workspaces[activeDevId];
     const day = ws?.days[ws.activeDate];
     if (day) {
-      for (const p of day.panes) {
-        if (p.activeKey) visibleKeys.add(p.activeKey);
-      }
+      day.panes.forEach((p, paneIdx) => {
+        if (!p.activeKey) return;
+        visibleKeys.add(p.activeKey);
+        const tab = p.tabs.find((t) => t.key === p.activeKey);
+        if (tab) visibleTabs.push({ tab, paneIdx });
+      });
     }
   }
 
+  // 1. Stop streams for tabs that are no longer visible on screen
   const toStop: string[] = [];
   for (const key of Object.keys(state.activeLogStreams)) {
     if (!visibleKeys.has(key)) {
       toStop.push(key);
     }
   }
-  if (toStop.length === 0) return;
 
-  set((s) => {
-    const nextStreams = { ...s.activeLogStreams };
-    for (const key of toStop) delete nextStreams[key];
-    return { activeLogStreams: nextStreams };
-  });
+  // 2. Resume or rehydrate streams for every visible non-.gz tab whose device is Active
+  const toStartDirect: Array<{ tab: LogTabMeta; offset: number }> = [];
+  const toReopen: Array<{ tab: LogTabMeta; paneIdx: number }> = [];
+  const queuedKeys = new Set<string>();
+
+  for (const { tab, paneIdx } of visibleTabs) {
+    if (tab.isGz || queuedKeys.has(tab.key)) continue;
+    const targetPhase = state.runtimes[tab.deviceId]?.phase.phase;
+    const isTargetActive = targetPhase === "active";
+    const buf = state.logBuffers[tab.key];
+
+    if (!buf) {
+      if (isTargetActive) {
+        queuedKeys.add(tab.key);
+        toReopen.push({ tab, paneIdx });
+      }
+      continue;
+    }
+    if (buf.loading) continue;
+    if (buf.compacted) {
+      if (isTargetActive) {
+        queuedKeys.add(tab.key);
+        toReopen.push({ tab, paneIdx });
+      }
+      continue;
+    }
+    if (isTargetActive && !state.activeLogStreams[tab.key]) {
+      queuedKeys.add(tab.key);
+      toStartDirect.push({ tab, offset: buf.byteOffset });
+    }
+  }
+
+  if (toStop.length > 0 || toStartDirect.length > 0) {
+    set((s) => {
+      const nextStreams = { ...s.activeLogStreams };
+      const nextStreamStates = { ...s.logStreamStates };
+      for (const key of toStop) {
+        delete nextStreams[key];
+        delete nextStreamStates[key];
+      }
+      for (const { tab } of toStartDirect) {
+        nextStreams[tab.key] = { deviceId: tab.deviceId, path: tab.path };
+        delete nextStreamStates[tab.key];
+      }
+      return {
+        activeLogStreams: nextStreams,
+        logStreamStates: nextStreamStates,
+      };
+    });
+  }
+
   for (const key of toStop) {
     void api.stopLogStream(key).catch(() => {});
+  }
+  for (const { tab, offset } of toStartDirect) {
+    void api.startLogStream(tab.key, tab.deviceId, tab.path, offset).catch(() => {});
+  }
+  if (activeDevId) {
+    for (const { tab, paneIdx } of toReopen) {
+      void get().openLogTab(tab, { ownerDeviceId: activeDevId, targetPaneIdx: paneIdx });
+    }
   }
 }
 
@@ -75,6 +134,7 @@ export const createLogSlice: WorkbenchSliceCreator<LogSlice> = (set, get) => ({
   logBuffers: {},
   logViews: {},
   activeLogStreams: {},
+  logStreamStates: {},
 
   refreshLogTree: async (deviceId, overrideRoot) => {
     if (!isTauriRuntime()) return;
@@ -313,7 +373,7 @@ export const createLogSlice: WorkbenchSliceCreator<LogSlice> = (set, get) => ({
         },
       };
     });
-    // Reload any missing/compacted buffer for the newly focused day's active tab, then compact stale background buffers
+    // Reload any missing/compacted buffer and resume streams for the newly focused day's active tabs
     const ws = get().workspaces[deviceId];
     const day = ws?.days[date];
     const devActive = get().runtimes[deviceId]?.phase.phase === "active";
@@ -322,13 +382,17 @@ export const createLogSlice: WorkbenchSliceCreator<LogSlice> = (set, get) => ({
         const activeTab = p.tabs.find((t) => t.key === p.activeKey);
         if (!activeTab) continue;
         const buf = get().logBuffers[activeTab.key];
-        if (!buf || (buf.compacted && devActive)) {
+        const tabActive =
+          activeTab.deviceId === deviceId
+            ? devActive
+            : get().runtimes[activeTab.deviceId]?.phase.phase === "active";
+        if (!buf || (buf.compacted && tabActive)) {
           void get().openLogTab(activeTab, { ownerDeviceId: deviceId });
         }
       }
     }
     get().evictInactiveLogBuffers();
-    pauseHiddenLogStreams(get, set);
+    syncVisibleStreams(get, set);
   },
 
   jumpToLatestLogDate: async (deviceId) => {
@@ -632,7 +696,7 @@ export const createLogSlice: WorkbenchSliceCreator<LogSlice> = (set, get) => ({
       await api.startLogStream(tab.key, tab.deviceId, tab.path, existingBuf.byteOffset);
     }
     get().evictInactiveLogBuffers();
-    pauseHiddenLogStreams(get, set);
+    syncVisibleStreams(get, set);
   },
 
   loadEarlierLog: async (tab, chunkBytes = 1024 * 1024) => {
@@ -798,6 +862,7 @@ export const createLogSlice: WorkbenchSliceCreator<LogSlice> = (set, get) => ({
     set((s) => {
       const nextBuffers = { ...s.logBuffers };
       const nextStreams = { ...s.activeLogStreams };
+      const nextStreamStates = { ...s.logStreamStates };
 
       for (const key of toCompact) {
         const cur = nextBuffers[key];
@@ -806,6 +871,7 @@ export const createLogSlice: WorkbenchSliceCreator<LogSlice> = (set, get) => ({
         }
         if (nextStreams[key]) {
           delete nextStreams[key];
+          delete nextStreamStates[key];
           streamsToStop.push(key);
         }
       }
@@ -814,17 +880,56 @@ export const createLogSlice: WorkbenchSliceCreator<LogSlice> = (set, get) => ({
         delete nextBuffers[key];
         if (nextStreams[key]) {
           delete nextStreams[key];
+          delete nextStreamStates[key];
           streamsToStop.push(key);
         }
       }
 
-      return { logBuffers: nextBuffers, activeLogStreams: nextStreams };
+      return {
+        logBuffers: nextBuffers,
+        activeLogStreams: nextStreams,
+        logStreamStates: nextStreamStates,
+      };
     });
 
     if (isTauriRuntime()) {
       for (const key of streamsToStop) {
         void api.stopLogStream(key).catch(() => {});
       }
+    }
+  },
+
+  syncVisibleLogStreams: () => {
+    syncVisibleStreams(get, set);
+  },
+
+  restartLogStream: async (tab) => {
+    if (!isTauriRuntime() || tab.isGz) return;
+    const rt = get().runtimes[tab.deviceId];
+    if (rt?.phase.phase !== "active") {
+      await get().retryDevice(tab.deviceId);
+      return;
+    }
+    const buf = get().logBuffers[tab.key];
+    if (!buf || buf.compacted || buf.error) {
+      await get().openLogTab(tab, { ownerDeviceId: get().activeDeviceId ?? tab.deviceId });
+      return;
+    }
+    set((s) => {
+      const nextStreamStates = { ...s.logStreamStates };
+      delete nextStreamStates[tab.key];
+      return {
+        activeLogStreams: {
+          ...s.activeLogStreams,
+          [tab.key]: { deviceId: tab.deviceId, path: tab.path },
+        },
+        logStreamStates: nextStreamStates,
+      };
+    });
+    try {
+      await api.startLogStream(tab.key, tab.deviceId, tab.path, buf.byteOffset);
+    } catch (err) {
+      get().toast("重启日志流失败", extractErrorMessage(err), "warn");
     }
   },
 
@@ -869,12 +974,20 @@ export const createLogSlice: WorkbenchSliceCreator<LogSlice> = (set, get) => ({
       set((s) => {
         const nextStreams = { ...s.activeLogStreams };
         const nextBuffers = { ...s.logBuffers };
+        const nextStreamStates = { ...s.logStreamStates };
         delete nextStreams[tabKey];
         delete nextBuffers[tabKey];
-        return { activeLogStreams: nextStreams, logBuffers: nextBuffers };
+        delete nextStreamStates[tabKey];
+        return {
+          activeLogStreams: nextStreams,
+          logBuffers: nextBuffers,
+          logStreamStates: nextStreamStates,
+        };
       });
       if (hadStream && isTauriRuntime()) void api.stopLogStream(tabKey).catch(() => {});
     }
+    // Closing the active tab exposes the previous tab — make sure its stream resumes immediately!
+    syncVisibleStreams(get, set);
   },
 
   closeOtherLogTabs: (deviceId, paneIdx, keepKey) => {
@@ -918,19 +1031,26 @@ export const createLogSlice: WorkbenchSliceCreator<LogSlice> = (set, get) => ({
     set((s) => {
       const nextStreams = { ...s.activeLogStreams };
       const nextBuffers = { ...s.logBuffers };
+      const nextStreamStates = { ...s.logStreamStates };
       for (const key of removedKeys) {
         if (stillOpenKeys.has(key)) continue;
         if (nextStreams[key]) toStop.push(key);
         delete nextStreams[key];
         delete nextBuffers[key];
+        delete nextStreamStates[key];
       }
-      return { activeLogStreams: nextStreams, logBuffers: nextBuffers };
+      return {
+        activeLogStreams: nextStreams,
+        logBuffers: nextBuffers,
+        logStreamStates: nextStreamStates,
+      };
     });
     if (isTauriRuntime()) {
       for (const key of toStop) {
         void api.stopLogStream(key).catch(() => {});
       }
     }
+    syncVisibleStreams(get, set);
   },
 
   reorderLogTabs: (deviceId, paneIdx, orderedKeys) => {
@@ -1008,7 +1128,7 @@ export const createLogSlice: WorkbenchSliceCreator<LogSlice> = (set, get) => ({
         void get().openLogTab(tab, { ownerDeviceId: deviceId, targetPaneIdx: paneIdx });
       }
     }
-    pauseHiddenLogStreams(get, set);
+    syncVisibleStreams(get, set);
   },
 
   closeSplitPane: (deviceId) => {
@@ -1043,6 +1163,7 @@ export const createLogSlice: WorkbenchSliceCreator<LogSlice> = (set, get) => ({
         logViews: nextViews,
       };
     });
+    syncVisibleStreams(get, set);
   },
 
   setFocusLogPane: (deviceId, paneIdx) => {
@@ -1127,6 +1248,30 @@ export const createLogSlice: WorkbenchSliceCreator<LogSlice> = (set, get) => ({
       }
 
       return changed ? { logBuffers: nextBuffers, logViews: nextViews } : s;
+    });
+  },
+
+  handleLogStreamStatus: (status) => {
+    set((s) => {
+      if (!s.activeLogStreams[status.streamId]) return s;
+      const prev = s.logStreamStates[status.streamId];
+      // Strict epoch fencing: reject stale status events from older connections
+      if (prev && status.connEpoch < prev.connEpoch) return s;
+      if (
+        prev &&
+        prev.connEpoch === status.connEpoch &&
+        prev.state === status.state &&
+        prev.mode === status.mode &&
+        prev.error === status.error
+      ) {
+        return s;
+      }
+      return {
+        logStreamStates: {
+          ...s.logStreamStates,
+          [status.streamId]: status,
+        },
+      };
     });
   },
 });

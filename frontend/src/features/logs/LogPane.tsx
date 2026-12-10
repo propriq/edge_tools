@@ -35,7 +35,7 @@ import {
   isAppPrimaryModifier,
   isTerminalEventTarget,
 } from "../../core/terminalHelpers";
-import { makeLogViewKey } from "../../store/types";
+import { makeLogViewKey, todayIso } from "../../store/types";
 import { type LogTabMeta, useWorkbenchStore } from "../../store/useWorkbenchStore";
 import { LogHighlightPopover } from "./LogHighlightPopover";
 import { LogTypographyPopover } from "./LogTypographyPopover";
@@ -80,6 +80,12 @@ export const LogPane = memo(function LogPane({
   );
   const rt = useWorkbenchStore((s) => (tabDeviceId ? s.runtimes[tabDeviceId] : undefined));
   const buffer = useWorkbenchStore((s) => (tabKey ? s.logBuffers[tabKey] : undefined));
+  const hasActiveStream = useWorkbenchStore((s) =>
+    tabKey ? Boolean(s.activeLogStreams[tabKey]) : false,
+  );
+  const streamStatus = useWorkbenchStore((s) =>
+    tabKey ? s.logStreamStates[tabKey] : undefined,
+  );
   const storedView = useWorkbenchStore((s) => (viewKey ? s.logViews[viewKey] : undefined));
   const highlightRules = useWorkbenchStore((s) => s.highlightRules);
   const fontSize = useWorkbenchStore((s) => s.prefs.fontSize);
@@ -95,6 +101,7 @@ export const LogPane = memo(function LogPane({
   const loadEarlierLog = useWorkbenchStore((s) => s.loadEarlierLog);
   const upsertHighlightRule = useWorkbenchStore((s) => s.upsertHighlightRule);
   const retryDevice = useWorkbenchStore((s) => s.retryDevice);
+  const restartLogStream = useWorkbenchStore((s) => s.restartLogStream);
   const toast = useWorkbenchStore((s) => s.toast);
 
   const [selRange, setSelRange] = useState<{ startIdx: number; endIdx: number } | null>(null);
@@ -104,6 +111,15 @@ export const LogPane = memo(function LogPane({
   const [syncedRowIdx, setSyncedRowIdx] = useState<number | null>(null);
   const [syncBadge, setSyncBadge] = useState<{ text: string; tone: "ok" | "muted" } | null>(null);
   const [remainingBelow, setRemainingBelow] = useState(0);
+  const [dataBeat, setDataBeat] = useState(false);
+  const [recentlyActive, setRecentlyActive] = useState(false);
+
+  const prevOffsetRef = useRef<{ tabKey: string | null; offset: number }>({
+    tabKey: null,
+    offset: 0,
+  });
+  const beatTimerRef = useRef<number | null>(null);
+  const activeTimerRef = useRef<number | null>(null);
 
   const listRef = useRef<LogVirtualListHandle>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -730,6 +746,52 @@ export const LogPane = memo(function LogPane({
 
   const modKey = platform === "macos" ? "⌘" : "Ctrl+";
 
+  // Trigger a brief, one-shot activity pulse whenever new live bytes arrive (zero idle repaint cost!)
+  useEffect(() => {
+    const offset = buffer?.byteOffset ?? 0;
+    const prev = prevOffsetRef.current;
+    if (prev.tabKey !== tabKey) {
+      prevOffsetRef.current = { tabKey, offset };
+      setDataBeat(false);
+      setRecentlyActive(false);
+      if (beatTimerRef.current !== null) {
+        window.clearTimeout(beatTimerRef.current);
+        beatTimerRef.current = null;
+      }
+      if (activeTimerRef.current !== null) {
+        window.clearTimeout(activeTimerRef.current);
+        activeTimerRef.current = null;
+      }
+      return;
+    }
+    if (offset !== prev.offset && !buffer?.loading) {
+      prevOffsetRef.current = { tabKey, offset };
+      setDataBeat(true);
+      setRecentlyActive(true);
+      if (beatTimerRef.current !== null) window.clearTimeout(beatTimerRef.current);
+      beatTimerRef.current = window.setTimeout(() => {
+        beatTimerRef.current = null;
+        setDataBeat(false);
+      }, 550);
+      if (activeTimerRef.current !== null) window.clearTimeout(activeTimerRef.current);
+      activeTimerRef.current = window.setTimeout(() => {
+        activeTimerRef.current = null;
+        setRecentlyActive(false);
+      }, 8000);
+    }
+  }, [tabKey, buffer?.byteOffset, buffer?.loading]);
+
+  useEffect(() => {
+    return () => {
+      if (beatTimerRef.current !== null) window.clearTimeout(beatTimerRef.current);
+      if (activeTimerRef.current !== null) window.clearTimeout(activeTimerRef.current);
+    };
+  }, []);
+
+  const isHistoricalDate = Boolean(
+    tab?.date && /^\d{4}-\d{2}-\d{2}$/.test(tab.date) && tab.date < todayIso(),
+  );
+
   // Live unseen count that decrements smoothly as the user scrolls down into newly appended lines
   const displayUnseen = view.follow
     ? 0
@@ -742,10 +804,18 @@ export const LogPane = memo(function LogPane({
       resolveLogLiveStatus({
         isGz: Boolean(tab?.isGz),
         freshness: rt?.freshness ?? (buffer?.lines.length ? "cachedStale" : "empty"),
-        syncedAt: rt?.lastSyncedAt ?? buffer?.lastUpdatedAt ?? null,
+        syncedAt: buffer?.lastUpdatedAt ?? rt?.lastSyncedAt ?? null,
         follow: view.follow,
         unseen: displayUnseen,
         staleBanner: rtDisplay.staleBanner,
+        loading: Boolean(buffer?.loading),
+        hasActiveStream: isTauriRuntime() ? hasActiveStream : true,
+        streamState: streamStatus?.state ?? null,
+        streamMode: streamStatus?.mode ?? null,
+        streamError: streamStatus?.error ?? null,
+        bufferError: buffer?.error ?? null,
+        isHistoricalDate,
+        recentlyActive,
       }),
     [
       tab?.isGz,
@@ -753,9 +823,17 @@ export const LogPane = memo(function LogPane({
       rt?.lastSyncedAt,
       buffer?.lines.length,
       buffer?.lastUpdatedAt,
+      buffer?.loading,
+      buffer?.error,
       view.follow,
       displayUnseen,
       rtDisplay.staleBanner,
+      hasActiveStream,
+      streamStatus?.state,
+      streamStatus?.mode,
+      streamStatus?.error,
+      isHistoricalDate,
+      recentlyActive,
     ],
   );
 
@@ -784,10 +862,14 @@ export const LogPane = memo(function LogPane({
       <div className="ptools">
         <button
           type="button"
-          className={`state-pill ${liveStatus.tone} ${liveStatus.clickable ? "is-clickable" : ""}`}
+          className={`state-pill ${liveStatus.tone} ${liveStatus.quiet ? "is-quiet" : ""} ${
+            dataBeat && liveStatus.tone === "ok" ? "is-beat" : ""
+          } ${liveStatus.clickable ? "is-clickable" : ""}`}
           onClick={() => {
             if (liveStatus.action === "jumpBottom") {
               handleJumpToBottom();
+            } else if (liveStatus.action === "restartStream") {
+              void restartLogStream(tab);
             } else if (liveStatus.action === "reconnect") {
               void retryDevice(tab.deviceId);
             }

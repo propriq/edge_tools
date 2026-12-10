@@ -57,12 +57,15 @@ export const useWorkbenchStore = create<WorkbenchState>()((...a) => {
       // Coalesce high-frequency LogChunkEvent bursts per streamId within ~50ms
       // so roaring ROS/edge logs never thrash React or repeatedly clone large line arrays.
       const pendingChunks = new Map<string, LogChunkEvent>();
+      const CHUNK_COALESCE_MS = 50;
       let chunkFlushTimer: number | null = null;
+      let lastChunkFlushAt = 0;
       const flushPendingChunks = () => {
         chunkFlushTimer = null;
         if (pendingChunks.size === 0) return;
         const batch = Array.from(pendingChunks.values());
         pendingChunks.clear();
+        lastChunkFlushAt = performance.now();
         get().handleLogChunkBatch(batch);
       };
 
@@ -96,20 +99,9 @@ export const useWorkbenchStore = create<WorkbenchState>()((...a) => {
                   ws.explorerDirPath || ws.logRootPath || dev?.logRoot || dev?.defaultDir || "~";
                 void get().browseExplorerDir(snap.deviceId, dirTarget);
               }
-              // If any active visible tab was compacted/evicted while offline, silently restore full tail & live stream now that device is Active!
-              const activeDay = ws?.days[ws.activeDate];
-              if (activeDay) {
-                for (const p of activeDay.panes) {
-                  const activeTab = p.tabs.find((t) => t.key === p.activeKey);
-                  if (activeTab && activeTab.deviceId === snap.deviceId) {
-                    const buf = get().logBuffers[activeTab.key];
-                    if (!buf || buf.compacted || (!activeTab.isGz && !get().activeLogStreams[activeTab.key])) {
-                      void get().openLogTab(activeTab, { ownerDeviceId: snap.deviceId });
-                    }
-                  }
-                }
-              }
             }
+            // Restore/resume visible log streams for BOTH primary active device and secondary split-compare devices
+            get().syncVisibleLogStreams();
           }
           // Refresh warm pool stats only when a device changes lifecycle phase (skip RTT-only ticks)
           if (prev?.phase.phase !== snap.phase.phase) {
@@ -130,8 +122,20 @@ export const useWorkbenchStore = create<WorkbenchState>()((...a) => {
             existing.backfilled = existing.backfilled || chunk.backfilled;
           }
           if (chunkFlushTimer === null) {
-            chunkFlushTimer = window.setTimeout(flushPendingChunks, 100);
+            const elapsed = performance.now() - lastChunkFlushAt;
+            if (elapsed >= CHUNK_COALESCE_MS) {
+              // Leading-edge immediate flush after idle gap -> 0ms extra UI latency
+              flushPendingChunks();
+            } else {
+              chunkFlushTimer = window.setTimeout(
+                flushPendingChunks,
+                Math.max(8, Math.ceil(CHUNK_COALESCE_MS - elapsed)),
+              );
+            }
           }
+        },
+        onLogStreamStatus: (status) => {
+          get().handleLogStreamStatus(status);
         },
         onTerminalData: (ev) => {
           dispatchTerminalData(ev.sessionId, ev.dataB64, ev.seq);

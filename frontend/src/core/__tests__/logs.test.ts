@@ -964,3 +964,116 @@ describe("Monospace Wrap Height & Width Estimation", () => {
     expect(hasJsonFragments("INFO plain log line without json")).toBe(false);
   });
 });
+
+describe("Honest Log Stream Status & Epoch Fencing", () => {
+  it("never shows false green Live when stream is inactive or errored, while keeping 实时 on scroll-up", () => {
+    // Missing active stream -> syncing (not false green)
+    const inactive = resolveLogLiveStatus({
+      isGz: false,
+      freshness: "live",
+      syncedAt: "2026-12-10T10:00:00Z",
+      follow: true,
+      unseen: 0,
+      hasActiveStream: false,
+    });
+    expect(inactive.tone).toBe("syncing");
+    expect(inactive.label).toBe("同步中…");
+    expect(inactive.action).toBe("restartStream");
+
+    // Stream error -> honest red error with click-to-retry
+    const errored = resolveLogLiveStatus({
+      isGz: false,
+      freshness: "live",
+      syncedAt: "2026-12-10T10:00:00Z",
+      follow: true,
+      unseen: 0,
+      hasActiveStream: true,
+      streamState: "error",
+      streamError: "日志文件不存在或已被移除",
+    });
+    expect(errored.tone).toBe("err");
+    expect(errored.label).toBe("流异常");
+    expect(errored.action).toBe("restartStream");
+    expect(errored.title).toContain("日志文件不存在或已被移除");
+
+    // Active SSH push stream while scrolled up -> still 实时 (never rewritten to 暂停)
+    const pushScrolled = resolveLogLiveStatus({
+      isGz: false,
+      freshness: "live",
+      syncedAt: "2026-12-10T10:00:00Z",
+      follow: false,
+      unseen: 5,
+      hasActiveStream: true,
+      streamState: "live",
+      streamMode: "push",
+    });
+    expect(pushScrolled.tone).toBe("ok");
+    expect(pushScrolled.label).toBe("实时");
+    expect(pushScrolled.title).toContain("SSH 实时推流");
+    expect(pushScrolled.action).toBe("jumpBottom");
+
+    // Historical date log without recent writes stays 实时 with quiet tone
+    const quietHist = resolveLogLiveStatus({
+      isGz: false,
+      freshness: "live",
+      syncedAt: "2026-12-09T10:00:00Z",
+      follow: true,
+      unseen: 0,
+      hasActiveStream: true,
+      streamState: "live",
+      isHistoricalDate: true,
+      recentlyActive: false,
+    });
+    expect(quietHist.label).toBe("实时");
+    expect(quietHist.quiet).toBe(true);
+  });
+
+  it("enforces connEpoch fencing and active-stream membership in handleLogStreamStatus", () => {
+    const streamId = "dev-st|2026-12-10|/var/log/app.log";
+    useWorkbenchStore.setState({
+      activeLogStreams: { [streamId]: { deviceId: "dev-st", path: "/var/log/app.log" } },
+      logStreamStates: {},
+    });
+
+    useWorkbenchStore.getState().handleLogStreamStatus({
+      streamId,
+      deviceId: "dev-st",
+      path: "/var/log/app.log",
+      connEpoch: 3,
+      state: "live",
+      mode: "push",
+      error: null,
+      updatedAt: "2026-12-10T10:00:00Z",
+    });
+    expect(useWorkbenchStore.getState().logStreamStates[streamId]?.mode).toBe("push");
+
+    // Stale epoch 2 event must be ignored
+    useWorkbenchStore.getState().handleLogStreamStatus({
+      streamId,
+      deviceId: "dev-st",
+      path: "/var/log/app.log",
+      connEpoch: 2,
+      state: "error",
+      mode: "poll",
+      error: "old drop",
+      updatedAt: "2026-12-10T10:00:01Z",
+    });
+    expect(useWorkbenchStore.getState().logStreamStates[streamId]?.state).toBe("live");
+    expect(useWorkbenchStore.getState().logStreamStates[streamId]?.connEpoch).toBe(3);
+
+    // Event for an inactive stream must be ignored
+    useWorkbenchStore.getState().handleLogStreamStatus({
+      streamId: "dev-other|2026-12-10|/var/log/other.log",
+      deviceId: "dev-other",
+      path: "/var/log/other.log",
+      connEpoch: 1,
+      state: "error",
+      mode: "push",
+      error: "ignored",
+      updatedAt: "2026-12-10T10:00:02Z",
+    });
+    expect(
+      useWorkbenchStore.getState().logStreamStates["dev-other|2026-12-10|/var/log/other.log"],
+    ).toBeUndefined();
+  });
+});

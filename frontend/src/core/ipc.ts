@@ -20,6 +20,7 @@ import type {
   LogChunkEvent,
   LogEarlierChunk,
   LogSnapshot,
+  LogStreamStatusEvent,
   LogTreeResponse,
   MqttBootstrapPayload,
   MqttBrokerRecord,
@@ -418,6 +419,7 @@ export const api = {
 export async function subscribeCoreEvents(handlers: {
   onRuntime: (snap: DeviceRuntimeSnapshot) => void;
   onLogChunk: (chunk: LogChunkEvent) => void;
+  onLogStreamStatus?: (status: LogStreamStatusEvent) => void;
   onTerminalData: (ev: TerminalDataEvent) => void;
   onTerminalExit: (ev: TerminalExitEvent) => void;
   onTransfer: (job: TransferJob) => void;
@@ -430,6 +432,9 @@ export async function subscribeCoreEvents(handlers: {
   const unlisteners: UnlistenFn[] = await Promise.all([
     listen<DeviceRuntimeSnapshot>("runtime:state", (e) => handlers.onRuntime(e.payload)),
     listen<LogChunkEvent>("log:chunk", (e) => handlers.onLogChunk(e.payload)),
+    listen<LogStreamStatusEvent>("log:stream-status", (e) =>
+      handlers.onLogStreamStatus?.(e.payload),
+    ),
     listen<TerminalDataEvent>("terminal:data", (e) => handlers.onTerminalData(e.payload)),
     listen<TerminalExitEvent>("terminal:exit", (e) => handlers.onTerminalExit(e.payload)),
     listen<TransferJob>("transfer:update", (e) => handlers.onTransfer(e.payload)),

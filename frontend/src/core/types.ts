@@ -308,6 +308,20 @@ export interface LogChunkEvent {
   backfilled: boolean;
 }
 
+export type LogStreamState = "syncing" | "live" | "paused" | "error";
+export type LogStreamMode = "push" | "poll";
+
+export interface LogStreamStatusEvent {
+  streamId: string;
+  deviceId: string;
+  path: string;
+  connEpoch: number;
+  state: LogStreamState;
+  mode: LogStreamMode | null;
+  error: string | null;
+  updatedAt: string;
+}
+
 export interface TerminalSessionInfo {
   sessionId: string;
   deviceId: string;
@@ -327,6 +341,8 @@ export interface TerminalDataEvent {
 export interface TerminalScrollback {
   dataB64: string;
   seq: number;
+  inAltScreen?: boolean;
+  altTruncated?: boolean;
 }
 
 export interface TerminalExitEvent {

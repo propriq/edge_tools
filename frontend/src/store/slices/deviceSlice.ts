@@ -210,20 +210,9 @@ export const createDeviceSlice: WorkbenchSliceCreator<DeviceSlice> = (set, get) 
           void get().browseExplorerDir(deviceId, dirTarget);
         }
       }
-      // Rehydrate active visible tabs only when missing or compacted on an Active device
-      // (preserves offline pre-disconnect tail snapshots untouched!)
-      const activeWs = get().workspaces[deviceId];
-      const activeDay = activeWs?.days[activeWs.activeDate];
-      if (activeDay) {
-        for (const p of activeDay.panes) {
-          const activeTab = p.tabs.find((t) => t.key === p.activeKey);
-          if (!activeTab) continue;
-          const buf = get().logBuffers[activeTab.key];
-          if (!buf || (buf.compacted && snap.phase.phase === "active")) {
-            void get().openLogTab(activeTab, { ownerDeviceId: deviceId });
-          }
-        }
-      }
+      // Rehydrate & resume streams for all visible active tabs on the newly focused device
+      // (fixes silent dead streams after switching away and back, while keeping offline snapshots intact!)
+      get().syncVisibleLogStreams();
       get().evictInactiveLogBuffers();
     } catch (err) {
       get().toast("切换设备提示", extractErrorMessage(err), "warn");
@@ -429,9 +418,11 @@ export const createDeviceSlice: WorkbenchSliceCreator<DeviceSlice> = (set, get) 
         }
 
         const nextStreams = { ...s.activeLogStreams };
+        const nextStreamStates = { ...s.logStreamStates };
         for (const [key, stream] of Object.entries(nextStreams)) {
           if (stream.deviceId === id) {
             delete nextStreams[key];
+            delete nextStreamStates[key];
             streamsToStop.push(key);
           }
         }
@@ -461,6 +452,7 @@ export const createDeviceSlice: WorkbenchSliceCreator<DeviceSlice> = (set, get) 
           workspaces: nextWorkspaces,
           termWorkspaces: nextTermWorkspaces,
           activeLogStreams: nextStreams,
+          logStreamStates: nextStreamStates,
           logBuffers: nextBuffers,
           logViews: nextViews,
           editorTarget: nextEditorTarget,

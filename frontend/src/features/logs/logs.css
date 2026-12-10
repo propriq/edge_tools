@@ -322,21 +322,30 @@
   cursor: default;
 }
 .state-pill.ok { background: var(--ok-soft); color: var(--ok); }
+.state-pill.ok.is-quiet {
+  background: color-mix(in srgb, var(--ok-soft) 55%, var(--bg-muted));
+  color: color-mix(in srgb, var(--ok) 78%, var(--fg-2));
+}
 .state-pill.syncing { background: var(--warn-soft); color: var(--warn); }
 .state-pill.err { background: var(--err-soft); color: var(--err); }
 button.state-pill.is-clickable { cursor: pointer; }
 button.state-pill.is-clickable:hover { filter: brightness(0.95); }
 
-/* Calm static 3-bar live indicator (avoids continuous 60-180Hz idle compositor repaints on WebKitGTK) */
+/* Calm static 3-bar live indicator; animates ONLY on one-shot data arrival (`is-beat`, zero idle repaints) */
 .lwave {
   display: inline-flex; align-items: center; gap: 2px; height: 10px;
 }
 .lwave i {
   display: block; width: 2px; border-radius: 2px; background: currentColor; opacity: 0.85;
+  transform-origin: center;
+  transition: transform 0.18s var(--ease-out), opacity 0.18s var(--ease-out);
 }
 .lwave i:nth-child(1) { height: 4px; opacity: 0.72; }
 .lwave i:nth-child(2) { height: 9px; opacity: 0.95; }
 .lwave i:nth-child(3) { height: 6px; opacity: 0.82; }
+.state-pill.is-beat .lwave i:nth-child(1) { transform: scaleY(1.55); opacity: 1; }
+.state-pill.is-beat .lwave i:nth-child(2) { transform: scaleY(1.12); opacity: 1; }
+.state-pill.is-beat .lwave i:nth-child(3) { transform: scaleY(1.38); opacity: 1; }
 /* Recessed Apple-style search pill (unified with FleetHub & Explorer) */
 .psearch {
   flex: 0 1 300px; min-width: 110px; display: flex; align-items: center; gap: 4px; height: 26px; padding: 0 4px 0 9px;

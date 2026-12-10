@@ -1,5 +1,5 @@
 use crate::error::{AppError, AppResult};
-use crate::runtime::{DataFreshness, DeviceLifecyclePhase, DeviceRuntimeManager, DeviceTransport};
+use crate::runtime::{DataFreshness, DeviceRuntimeManager, DeviceTransport};
 use crate::ssh::SshConnection;
 use crate::storage::Storage;
 use chrono::{DateTime, Local, TimeZone, Utc};
@@ -16,13 +16,12 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::sync::CancellationToken;
 use zip::write::SimpleFileOptions;
 
-const DEFAULT_TAIL_BYTES: u64 = 256 * 1024;
-/// Cap each live IPC chunk to 48 KB so burst log storms never blast 175–300 KB JSON frames into WKWebView.
-const STREAM_CHUNK_MAX: usize = 48 * 1024;
+pub(super) const DEFAULT_TAIL_BYTES: u64 = 256 * 1024;
+/// Cap each live IPC chunk to 64 KB so burst log storms never blast huge JSON frames into WKWebView.
+pub(super) const STREAM_CHUNK_MAX: usize = 64 * 1024;
 /// If a paused/offline log grew by more than this while backgrounded, jump to the newest tail
 /// immediately instead of crawling megabytes of backlog in slow chunks.
-const MAX_BACKFILL_BYTES: u64 = 512 * 1024;
-const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(350);
+pub(super) const MAX_BACKFILL_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,8 +103,38 @@ pub struct LogChunkEvent {
     pub backfilled: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LogStreamState {
+    Syncing,
+    Live,
+    Paused,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LogStreamMode {
+    Push,
+    Poll,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogStreamStatusEvent {
+    pub stream_id: String,
+    pub device_id: String,
+    pub path: String,
+    pub conn_epoch: u64,
+    pub state: LogStreamState,
+    pub mode: Option<LogStreamMode>,
+    pub error: Option<String>,
+    pub updated_at: String,
+}
+
 pub trait LogEventSink: Send + Sync + 'static {
     fn emit_chunk(&self, chunk: LogChunkEvent);
+    fn emit_stream_status(&self, _status: LogStreamStatusEvent) {}
 }
 
 #[derive(Default)]
@@ -115,17 +144,17 @@ impl LogEventSink for NoopLogSink {
     fn emit_chunk(&self, _chunk: LogChunkEvent) {}
 }
 
-struct ActiveStreamHandle {
-    device_id: String,
-    cancel: CancellationToken,
+pub(super) struct ActiveStreamHandle {
+    pub(super) device_id: String,
+    pub(super) cancel: CancellationToken,
 }
 
 #[derive(Clone)]
 pub struct LogService {
     storage: Storage,
-    runtime: DeviceRuntimeManager,
-    sink: Arc<dyn LogEventSink>,
-    streams: Arc<Mutex<HashMap<String, ActiveStreamHandle>>>,
+    pub(super) runtime: DeviceRuntimeManager,
+    pub(super) sink: Arc<dyn LogEventSink>,
+    pub(super) streams: Arc<Mutex<HashMap<String, ActiveStreamHandle>>>,
 }
 
 impl LogService {
@@ -354,216 +383,6 @@ impl LogService {
             start_offset: actual_start,
             truncated_before: actual_start > 0,
         })
-    }
-
-    /// Start an offset-based live log stream tied strictly to `DeviceRuntimeManager`:
-    /// - Streams only while device is `Active`.
-    /// - Pauses immediately with ZERO I/O when device enters `WarmIdle` / `Cool` / `Reconnecting` / `Offline`.
-    /// - Resumes automatically from `byte_offset` on wake-up/reconnect to backfill every missed line!
-    pub fn start_stream(
-        &self,
-        stream_id: String,
-        device_id: String,
-        path: String,
-        initial_offset: u64,
-    ) {
-        self.stop_stream(&stream_id);
-        let cancel = CancellationToken::new();
-        {
-            let mut guard = self.streams.lock().unwrap();
-            guard.insert(
-                stream_id.clone(),
-                ActiveStreamHandle {
-                    device_id: device_id.clone(),
-                    cancel: cancel.clone(),
-                },
-            );
-        }
-
-        let runtime = self.runtime.clone();
-        let sink = Arc::clone(&self.sink);
-        let is_gz = path.to_ascii_lowercase().ends_with(".gz");
-        if is_gz {
-            return; // Archived .gz logs are immutable; no live tail needed
-        }
-
-        tokio::spawn(async move {
-            let mut rx = runtime.subscribe();
-            let mut offset = initial_offset;
-            let mut was_paused_or_offline = false;
-            let mut partial_carry = String::new();
-            let mut cached_resolved_path: Option<(u64, String)> = None;
-
-            loop {
-                if cancel.is_cancelled() {
-                    break;
-                }
-
-                let snap = runtime.snapshot(&device_id);
-                let is_active = matches!(snap.phase, DeviceLifecyclePhase::Active { .. });
-
-                if !is_active {
-                    // Device is WarmIdle / Cool / Reconnecting / Offline -> ZERO polling I/O!
-                    was_paused_or_offline = true;
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        res = rx.recv() => {
-                            if res.is_err() {
-                                // Lagged or closed -> re-check state
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                            }
-                            continue;
-                        }
-                    }
-                }
-
-                let Some((transport, epoch)) = runtime.try_get_transport_now(&device_id) else {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    continue;
-                };
-
-                let poll_res = match transport {
-                    DeviceTransport::Local => read_local_delta(Path::new(&path), offset),
-                    DeviceTransport::Ssh(conn) => {
-                        let resolved_hint = cached_resolved_path
-                            .as_ref()
-                            .filter(|(ep, _)| *ep == epoch)
-                            .map(|(_, p)| p.as_str());
-                        match read_remote_delta(&conn, &path, resolved_hint, offset).await {
-                            Ok((bytes, new_offset, reset, skipped, has_more, resolved)) => {
-                                if cached_resolved_path.as_ref().is_none_or(|(ep, _)| *ep != epoch) {
-                                    cached_resolved_path = Some((epoch, resolved));
-                                }
-                                Ok((bytes, new_offset, reset, skipped, has_more))
-                            }
-                            Err(err) => {
-                                cached_resolved_path = None;
-                                conn.maybe_reset_sftp_on_error(&err).await;
-                                if conn.is_closed() {
-                                    runtime.report_transport_drop(&device_id, epoch, err.to_string());
-                                } else if matches!(err, AppError::Timeout(_))
-                                    && conn.probe_rtt(Duration::from_secs(2)).await.is_none()
-                                {
-                                    runtime.report_transport_drop(
-                                        &device_id,
-                                        epoch,
-                                        format!("日志流读取超时且心跳无响应: {err}"),
-                                    );
-                                }
-                                Err(err)
-                            }
-                        }
-                    }
-                    #[cfg(test)]
-                    DeviceTransport::Mock { .. } => Ok((Vec::new(), offset, false, 0, false)),
-                };
-
-                let mut read_more_immediately = false;
-                if let Ok((bytes, new_offset, reset, skipped_bytes, has_more)) = poll_res {
-                    read_more_immediately = has_more;
-                    if reset || skipped_bytes > 0 {
-                        partial_carry.clear();
-                    }
-                    if !bytes.is_empty() || reset || skipped_bytes > 0 {
-                        let chunk_text = String::from_utf8_lossy(&bytes);
-                        let mut combined =
-                            String::with_capacity(partial_carry.len() + chunk_text.len());
-                        combined.push_str(&partial_carry);
-                        combined.push_str(&chunk_text);
-
-                        let ends_with_nl = combined.ends_with('\n');
-                        let mut parts: Vec<String> = combined
-                            .split('\n')
-                            .map(|s| s.trim_end_matches('\r').to_string())
-                            .collect();
-
-                        if skipped_bytes > 0 && !parts.is_empty() {
-                            // Replace partial first line in-place (O(1) instead of two O(N) shifts)
-                            let skipped_mb = (skipped_bytes as f64) / (1024.0 * 1024.0);
-                            parts[0] = format!(
-                                "--- [后台期间新增约 {skipped_mb:.1} MB 日志，已跳过积压并从最新末尾继续实时跟踪] ---"
-                            );
-                        }
-
-                        if ends_with_nl {
-                            parts.pop(); // trailing empty element after final \n
-                            partial_carry.clear();
-                        } else if let Some(tail) = parts.pop() {
-                            partial_carry = tail;
-                        }
-
-                        offset = new_offset;
-                        let backfilled = was_paused_or_offline || snap.catching_up;
-                        was_paused_or_offline = false;
-                        if !has_more {
-                            runtime.mark_synced(&device_id, epoch);
-                        }
-
-                        if !parts.is_empty() || reset {
-                            sink.emit_chunk(LogChunkEvent {
-                                stream_id: stream_id.clone(),
-                                device_id: device_id.clone(),
-                                path: path.clone(),
-                                conn_epoch: epoch,
-                                lines: parts,
-                                byte_offset: offset,
-                                total_bytes: new_offset,
-                                reset,
-                                backfilled,
-                            });
-                        }
-                    } else if was_paused_or_offline || snap.catching_up {
-                        // Verified offset is already up-to-date -> clear catching_up to Live immediately!
-                        was_paused_or_offline = false;
-                        runtime.mark_synced(&device_id, epoch);
-                    }
-                } else if snap.catching_up {
-                    // Non-fatal file read error while transport is alive: don't trap UI in catching_up
-                    let cur_snap = runtime.snapshot(&device_id);
-                    if matches!(cur_snap.phase, DeviceLifecyclePhase::Active { .. }) {
-                        runtime.mark_synced(&device_id, epoch);
-                    }
-                }
-
-                if read_more_immediately {
-                    // Pace catch-up bursts slightly so roaring log files never starve SSH PTY
-                    // keystrokes on the same transport or flood WKWebView IPC.
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(80)) => {}
-                    }
-                    continue;
-                }
-
-                let sleep = tokio::time::sleep(STREAM_POLL_INTERVAL);
-                tokio::pin!(sleep);
-                loop {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        _ = &mut sleep => break,
-                        ev = rx.recv() => {
-                            match ev {
-                                Ok(next_snap) => {
-                                    // Only wake early for meaningful lifecycle changes on THIS device
-                                    // (ignore unrelated devices and RTT-only ticks).
-                                    if next_snap.device_id == device_id
-                                        && (next_snap.conn_epoch != epoch
-                                            || !matches!(next_snap.phase, DeviceLifecyclePhase::Active { .. }))
-                                    {
-                                        break;
-                                    }
-                                }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                            }
-                        }
-                    }
-                }
-                if cancel.is_cancelled() {
-                    break;
-                }
-            }
-        });
     }
 
     pub fn stop_stream(&self, stream_id: &str) {
@@ -1101,7 +920,10 @@ fn read_local_range(path: &Path, start: u64, len: u64) -> AppResult<Vec<u8>> {
     Ok(buf)
 }
 
-fn read_local_delta(path: &Path, last_offset: u64) -> AppResult<(Vec<u8>, u64, bool, u64, bool)> {
+pub(super) fn read_local_delta(
+    path: &Path,
+    last_offset: u64,
+) -> AppResult<(Vec<u8>, u64, bool, u64, bool)> {
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
     let (start, reset, skipped) = if size < last_offset {
@@ -1195,7 +1017,7 @@ async fn read_remote_range(
     Ok(buf)
 }
 
-async fn read_remote_delta(
+pub(super) async fn read_remote_delta(
     conn: &SshConnection,
     path: &str,
     cached_resolved: Option<&str>,

@@ -23,7 +23,7 @@ pub use tunnel::*;
 
 use crate::error::{AppError, AppResult};
 use crate::files::{FileService, TransferEventSink, TransferJob, TransferManager};
-use crate::logs::{LogChunkEvent, LogEventSink, LogService};
+use crate::logs::{LogChunkEvent, LogEventSink, LogService, LogStreamStatusEvent};
 use crate::mqtt::{MqttDeviceSummary, MqttEventSink, MqttService};
 use crate::runtime::{DeviceRuntimeManager, DeviceRuntimeSnapshot, RuntimeEventSink};
 use crate::storage::{LegacyImportReport, Storage};
@@ -130,6 +130,10 @@ impl RuntimeEventSink for TauriEventBridge {
 impl LogEventSink for TauriEventBridge {
     fn emit_chunk(&self, chunk: LogChunkEvent) {
         let _ = self.app.emit_to("main", "log:chunk", chunk);
+    }
+
+    fn emit_stream_status(&self, status: LogStreamStatusEvent) {
+        let _ = self.app.emit_to("main", "log:stream-status", status);
     }
 }
 

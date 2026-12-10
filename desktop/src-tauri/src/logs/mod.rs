@@ -1,6 +1,8 @@
 pub mod service;
+mod stream;
 
 pub use service::{
     LogChunkEvent, LogDateGroup, LogEarlierChunk, LogEventSink, LogFileItem, LogService,
-    LogSnapshot, LogTreeResponse, NoopLogSink,
+    LogSnapshot, LogStreamMode, LogStreamState, LogStreamStatusEvent, LogTreeResponse,
+    NoopLogSink,
 };

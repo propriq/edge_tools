@@ -1,12 +1,13 @@
 import { formatTimeShort } from "./runtimeHelpers";
-import type { DataFreshness } from "./types";
+import type { DataFreshness, LogStreamMode, LogStreamState } from "./types";
 
 export interface LogLiveStatus {
   tone: "ok" | "syncing" | "err" | "muted";
   label: string;
   pulse: boolean;
+  quiet?: boolean;
   clickable: boolean;
-  action: "none" | "jumpBottom" | "reconnect";
+  action: "none" | "jumpBottom" | "reconnect" | "restartStream";
   title: string;
 }
 
@@ -14,8 +15,8 @@ export interface LogLiveStatus {
  * Resolve honest data-source freshness for the log toolbar status pill.
  *
  * Crucially, scrolling up (`follow === false`) NEVER rewrites a live stream to "paused":
- * the underlying stream is still receiving new lines in real time; viewport scroll position
- * is expressed separately by the floating jump-to-bottom pill.
+ * the pill strictly reports whether the underlying stream is actively fetching the latest log,
+ * while viewport scroll position is expressed separately by the floating jump-to-bottom pill.
  */
 export function resolveLogLiveStatus(params: {
   isGz: boolean;
@@ -24,8 +25,31 @@ export function resolveLogLiveStatus(params: {
   follow: boolean;
   unseen: number;
   staleBanner?: string | null;
+  loading?: boolean;
+  hasActiveStream?: boolean;
+  streamState?: LogStreamState | null;
+  streamMode?: LogStreamMode | null;
+  streamError?: string | null;
+  bufferError?: string | null;
+  isHistoricalDate?: boolean;
+  recentlyActive?: boolean;
 }): LogLiveStatus {
-  const { isGz, freshness, syncedAt, follow, unseen, staleBanner } = params;
+  const {
+    isGz,
+    freshness,
+    syncedAt,
+    follow,
+    unseen,
+    staleBanner,
+    loading = false,
+    hasActiveStream,
+    streamState,
+    streamMode,
+    streamError,
+    bufferError,
+    isHistoricalDate = false,
+    recentlyActive = false,
+  } = params;
 
   if (isGz) {
     return {
@@ -38,22 +62,82 @@ export function resolveLogLiveStatus(params: {
     };
   }
 
+  if (loading) {
+    return {
+      tone: "syncing",
+      label: "加载中…",
+      pulse: true,
+      clickable: false,
+      action: "none",
+      title: "正在拉取日志尾部数据…",
+    };
+  }
+
   const ts = formatTimeShort(syncedAt);
+  const modeHint =
+    streamMode === "push"
+      ? "SSH 实时推流"
+      : streamMode === "poll"
+        ? "增量轮询"
+        : "实时接收";
 
   switch (freshness) {
-    case "live":
+    case "live": {
+      const effectiveErr = streamError || bufferError;
+      if (streamState === "error" || effectiveErr) {
+        return {
+          tone: "err",
+          label: "流异常",
+          pulse: false,
+          clickable: true,
+          action: "restartStream",
+          title: effectiveErr
+            ? `日志流异常：${effectiveErr}（点击重试）`
+            : "日志流读取异常（点击重试）",
+        };
+      }
+
+      if (hasActiveStream === false) {
+        return {
+          tone: "syncing",
+          label: "同步中…",
+          pulse: true,
+          clickable: true,
+          action: "restartStream",
+          title: "日志流尚未建立，点击立即恢复实时拉取",
+        };
+      }
+
+      if (streamState === "syncing") {
+        return {
+          tone: "syncing",
+          label: "同步中…",
+          pulse: true,
+          clickable: !follow,
+          action: !follow ? "jumpBottom" : "none",
+          title: staleBanner || "正在接管并同步最新增量日志…",
+        };
+      }
+
+      const quiet = isHistoricalDate && !recentlyActive;
+      const syncSuffix = syncedAt ? ` · 最后更新 ${ts}` : "";
+      const histHint = isHistoricalDate ? " · 历史日期文件（持续监听追加）" : "";
+      const scrollHint = follow
+        ? ""
+        : unseen > 0
+          ? `（下方新增 ${unseen} 行，点击跳至最新）`
+          : "（当前正在查看历史位置，点击跳至最新）";
+
       return {
         tone: "ok",
         label: "实时",
         pulse: true,
+        quiet,
         clickable: !follow,
         action: !follow ? "jumpBottom" : "none",
-        title: follow
-          ? "实时接收中，当前已是最新日志"
-          : unseen > 0
-            ? `实时接收中（下方新增 ${unseen} 行，点击跳至最新）`
-            : "实时接收中（当前正在查看历史位置，点击跳至最新）",
+        title: `${modeHint}中${syncSuffix}${histHint}${scrollHint}`,
       };
+    }
 
     case "syncing":
       return {
