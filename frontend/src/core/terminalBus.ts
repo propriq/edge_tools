@@ -16,9 +16,24 @@ interface PendingSessionBatch {
 }
 const pendingBatches = new Map<string, PendingSessionBatch>();
 let flushScheduled = false;
+let flushRafId: number | null = null;
+let flushFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+const BACKGROUND_FLUSH_FALLBACK_MS = 120;
+
+function cancelScheduledFlush(): void {
+  if (flushRafId !== null && typeof cancelAnimationFrame === "function") {
+    cancelAnimationFrame(flushRafId);
+    flushRafId = null;
+  }
+  if (flushFallbackTimer !== null) {
+    clearTimeout(flushFallbackTimer);
+    flushFallbackTimer = null;
+  }
+}
 
 function flushPendingTerminalData(): void {
   flushScheduled = false;
+  cancelScheduledFlush();
   if (pendingBatches.size === 0) return;
   const entries = Array.from(pendingBatches.entries());
   pendingBatches.clear();
@@ -134,9 +149,12 @@ export function dispatchTerminalData(sessionId: string, dataB64: string, seq = 0
   if (!flushScheduled) {
     flushScheduled = true;
     if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(flushPendingTerminalData);
+      flushRafId = requestAnimationFrame(flushPendingTerminalData);
+      // Fallback ensures hidden/occluded WKWebView windows (where rAF pauses) still drain
+      // background TUI bursts instead of hoarding megabytes until the window is reopened.
+      flushFallbackTimer = setTimeout(flushPendingTerminalData, BACKGROUND_FLUSH_FALLBACK_MS);
     } else {
-      setTimeout(flushPendingTerminalData, 0);
+      flushFallbackTimer = setTimeout(flushPendingTerminalData, 0);
     }
   }
 }

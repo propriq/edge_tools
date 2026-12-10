@@ -1,3 +1,4 @@
+pub mod scrollback;
 pub mod service;
 
 pub use service::{

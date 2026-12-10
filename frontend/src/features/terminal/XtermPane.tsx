@@ -39,6 +39,9 @@ interface XtermPaneProps {
 
 const RESIZE_DEBOUNCE_MS = 80;
 const DRAWER_TRANSITION_SETTLE_MS = 240;
+const ALT_REDRAW_NUDGE_MS = 45;
+const SAFE_EXIT_MODE_RESET =
+  "\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[r\x1b[0m";
 
 export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, isFocused }: XtermPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -62,6 +65,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
     rows: 0,
   });
   const resizeTimerRef = useRef<number | null>(null);
+  const redrawNudgeTimerRef = useRef<number | null>(null);
   const fitAndSyncRef = useRef<(forceResize?: boolean) => void>(() => {});
 
   const uiTheme = useWorkbenchStore((s) => s.prefs.uiTheme);
@@ -351,6 +355,9 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
           if (isDown) {
             ev.preventDefault();
             term.clear();
+            if (isTauriRuntime()) {
+              void api.clearTerminalScrollback(leaf.id).catch(() => {});
+            }
           }
           return false;
         case "bubble-app":
@@ -451,6 +458,10 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
       if (resizeTimerRef.current !== null) {
         window.clearTimeout(resizeTimerRef.current);
         resizeTimerRef.current = null;
+      }
+      if (redrawNudgeTimerRef.current !== null) {
+        window.clearTimeout(redrawNudgeTimerRef.current);
+        redrawNudgeTimerRef.current = null;
       }
       isHydratingRef.current = false;
       attachGenRef.current += 1;
@@ -598,7 +609,16 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
       const unsubExit = subscribeTerminalExit(sid, (reason, recoverable) => {
         if (attachGenRef.current !== myGen) return;
         isHydratingRef.current = false;
-        termRef.current?.writeln(`\r\n\x1b[90m[${reason}]\x1b[0m`);
+        const term = termRef.current;
+        if (term) {
+          // If a remote full-screen TUI (htop/vim/less) died without sending rmcup, exit
+          // alternate screen and restore cursor/mouse/scroll state before printing exit banner.
+          if (term.buffer.active.type === "alternate") {
+            term.write("\x1b[?1049l");
+          }
+          term.write(SAFE_EXIT_MODE_RESET);
+          term.writeln(`\r\n\x1b[90m[${reason}]\x1b[0m`);
+        }
         attachedSessionRef.current = null;
         if (recoverable && !isLocalDeviceRef.current) {
           disconnectKindRef.current = "recoverable";
@@ -656,12 +676,34 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
           termRef.current?.write(merged);
         }
         if (termRef.current) {
-          lastSentSizeRef.current = {
-            sid,
-            cols: termRef.current.cols,
-            rows: termRef.current.rows,
-          };
-          void api.resizeTerminal(sid, termRef.current.cols, termRef.current.rows);
+          const cols = termRef.current.cols;
+          const rows = termRef.current.rows;
+          lastSentSizeRef.current = { sid, cols, rows };
+          if (redrawNudgeTimerRef.current !== null) {
+            window.clearTimeout(redrawNudgeTimerRef.current);
+            redrawNudgeTimerRef.current = null;
+          }
+          if (snap.inAltScreen && snap.altTruncated && cols > 20) {
+            // Long-running live TUI whose static header/footer rotated out of the alt ring buffer:
+            // trigger a single SIGWINCH so htop/vim/tmux immediately repaints a crisp full screen.
+            void api.resizeTerminal(sid, cols - 1, rows);
+            redrawNudgeTimerRef.current = window.setTimeout(() => {
+              redrawNudgeTimerRef.current = null;
+              if (
+                attachGenRef.current !== myGen ||
+                sessionIdRef.current !== sid ||
+                !termRef.current
+              ) {
+                return;
+              }
+              const curCols = termRef.current.cols;
+              const curRows = termRef.current.rows;
+              lastSentSizeRef.current = { sid, cols: curCols, rows: curRows };
+              void api.resizeTerminal(sid, curCols, curRows);
+            }, ALT_REDRAW_NUDGE_MS);
+          } else {
+            void api.resizeTerminal(sid, cols, rows);
+          }
         }
         focusTerminalIfAllowed();
       };
@@ -669,6 +711,9 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
       if (resetBeforeReplay) {
         isHydratingRef.current = true;
         term.reset();
+      } else if (term.buffer.active.type === "alternate") {
+        isHydratingRef.current = true;
+        term.write(`\x1b[?1049l${SAFE_EXIT_MODE_RESET}`);
       }
       if (replayBytes.length > 0) {
         isHydratingRef.current = true;

@@ -42,6 +42,9 @@ interface UseMqttActionsParams {
   downStream: MqttStreamState;
   upStream: MqttStreamState;
   mergedStream: MqttStreamState;
+  setDownFollow: (follow: boolean) => void;
+  setUpFollow: (follow: boolean) => void;
+  setMergedFollow: (follow: boolean) => void;
   setActiveDeviceId: Dispatch<SetStateAction<string>>;
   setConnectedDeviceIds: Dispatch<SetStateAction<Set<string>>>;
   setBrokers: Dispatch<SetStateAction<MqttBrokerRecord[]>>;
@@ -73,6 +76,9 @@ export function useMqttActions({
   downStream,
   upStream,
   mergedStream,
+  setDownFollow,
+  setUpFollow,
+  setMergedFollow,
   setActiveDeviceId,
   setConnectedDeviceIds,
   setBrokers,
@@ -408,13 +414,20 @@ export function useMqttActions({
       }
       if (latestSummary) setSummaryByDev((prev) => ({ ...prev, [activeDeviceId]: latestSummary! }));
       if (!pane || pane === "merged") {
+        setDownFollow(true);
+        setUpFollow(true);
+        setMergedFollow(true);
         downStream.resetLocal();
         upStream.resetLocal();
         mergedStream.resetLocal();
       } else if (pane === "down") {
+        setDownFollow(true);
+        setMergedFollow(true);
         downStream.resetLocal();
         mergedStream.resetLocal();
       } else {
+        setUpFollow(true);
+        setMergedFollow(true);
         upStream.resetLocal();
         mergedStream.resetLocal();
       }
@@ -431,13 +444,18 @@ export function useMqttActions({
       setSummaryByDev((prev) => ({ ...prev, [activeDeviceId]: summary }));
       const sub = activeSubs.find((s) => s.id === groupId);
       if (sub?.direction === "down") {
+        setDownFollow(true);
         downStream.resetLocal();
       } else if (sub) {
+        setUpFollow(true);
         upStream.resetLocal();
       } else {
+        setDownFollow(true);
+        setUpFollow(true);
         downStream.resetLocal();
         upStream.resetLocal();
       }
+      setMergedFollow(true);
       mergedStream.resetLocal();
       toast("已清空子话题历史", subtopic, "info");
     } catch (err) {
@@ -450,6 +468,9 @@ export function useMqttActions({
     try {
       const summary = await api.mqttClearSubtopics(activeDeviceId, targets);
       setSummaryByDev((prev) => ({ ...prev, [activeDeviceId]: summary }));
+      setDownFollow(true);
+      setUpFollow(true);
+      setMergedFollow(true);
       downStream.resetLocal();
       upStream.resetLocal();
       mergedStream.resetLocal();
@@ -464,6 +485,9 @@ export function useMqttActions({
     try {
       const summary = await api.mqttClearMessages(activeDeviceId, null, null);
       setSummaryByDev((prev) => ({ ...prev, [activeDeviceId]: summary }));
+      setDownFollow(true);
+      setUpFollow(true);
+      setMergedFollow(true);
       downStream.resetLocal();
       upStream.resetLocal();
       mergedStream.resetLocal();

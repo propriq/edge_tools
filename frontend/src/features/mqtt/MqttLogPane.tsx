@@ -269,6 +269,17 @@ export function MqttLogPane({
     return () => cancelPinToBottom();
   }, [viewKey, isFollowControlled, cancelPinToBottom]);
 
+  // Never stay stuck in paused-follow when the pane has no buffered messages to hold on screen;
+  // otherwise empty-state unmounts the scroll host & jump-to-bottom pill, deadlocking live updates.
+  useEffect(() => {
+    if (messages.length === 0) {
+      if (!autoFollow) {
+        resumeFollow();
+      }
+      setExpandedSeqs((prev) => (prev.size > 0 ? new Set() : prev));
+    }
+  }, [messages.length, autoFollow, resumeFollow]);
+
   const handleToggleExpand = useCallback(
     (seq: number) => {
       setExpandedSeqs((prev) => {

@@ -1,3 +1,4 @@
+use super::scrollback::ScrollbackState;
 use crate::error::{AppError, AppResult};
 use crate::runtime::{DeviceRuntimeManager, DeviceTransport, LeaseKind};
 use crate::ssh::{expand_remote_tilde, shell_quote, SshConnection, SshPtySession};
@@ -6,7 +7,7 @@ use base64::Engine;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use russh::ChannelMsg;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,11 +15,9 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-const MAX_SCROLLBACK_BYTES: usize = 256 * 1024;
 /// True 60fps batch window (was 8ms / 125Hz, unnecessarily doubling WKWebView IPC wakes).
 const BATCH_INTERVAL: Duration = Duration::from_millis(16);
 const BATCH_MAX_BYTES: usize = 64 * 1024;
-const HEAD_LINE_TRIM_LIMIT: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -47,6 +46,10 @@ pub struct TerminalDataEvent {
 pub struct TerminalScrollback {
     pub data_b64: String,
     pub seq: u64,
+    #[serde(default)]
+    pub in_alt_screen: bool,
+    #[serde(default)]
+    pub alt_truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,22 +81,6 @@ enum PtyCommand {
     Write(Vec<u8>),
     Resize { cols: u32, rows: u32 },
     Close,
-}
-
-struct ScrollbackState {
-    bytes: VecDeque<u8>,
-    truncated: bool,
-    seq: u64,
-}
-
-impl ScrollbackState {
-    fn new() -> Self {
-        Self {
-            bytes: VecDeque::with_capacity(8192),
-            truncated: false,
-            seq: 0,
-        }
-    }
 }
 
 struct TerminalEntry {
@@ -237,7 +224,11 @@ impl TerminalService {
                             .or_insert_with(|| Arc::new(Mutex::new(ScrollbackState::new()))),
                     )
                 };
-                let has_prev = !sb.lock().unwrap().bytes.is_empty();
+                let has_prev = {
+                    let mut guard = sb.lock().unwrap();
+                    guard.reset_for_session_boundary();
+                    guard.has_history()
+                };
                 if has_prev {
                     append_scrollback(
                         &sb,
@@ -365,30 +356,27 @@ impl TerminalService {
                     return Ok(TerminalScrollback {
                         data_b64: String::new(),
                         seq: 0,
+                        in_alt_screen: false,
+                        alt_truncated: false,
                     });
                 }
             }
         } else {
             return Err(AppError::NotFound("终端会话不存在".into()));
         };
-        let (raw, truncated, seq) = {
-            let sb = scrollback.lock().unwrap();
-            let raw: Vec<u8> = sb.bytes.iter().copied().collect();
-            (raw, sb.truncated, sb.seq)
-        };
-        let clean = sanitize_scrollback_head(&raw, truncated);
+        let snap = scrollback.lock().unwrap().snapshot();
         Ok(TerminalScrollback {
-            data_b64: STANDARD.encode(clean),
-            seq,
+            data_b64: STANDARD.encode(&snap.bytes),
+            seq: snap.seq,
+            in_alt_screen: snap.in_alt_screen,
+            alt_truncated: snap.alt_truncated,
         })
     }
 
     /// Clears a pane's preserved scrollback history (triggered by user's explicit "Clear terminal").
     pub fn clear_scrollback(&self, pane_id: &str) {
         if let Some(sb) = self.pane_scrollbacks.lock().unwrap().get(pane_id).cloned() {
-            let mut guard = sb.lock().unwrap();
-            guard.bytes.clear();
-            guard.truncated = false;
+            sb.lock().unwrap().clear();
         }
     }
 
@@ -552,6 +540,7 @@ impl TerminalService {
                 emit_batch(&scrollback, &sink, &session_id, &device_id, &batch);
             }
             if exit_reason != "用户关闭" {
+                scrollback.lock().unwrap().reset_for_session_boundary();
                 append_scrollback(
                     &scrollback,
                     format!("\r\n\x1b[90m[{}]\x1b[0m\r\n", exit_reason).as_bytes(),
@@ -732,6 +721,7 @@ impl TerminalService {
             if let Some(batch) = batcher.flush() {
                 emit_batch(&sb_r, &sink_r, &sid_r, &dev_r, &batch);
             }
+            sb_r.lock().unwrap().reset_for_session_boundary();
             append_scrollback(&sb_r, "\r\n\x1b[90m[本机终端已退出]\x1b[0m\r\n".as_bytes());
             sessions_r.lock().unwrap().remove(&sid_r);
             runtime_r
@@ -794,40 +784,7 @@ fn emit_batch(
 }
 
 fn append_scrollback(buf: &Mutex<ScrollbackState>, data: &[u8]) -> u64 {
-    let mut guard = buf.lock().unwrap();
-    guard.seq = guard.seq.saturating_add(1);
-    if data.len() >= MAX_SCROLLBACK_BYTES {
-        guard.bytes.clear();
-        guard.bytes.extend(&data[data.len() - MAX_SCROLLBACK_BYTES..]);
-        guard.truncated = true;
-        return guard.seq;
-    }
-    let overflow = (guard.bytes.len() + data.len()).saturating_sub(MAX_SCROLLBACK_BYTES);
-    if overflow > 0 {
-        guard.truncated = true;
-        guard.bytes.drain(..overflow);
-    }
-    guard.bytes.extend(data);
-    guard.seq
-}
-
-/// When the ring buffer has wrapped, trimming up to the first newline (within a short cap) or
-/// UTF-8 codepoint start prevents replaying a chopped multi-byte char or mid-ANSI escape tail.
-fn sanitize_scrollback_head(raw: &[u8], truncated: bool) -> &[u8] {
-    if !truncated || raw.is_empty() {
-        return raw;
-    }
-    let search_cap = raw.len().min(HEAD_LINE_TRIM_LIMIT);
-    if let Some(nl_pos) = raw[..search_cap].iter().position(|&b| b == b'\n') {
-        if nl_pos + 1 < raw.len() {
-            return &raw[nl_pos + 1..];
-        }
-    }
-    let mut start = 0usize;
-    while start < raw.len() && (raw[start] & 0b1100_0000) == 0b1000_0000 {
-        start += 1;
-    }
-    &raw[start..]
+    buf.lock().unwrap().append(data)
 }
 
 /// Normalizes bare `\n` line endings from `SSH_MSG_USERAUTH_BANNER` into `\r\n` so xterm.js
@@ -886,42 +843,6 @@ mod tests {
         assert!(classify_ssh_channel_drop(true, false, false));
         assert!(classify_ssh_channel_drop(true, true, true));
         assert!(classify_ssh_channel_drop(false, true, false));
-    }
-
-    #[test]
-    fn scrollback_tracks_seq_and_truncation() {
-        let sb = Mutex::new(ScrollbackState::new());
-        let s1 = append_scrollback(&sb, b"hello\n");
-        let s2 = append_scrollback(&sb, b"world\n");
-        assert_eq!(s1, 1);
-        assert_eq!(s2, 2);
-        {
-            let g = sb.lock().unwrap();
-            assert!(!g.truncated);
-            let collected: Vec<u8> = g.bytes.iter().copied().collect();
-            assert_eq!(collected, b"hello\nworld\n");
-        }
-
-        let big = vec![b'a'; MAX_SCROLLBACK_BYTES + 100];
-        let s3 = append_scrollback(&sb, &big);
-        assert_eq!(s3, 3);
-        let g = sb.lock().unwrap();
-        assert!(g.truncated);
-        assert_eq!(g.bytes.len(), MAX_SCROLLBACK_BYTES);
-    }
-
-    #[test]
-    fn sanitize_scrollback_drops_chopped_ansi_and_utf8_prefix() {
-        let untrimmed = b"38;5;196mhello\nsecond line\n";
-        assert_eq!(sanitize_scrollback_head(untrimmed, false), untrimmed);
-        assert_eq!(
-            sanitize_scrollback_head(untrimmed, true),
-            b"second line\n"
-        );
-
-        // Split UTF-8 '中' (E4 B8 AD) with no newline
-        let split_utf8 = &[0xB8, 0xAD, b'o', b'k'];
-        assert_eq!(sanitize_scrollback_head(split_utf8, true), b"ok");
     }
 
     #[test]
@@ -1026,6 +947,8 @@ mod tests {
                 .scrollback
                 .clone();
             append_scrollback(&sb, b"prev-cmd-output\r\n");
+            // Simulate a full-screen TUI (`htop`) active right when the connection dropped
+            append_scrollback(&sb, b"\x1b[?1049h\x1b[2;1H  1 [||||| 42.0%]");
         }
 
         // 2. Simulate disconnect (close session WITHOUT discarding pane scrollback)
@@ -1041,7 +964,7 @@ mod tests {
             String::from_utf8(STANDARD.decode(&archived.data_b64).unwrap()).unwrap();
         assert!(archived_text.contains("prev-cmd-output"));
 
-        // 3. Reconnect on the same pane -> inherits history + appends reconnect divider
+        // 3. Reconnect on the same pane -> drops stale alt-screen TUI, inherits normal history
         let s2 = svc
             .open_session(&dev.id, 80, 24, None, Some("pane-1"))
             .await
@@ -1061,9 +984,11 @@ mod tests {
         let combined = svc
             .get_scrollback(Some(&s2.session_id), None)
             .expect("combined scrollback");
+        assert!(!combined.in_alt_screen);
         let combined_text =
             String::from_utf8(STANDARD.decode(&combined.data_b64).unwrap()).unwrap();
         assert!(combined_text.contains("prev-cmd-output"));
+        assert!(!combined_text.contains("42.0%"));
         assert!(combined_text.contains("已重新连接"));
         assert!(combined_text.contains("after-reconnect-prompt"));
 

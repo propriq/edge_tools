@@ -271,6 +271,30 @@ describe("Terminal Helpers", () => {
     expect(received).toEqual([{ text: "prompt$ ", seq: 2 }]);
   });
 
+  it("flushes terminalBus via fallback timer even when requestAnimationFrame is paused in background", async () => {
+    const sid = "term-bus-bg-fallback-test";
+    const received: string[] = [];
+    const decoder = new TextDecoder();
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancelRaf = globalThis.cancelAnimationFrame;
+    // Simulate occluded macOS WKWebView where rAF callbacks never fire
+    globalThis.requestAnimationFrame = () => 9999;
+    globalThis.cancelAnimationFrame = () => {};
+    const unsub = subscribeTerminalData(sid, (bytes) => {
+      received.push(decoder.decode(bytes));
+    });
+
+    try {
+      dispatchTerminalData(sid, btoa("bg-frame-1"), 1);
+      await new Promise((r) => setTimeout(r, 160));
+      expect(received).toEqual(["bg-frame-1"]);
+    } finally {
+      unsub();
+      globalThis.requestAnimationFrame = origRaf;
+      globalThis.cancelAnimationFrame = origCancelRaf;
+    }
+  });
+
   it("classifies Linux/Windows & macOS terminal paste/copy shortcuts including IME Process keys and Insert", () => {
     const base = {
       key: "",

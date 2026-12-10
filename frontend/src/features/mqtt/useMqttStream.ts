@@ -241,6 +241,7 @@ export function useMqttStream({
     pausedBaselineTotalRef.current = pausedRef.current ? 0 : null;
     setRawMessages([]);
     setStats({ totalCount: 0, bufferedCount: 0, latestSeq: 0 });
+    setCatchupTick((n) => n + 1);
   }, []);
 
   // Defense-in-depth strict filter so foreign subtopics can NEVER be rendered
