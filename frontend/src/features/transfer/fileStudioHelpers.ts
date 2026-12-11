@@ -70,6 +70,33 @@ export interface RenameModalState {
   busy: boolean;
 }
 
+export interface FileClipboardState {
+  endpointKey: string;
+  endpointLabel: string;
+  mode: "copy" | "cut";
+  paths: string[];
+}
+
+export interface PropertiesModalState {
+  side: PaneSide;
+  endpointKey: string;
+  endpointLabel: string;
+  dirPath: string;
+  entry: FileEntry;
+}
+
+export interface CompressModalState {
+  side: PaneSide;
+  endpointKey: string;
+  endpointLabel: string;
+  dirPath: string;
+  paths: string[];
+  names: string[];
+  format: "tar.gz" | "zip";
+  archiveName: string;
+  busy: boolean;
+}
+
 export type ConflictContentCheck =
   | "pending"
   | "same-full"
@@ -257,6 +284,52 @@ export function getRevealInOsLabel(): string {
   return "在文件管理器中显示";
 }
 
+export function formatModeSymbolic(mode: number): string {
+  const m = mode & 0o777;
+  const triad = (shift: number) => {
+    const bits = (m >> shift) & 7;
+    return `${bits & 4 ? "r" : "-"}${bits & 2 ? "w" : "-"}${bits & 1 ? "x" : "-"}`;
+  };
+  return `${triad(6)}${triad(3)}${triad(0)}`;
+}
+
+export function formatModeOctal(mode: number): string {
+  const clean = mode & 0o7777;
+  return clean > 0o777 ? clean.toString(8).padStart(4, "0") : clean.toString(8).padStart(3, "0");
+}
+
+export function parseOctalMode(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^[0-7]{3,4}$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 8);
+  return Number.isNaN(parsed) || parsed < 0 || parsed > 0o7777 ? null : parsed;
+}
+
+export function suggestArchiveName(names: readonly string[], format: "tar.gz" | "zip"): string {
+  const ext = format === "zip" ? ".zip" : ".tar.gz";
+  if (names.length === 1) {
+    const base = names[0]
+      .replace(/\.(tar\.gz|tgz|zip)$/i, "")
+      .replace(/\.+$/, "") || "archive";
+    return `${base}${ext}`;
+  }
+  const now = new Date();
+  const stamp = [
+    now.getFullYear(),
+    String(now.getMonth() + 1).padStart(2, "0"),
+    String(now.getDate()).padStart(2, "0"),
+    "-",
+    String(now.getHours()).padStart(2, "0"),
+    String(now.getMinutes()).padStart(2, "0"),
+  ].join("");
+  return `archive-${stamp}${ext}`;
+}
+
+export function swapArchiveExtension(name: string, nextFormat: "tar.gz" | "zip"): string {
+  const stem = name.trim().replace(/\.(tar\.gz|tgz|zip)$/i, "") || "archive";
+  return `${stem}${nextFormat === "zip" ? ".zip" : ".tar.gz"}`;
+}
+
 export function makeEndpoint(key: string): FileEndpoint {
   return key === "local" ? { kind: "local" } : { kind: "device", deviceId: key };
 }
@@ -365,8 +438,8 @@ export function clampContextMenuPosition(
   viewportW: number,
   viewportH: number,
 ): { x: number; y: number } {
-  const menuW = 224;
-  const menuH = hasEntry ? 344 : 216;
+  const menuW = 236;
+  const menuH = hasEntry ? 396 : 244;
   return {
     x: Math.max(8, Math.min(clientX, viewportW - menuW - 8)),
     y: Math.max(8, Math.min(clientY, viewportH - menuH - 8)),

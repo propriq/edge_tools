@@ -164,6 +164,7 @@
 }
 .fs-row:hover { background: var(--bg-hover); }
 .fs-row.is-sel { background: var(--accent-soft); }
+.fs-row.is-cut { opacity: 0.48; }
 .fs-row.is-diff { border-left: 2px solid var(--warn); }
 .fs-row.is-dragging { opacity: 0.45; }
 .fs-row.is-drop-dir {
@@ -205,6 +206,11 @@
 .fs-row.is-sel .fs-lead .fs-lead-cb { display: inline-flex; }
 .fs-main { display: flex; align-items: center; gap: 6px; min-width: 0; height: 100%; }
 .fname { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--font-mono); font-size: 12px; }
+.fs-symlink-tag {
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  width: 16px; height: 16px; border-radius: 4px; background: var(--bg-muted); color: var(--fg-3);
+}
+.fs-symlink-tag .ic { width: 10px !important; height: 10px !important; }
 .fmeta, .ftime { font-size: 11px; color: var(--fg-3); white-space: nowrap; text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .fs-acts {
   display: none; position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
@@ -261,7 +267,9 @@
 .fs-ctx {
   position: fixed;
   z-index: 140;
-  min-width: 196px;
+  min-width: 214px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   padding: 5px;
   border-radius: 10px;
   background: var(--bg-surface);
@@ -279,7 +287,7 @@
   color: var(--fg);
   font-size: 12.5px;
   text-align: left;
-  padding: 6px 9px;
+  padding: 5.5px 9px;
   border-radius: 7px;
   display: flex;
   align-items: center;
@@ -289,7 +297,258 @@
 .fs-ctx-item:hover { background: var(--bg-hover); }
 .fs-ctx-item.danger { color: var(--err); }
 .fs-ctx-item.danger:hover { background: var(--err-soft); }
+.fs-ctx-kbd {
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--fg-3);
+  letter-spacing: 0.01em;
+}
 .fs-ctx-sep { height: 1px; background: var(--line); margin: 4px 6px; }
+
+/* Properties & Permissions Inspector Modal */
+.fs-prop-hero {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--line);
+}
+.fs-prop-ic {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.fs-prop-head {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fs-prop-head b {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fs-prop-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.fs-prop-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--bg-muted);
+  color: var(--fg-2);
+  font-size: 10.5px;
+  font-weight: 500;
+}
+.fs-prop-badge.is-link {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.fs-prop-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg-panel);
+}
+.fs-prop-row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  min-height: 24px;
+}
+.fs-prop-k {
+  font-size: 11.5px;
+  color: var(--fg-3);
+}
+.fs-prop-v {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fg);
+}
+.fs-prop-val {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fs-prop-sub {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.fs-prop-sha {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fs-chmod-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg-panel);
+}
+.fs-chmod-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fs-chmod-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.fs-chmod-sym {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--bg-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-2);
+}
+.fs-chmod-quick {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.fs-chmod-oct {
+  width: 48px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-surface);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-align: center;
+  outline: 0;
+}
+.fs-chmod-oct:focus { border-color: var(--accent); }
+.fs-chmod-matrix {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.fs-chmod-col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-surface);
+}
+.fs-chmod-col-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-2);
+}
+.fs-chmod-bits {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fs-chmod-bit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--fg-3);
+  cursor: pointer;
+}
+.fs-chmod-bit.is-on { color: var(--fg); }
+.fs-chmod-bit input { margin: 0; accent-color: var(--accent); }
+.fs-chmod-rec {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--fg-2);
+  cursor: pointer;
+}
+.fs-chmod-rec input { margin: 0; accent-color: var(--accent); }
+
+/* Compress Format Picker */
+.fs-fmt-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.fs-fmt-opt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-panel);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+}
+.fs-fmt-opt:hover { border-color: var(--accent-line); }
+.fs-fmt-opt.is-on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.fs-fmt-opt b {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--fg);
+}
+.fs-fmt-opt.is-on b { color: var(--accent); }
+.fs-fmt-opt em {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--fg-3);
+}
 
 .fs-del-list {
   margin: 8px 0 0;

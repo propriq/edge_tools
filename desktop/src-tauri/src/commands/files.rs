@@ -1,7 +1,8 @@
 use super::{require_main, AppCoreState};
 use crate::error::{AppError, AppResult};
 use crate::files::{
-    DirListing, FileEndpoint, FileFingerprint, TextFileContent, TransferJob,
+    DirListing, DirSizeInfo, FileEndpoint, FileFingerprint, FileSha256Info, FileStatInfo,
+    TextFileContent, TransferJob,
 };
 use serde::Deserialize;
 use tauri::{AppHandle, State, Webview};
@@ -91,6 +92,87 @@ pub async fn files_reveal_local(
     app.opener()
         .reveal_item_in_dir(&resolved)
         .map_err(|e| AppError::Io(format!("无法在系统文件管理器中显示: {e}")))
+}
+
+#[tauri::command]
+pub async fn files_stat(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    endpoint: FileEndpoint,
+    path: String,
+) -> AppResult<FileStatInfo> {
+    require_main(&caller)?;
+    state.files.stat_path(&endpoint, &path).await
+}
+
+#[tauri::command]
+pub async fn files_chmod(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    endpoint: FileEndpoint,
+    path: String,
+    mode: u32,
+    recursive: Option<bool>,
+) -> AppResult<u32> {
+    require_main(&caller)?;
+    state
+        .files
+        .chmod_path(&endpoint, &path, mode, recursive.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+pub async fn files_dir_size(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    endpoint: FileEndpoint,
+    path: String,
+) -> AppResult<DirSizeInfo> {
+    require_main(&caller)?;
+    state.files.dir_size(&endpoint, &path).await
+}
+
+#[tauri::command]
+pub async fn files_sha256(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    endpoint: FileEndpoint,
+    path: String,
+) -> AppResult<FileSha256Info> {
+    require_main(&caller)?;
+    state.files.sha256_file(&endpoint, &path).await
+}
+
+#[tauri::command]
+pub async fn files_copy_or_move(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    endpoint: FileEndpoint,
+    src_paths: Vec<String>,
+    dst_dir: String,
+    is_move: bool,
+) -> AppResult<Vec<String>> {
+    require_main(&caller)?;
+    state
+        .files
+        .copy_or_move_same_endpoint(&endpoint, &src_paths, &dst_dir, is_move)
+        .await
+}
+
+#[tauri::command]
+pub async fn files_compress(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    endpoint: FileEndpoint,
+    paths: Vec<String>,
+    archive_name: String,
+    format: String,
+) -> AppResult<String> {
+    require_main(&caller)?;
+    state
+        .files
+        .compress_paths(&endpoint, &paths, &archive_name, &format)
+        .await
 }
 
 #[tauri::command]

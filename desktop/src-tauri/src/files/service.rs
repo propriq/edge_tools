@@ -942,7 +942,7 @@ async fn save_remote_text_sudo(
     })
 }
 
-fn is_permission_error(msg: &str) -> bool {
+pub(super) fn is_permission_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("permission")
         || lower.contains("operation not permitted")
@@ -991,7 +991,7 @@ pub(crate) fn build_duplicate_name(name: &str, is_dir: bool, attempt: usize) -> 
     format!("{name}.{suffix}")
 }
 
-fn copy_local_entry(src: &Path, dst: &Path) -> AppResult<()> {
+pub(super) fn copy_local_entry(src: &Path, dst: &Path) -> AppResult<()> {
     let meta = std::fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
         let target = std::fs::read_link(src)?;
@@ -1078,7 +1078,7 @@ fn build_sudo_shell_cmd(args: &[&str], has_password: bool) -> String {
     format!("{prefix} {}", quoted.join(" "))
 }
 
-async fn exec_remote_sudo_cmd(
+pub(super) async fn exec_remote_sudo_cmd(
     conn: &SshConnection,
     device_pw: Option<&str>,
     args: &[&str],

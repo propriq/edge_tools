@@ -15,6 +15,8 @@ import { usePresence } from "../../core/usePresence";
 import type { FileEndpoint, FileEntry } from "../../core/types";
 import { useWorkbenchStore } from "../../store/useWorkbenchStore";
 import { BroadcastModal } from "./BroadcastModal";
+import { CompressModal } from "./CompressModal";
+import { FilePropertiesModal } from "./FilePropertiesModal";
 import {
   canGoParentDir,
   clampContextMenuPosition,
@@ -32,16 +34,20 @@ import {
   pushPaneHistory,
   resolveEndpointLabel,
   sortPaneEntries,
+  suggestArchiveName,
   toggleSortField,
   type BroadcastModalState,
+  type CompressModalState,
   type ConflictModalState,
   type DeleteModalState,
+  type FileClipboardState,
   type FileContextMenuState,
   type FileDragState,
   type FileSortField,
   type FileSortPref,
   type PaneSide,
   type PaneState,
+  type PropertiesModalState,
   type RenameModalState,
 } from "./fileStudioHelpers";
 import { FileStudioOverlays } from "./FileStudioOverlays";
@@ -91,14 +97,19 @@ export function FileStudio() {
   const [activeSide, setActiveSide] = useState<PaneSide>("right");
   const [showHidden, setShowHidden] = useState<boolean>(getFsShowHidden);
   const [sort, setSort] = useState<FileSortPref>(getFsSort);
+  const [clipboard, setClipboard] = useState<FileClipboardState | null>(null);
   const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null);
   const [deleteModal, setDeleteModal] = useState<DeleteModalState | null>(null);
   const [renameModal, setRenameModal] = useState<RenameModalState | null>(null);
   const [conflictModal, setConflictModal] = useState<ConflictModalState | null>(null);
   const [broadcastModal, setBroadcastModal] = useState<BroadcastModalState | null>(null);
+  const [propertiesModal, setPropertiesModal] = useState<PropertiesModalState | null>(null);
+  const [compressModal, setCompressModal] = useState<CompressModalState | null>(null);
   const presence = usePresence(open, 190);
   const leftFilterRef = useRef<HTMLInputElement>(null);
   const rightFilterRef = useRef<HTMLInputElement>(null);
+  const clipboardRef = useRef(clipboard);
+  clipboardRef.current = clipboard;
 
   // Close right-click menu on outside pointerdown, Escape, or window resize.
   // Deliberately avoid global capture `scroll` dismissal: live-tailing background logs
@@ -353,6 +364,164 @@ export function FileStudio() {
     },
     [toast],
   );
+
+  const refreshMatchingPanes = useCallback(
+    async (
+      endpointKey: string,
+      dirsToRefresh: string[],
+      primarySide?: PaneSide,
+      selectPath?: string,
+    ) => {
+      const targets = new Set(dirsToRefresh.map(normalizeDirPath));
+      const checks: Promise<void>[] = [];
+      for (const s of ["left", "right"] as const) {
+        const p = s === "left" ? leftRef.current : rightRef.current;
+        if (p.endpointKey !== endpointKey) continue;
+        if (targets.has(normalizeDirPath(p.path)) || s === primarySide) {
+          checks.push(
+            loadPane(s, p.endpointKey, p.path, {
+              historyMode: "none",
+              selectPath: s === primarySide ? selectPath : undefined,
+            }),
+          );
+        }
+      }
+      await Promise.all(checks);
+    },
+    [loadPane],
+  );
+
+  const handleSameEndpointCopyOrMove = useCallback(
+    async (
+      targetSide: PaneSide,
+      endpointKey: string,
+      srcPaths: string[],
+      dstDir: string,
+      isMove: boolean,
+    ) => {
+      if (!isTauriRuntime() || srcPaths.length === 0) return;
+      try {
+        const created = await api.copyOrMoveSameEndpoint(
+          makeEndpoint(endpointKey),
+          srcPaths,
+          dstDir,
+          isMove,
+        );
+        const srcParents = srcPaths.map(parentDirPath);
+        await refreshMatchingPanes(
+          endpointKey,
+          [dstDir, ...srcParents],
+          targetSide,
+          created.length === 1 ? created[0] : undefined,
+        );
+        if (created.length === 0) {
+          toast("位置未变化", "目标目录与源目录相同", "info");
+        } else {
+          toast(
+            isMove ? "移动完成" : "复制完成",
+            created.length === 1
+              ? extractPathBasename(created[0])
+              : `${created.length} 项 → ${formatShortDirPath(dstDir)}`,
+            "ok",
+          );
+        }
+      } catch (err) {
+        toast(isMove ? "移动失败" : "复制失败", extractErrorMessage(err), "warn");
+      }
+    },
+    [refreshMatchingPanes, toast],
+  );
+
+  const handleCopyPaths = useCallback(
+    (side: PaneSide, paths: string[]) => {
+      if (paths.length === 0) return;
+      const pane = side === "left" ? leftRef.current : rightRef.current;
+      const label = resolveEndpointLabel(pane.endpointKey, devices);
+      setClipboard({
+        endpointKey: pane.endpointKey,
+        endpointLabel: label,
+        mode: "copy",
+        paths,
+      });
+      toast("已复制", `${paths.length} 项（${label}）· 按 ⌘/Ctrl+V 粘贴`, "info");
+    },
+    [devices, toast],
+  );
+
+  const handleCutPaths = useCallback(
+    (side: PaneSide, paths: string[]) => {
+      if (paths.length === 0) return;
+      const pane = side === "left" ? leftRef.current : rightRef.current;
+      const label = resolveEndpointLabel(pane.endpointKey, devices);
+      setClipboard({
+        endpointKey: pane.endpointKey,
+        endpointLabel: label,
+        mode: "cut",
+        paths,
+      });
+      toast("已剪切", `${paths.length} 项（${label}）· 进入同设备目标目录按 ⌘/Ctrl+V 移动`, "info");
+    },
+    [devices, toast],
+  );
+
+  const handleOpenProperties = useCallback(
+    (side: PaneSide, entry: FileEntry) => {
+      const pane = side === "left" ? leftRef.current : rightRef.current;
+      setPropertiesModal({
+        side,
+        endpointKey: pane.endpointKey,
+        endpointLabel: resolveEndpointLabel(pane.endpointKey, devices),
+        dirPath: pane.path,
+        entry,
+      });
+    },
+    [devices],
+  );
+
+  const handleOpenCompress = useCallback(
+    (side: PaneSide, paths: string[]) => {
+      if (paths.length === 0) return;
+      const pane = side === "left" ? leftRef.current : rightRef.current;
+      const byPath = new Map(pane.entries.map((e) => [e.path, e.name]));
+      const names = paths.map((p) => byPath.get(p) || extractPathBasename(p));
+      const format: "tar.gz" | "zip" = pane.endpointKey === "local" ? "zip" : "tar.gz";
+      setCompressModal({
+        side,
+        endpointKey: pane.endpointKey,
+        endpointLabel: resolveEndpointLabel(pane.endpointKey, devices),
+        dirPath: pane.path,
+        paths,
+        names,
+        format,
+        archiveName: suggestArchiveName(names, format),
+        busy: false,
+      });
+    },
+    [devices],
+  );
+
+  const handleSubmitCompress = useCallback(async () => {
+    if (!compressModal || compressModal.busy || !isTauriRuntime()) return;
+    const modal = compressModal;
+    setCompressModal({ ...modal, busy: true });
+    try {
+      const archivePath = await api.compressPaths(
+        makeEndpoint(modal.endpointKey),
+        modal.paths,
+        modal.archiveName,
+        modal.format,
+      );
+      setCompressModal(null);
+      await loadPane(modal.side, modal.endpointKey, modal.dirPath, {
+        historyMode: "none",
+        selectPath: archivePath,
+      });
+      toast("打包完成", extractPathBasename(archivePath), "ok");
+    } catch (err) {
+      setCompressModal((prev) => (prev ? { ...prev, busy: false } : prev));
+      toast("打包失败", extractErrorMessage(err), "warn");
+    }
+  }, [compressModal, loadPane, toast]);
 
   // Preserve endpoints & per-device last paths across close/reopen; follow sidebar device switch cleanly
   useEffect(() => {
@@ -650,7 +819,7 @@ export function FileStudio() {
     [endpointLabel, enqueueTransfer, toast],
   );
 
-  // Global pointer drag-and-drop listeners between Left <-> Right panes
+  // Global pointer drag-and-drop listeners (cross-pane transfer OR same-pane drop into subfolder to move)
   useEffect(() => {
     const hitTest = (clientX: number, clientY: number) => {
       const cur = dragRef.current;
@@ -658,17 +827,25 @@ export function FileStudio() {
       const opposite: PaneSide = cur.fromSide === "left" ? "right" : "left";
       const els = document.elementsFromPoint(clientX, clientY);
 
-      const dirEl = els.find(
-        (el) =>
-          el.getAttribute("data-fs-side") === opposite &&
-          el.hasAttribute("data-fs-drop-dir"),
-      ) as HTMLElement | undefined;
-
+      const dirEl = els.find((el) => el.hasAttribute("data-fs-drop-dir")) as
+        | HTMLElement
+        | undefined;
       if (dirEl) {
-        cur.targetSide = opposite;
-        cur.targetDir = dirEl.getAttribute("data-fs-drop-dir");
-        cur.targetDirName = dirEl.getAttribute("data-fs-drop-name");
-        return;
+        const dirSide = dirEl.getAttribute("data-fs-side");
+        const dirPath = dirEl.getAttribute("data-fs-drop-dir");
+        const dirName = dirEl.getAttribute("data-fs-drop-name");
+        if (dirSide === opposite && dirPath) {
+          cur.targetSide = opposite;
+          cur.targetDir = dirPath;
+          cur.targetDirName = dirName;
+          return;
+        }
+        if (dirSide === cur.fromSide && dirPath && !cur.paths.includes(dirPath)) {
+          cur.targetSide = cur.fromSide;
+          cur.targetDir = dirPath;
+          cur.targetDirName = dirName;
+          return;
+        }
       }
 
       const paneEl = els.find(
@@ -715,7 +892,17 @@ export function FileStudio() {
         if (cur.targetSide) {
           const fromPane = cur.fromSide === "left" ? leftRef.current : rightRef.current;
           const toPane = cur.targetSide === "left" ? leftRef.current : rightRef.current;
-          void triggerTransfer(fromPane, toPane, cur.paths, cur.targetDir || undefined);
+          if (cur.targetSide === cur.fromSide && cur.targetDir) {
+            void handleSameEndpointCopyOrMove(
+              cur.fromSide,
+              fromPane.endpointKey,
+              cur.paths,
+              cur.targetDir,
+              true,
+            );
+          } else {
+            void triggerTransfer(fromPane, toPane, cur.paths, cur.targetDir || undefined);
+          }
         }
         window.setTimeout(() => {
           suppressClickRef.current = false;
@@ -741,7 +928,7 @@ export function FileStudio() {
       window.removeEventListener("pointercancel", onPointerCancel);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [triggerTransfer]);
+  }, [handleSameEndpointCopyOrMove, triggerTransfer]);
 
   const handleStartRowDrag = useCallback(
     (side: PaneSide, entry: FileEntry, paths: string[], e: React.PointerEvent) => {
@@ -854,8 +1041,44 @@ export function FileStudio() {
     [triggerTransfer],
   );
 
+  const handlePasteToDir = useCallback(
+    (targetSide: PaneSide, dstDirOverride?: string) => {
+      const cb = clipboardRef.current;
+      if (!cb || cb.paths.length === 0) return;
+      const to = targetSide === "left" ? leftRef.current : rightRef.current;
+      const dstDir = dstDirOverride || to.path;
+      if (cb.endpointKey === to.endpointKey) {
+        const isMove = cb.mode === "cut";
+        if (isMove) setClipboard(null);
+        void handleSameEndpointCopyOrMove(targetSide, cb.endpointKey, cb.paths, dstDir, isMove);
+        return;
+      }
+      if (cb.mode === "cut") {
+        toast(
+          "跨设备暂不支持直接剪切移动",
+          "请改用「复制」后粘贴传输，或拖动到目标设备",
+          "warn",
+        );
+        return;
+      }
+      const virtualFrom = createInitialPaneState(
+        cb.endpointKey,
+        parentDirPath(cb.paths[0]),
+      );
+      void triggerTransfer(virtualFrom, to, cb.paths, dstDir);
+    },
+    [handleSameEndpointCopyOrMove, toast, triggerTransfer],
+  );
+
   const hasBlockingOverlay = Boolean(
-    ctxMenu || deleteModal || renameModal || conflictModal || broadcastModal || editorTarget,
+    ctxMenu ||
+      deleteModal ||
+      renameModal ||
+      conflictModal ||
+      broadcastModal ||
+      propertiesModal ||
+      compressModal ||
+      editorTarget,
   );
 
   const osDropUi = useOsFileDrop({
@@ -931,6 +1154,10 @@ export function FileStudio() {
         busy: false,
       });
     },
+    onCopyPaths: handleCopyPaths,
+    onCutPaths: handleCutPaths,
+    onPasteToPane: (side) => handlePasteToDir(side),
+    onOpenProperties: handleOpenProperties,
   });
 
   if (!presence.mounted) return null;
@@ -975,6 +1202,9 @@ export function FileStudio() {
           showHidden={showHidden}
           sort={sort}
           onToggleSort={handleToggleSort}
+          clipboard={clipboard}
+          onPasteClipboard={handlePasteToDir}
+          onClearClipboard={() => setClipboard(null)}
           filterInputRef={leftFilterRef}
           dragUi={dragUi}
           osDropUi={osDropUi}
@@ -1009,6 +1239,9 @@ export function FileStudio() {
           showHidden={showHidden}
           sort={sort}
           onToggleSort={handleToggleSort}
+          clipboard={clipboard}
+          onPasteClipboard={handlePasteToDir}
+          onClearClipboard={() => setClipboard(null)}
           filterInputRef={rightFilterRef}
           dragUi={dragUi}
           osDropUi={osDropUi}
@@ -1051,6 +1284,24 @@ export function FileStudio() {
         />
       )}
 
+      <FilePropertiesModal
+        modal={propertiesModal}
+        onClose={() => setPropertiesModal(null)}
+        onPermissionsSaved={async (side, endpointKey, dirPath, entryPath) => {
+          await loadPane(side, endpointKey, dirPath, {
+            historyMode: "none",
+            selectPath: entryPath,
+          });
+        }}
+        onToast={toast}
+      />
+
+      <CompressModal
+        modal={compressModal}
+        onChange={setCompressModal}
+        onSubmit={handleSubmitCompress}
+      />
+
       <FileStudioOverlays
         left={left}
         right={right}
@@ -1067,11 +1318,17 @@ export function FileStudio() {
         setConflictModal={setConflictModal}
         onConfirmConflictTransfer={enqueueTransfer}
         dragUi={dragUi}
+        clipboard={clipboard}
         endpointLabel={endpointLabel}
         onLoadPane={loadPane}
         onSelectAll={handleSelectAll}
         onDuplicatePath={handleDuplicatePath}
         onRevealLocal={handleRevealLocal}
+        onCopyPaths={handleCopyPaths}
+        onCutPaths={handleCutPaths}
+        onPasteToDir={handlePasteToDir}
+        onOpenCompress={handleOpenCompress}
+        onOpenProperties={handleOpenProperties}
         onTriggerTransfer={triggerTransfer}
         onOpenBroadcast={handleOpenBroadcast}
         onToggleShowHidden={toggleShowHidden}

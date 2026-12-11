@@ -195,6 +195,28 @@ export const api = {
     call<string>("files_duplicate", { endpoint, path }),
   revealLocal: (path: string) =>
     call<void>("files_reveal_local", { path }),
+  statPath: (endpoint: FileEndpoint, path: string) =>
+    call<import("./types").FileStatInfo>("files_stat", { endpoint, path }),
+  chmodPath: (endpoint: FileEndpoint, path: string, mode: number, recursive = false) =>
+    call<number>("files_chmod", { endpoint, path, mode, recursive }),
+  dirSize: (endpoint: FileEndpoint, path: string) =>
+    call<import("./types").DirSizeInfo>("files_dir_size", { endpoint, path }),
+  sha256File: (endpoint: FileEndpoint, path: string) =>
+    call<import("./types").FileSha256Info>("files_sha256", { endpoint, path }),
+  copyOrMoveSameEndpoint: (
+    endpoint: FileEndpoint,
+    srcPaths: string[],
+    dstDir: string,
+    isMove: boolean,
+  ) =>
+    call<string[]>("files_copy_or_move", { endpoint, srcPaths, dstDir, isMove }),
+  compressPaths: (
+    endpoint: FileEndpoint,
+    paths: string[],
+    archiveName: string,
+    format: "tar.gz" | "zip",
+  ) =>
+    call<string>("files_compress", { endpoint, paths, archiveName, format }),
   mkdir: (endpoint: FileEndpoint, path: string) =>
     call<void>("files_mkdir", { endpoint, path }),
   renameFile: (endpoint: FileEndpoint, oldPath: string, newPath: string) =>

@@ -414,6 +414,30 @@ export interface DirListing {
   entries: FileEntry[];
 }
 
+export interface FileStatInfo {
+  path: string;
+  name: string;
+  isDir: boolean;
+  isSymlink: boolean;
+  symlinkTarget: string | null;
+  size: number;
+  mtime: number;
+  mode: number;
+  owner: string | null;
+  group: string | null;
+}
+
+export interface DirSizeInfo {
+  bytes: number;
+  items: number | null;
+}
+
+export interface FileSha256Info {
+  path: string;
+  sha256: string;
+  size: number;
+}
+
 export interface TextFileContent {
   path: string;
   content: string;

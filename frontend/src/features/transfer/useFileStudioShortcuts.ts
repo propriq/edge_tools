@@ -20,6 +20,10 @@ export interface UseFileStudioShortcutsOptions {
   onOpenEntry: (side: PaneSide, entry: FileEntry) => void;
   onRenameEntry: (side: PaneSide, entry: FileEntry) => void;
   onDeletePaths: (side: PaneSide, paths: string[]) => void;
+  onCopyPaths: (side: PaneSide, paths: string[]) => void;
+  onCutPaths: (side: PaneSide, paths: string[]) => void;
+  onPasteToPane: (side: PaneSide) => void;
+  onOpenProperties: (side: PaneSide, entry: FileEntry) => void;
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -69,6 +73,44 @@ export function useFileStudioShortcuts(opts: UseFileStudioShortcutsOptions) {
       if (mod && !e.shiftKey && !e.altKey && lower === "r") {
         e.preventDefault();
         cur.onRefresh(side);
+        return;
+      }
+
+      // Cmd/Ctrl+C: copy selected paths to FileStudio clipboard
+      if (mod && !e.shiftKey && !e.altKey && lower === "c") {
+        if (pane.selected.size > 0) {
+          e.preventDefault();
+          cur.onCopyPaths(side, Array.from(pane.selected));
+        }
+        return;
+      }
+
+      // Cmd/Ctrl+X: cut selected paths
+      if (mod && !e.shiftKey && !e.altKey && lower === "x") {
+        if (pane.selected.size > 0) {
+          e.preventDefault();
+          cur.onCutPaths(side, Array.from(pane.selected));
+        }
+        return;
+      }
+
+      // Cmd/Ctrl+V: paste into active pane
+      if (mod && !e.shiftKey && !e.altKey && lower === "v") {
+        e.preventDefault();
+        cur.onPasteToPane(side);
+        return;
+      }
+
+      // Cmd/Ctrl+I: open properties & permissions for single selected item (macOS Finder ⌘I)
+      if (mod && !e.shiftKey && !e.altKey && lower === "i") {
+        if (pane.selected.size === 1) {
+          const [onlyPath] = Array.from(pane.selected);
+          const entry = pane.entries.find((x) => x.path === onlyPath);
+          if (entry) {
+            e.preventDefault();
+            cur.onOpenProperties(side, entry);
+          }
+        }
         return;
       }
 

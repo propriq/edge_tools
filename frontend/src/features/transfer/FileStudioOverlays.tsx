@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   ArrowRight,
   CheckSquare,
+  ClipboardPaste,
   Copy,
   CopyPlus,
   Eye,
@@ -16,7 +17,9 @@ import {
   FolderSearch,
   Pencil,
   RefreshCw,
+  Scissors,
   Send,
+  Shield,
   Terminal,
   TextCursorInput,
   Trash2,
@@ -25,7 +28,7 @@ import {
 import { writeClipboardText } from "../../core/clipboard";
 import { api, extractErrorMessage } from "../../core/ipc";
 import { ModalDialog } from "../../core/ModalDialog";
-import type { FileEndpoint } from "../../core/types";
+import type { FileEndpoint, FileEntry } from "../../core/types";
 import { formatTransferSize } from "./transferFormat";
 import {
   formatShortDirPath,
@@ -36,6 +39,7 @@ import {
   makeEndpoint,
   type ConflictModalState,
   type DeleteModalState,
+  type FileClipboardState,
   type FileContextMenuState,
   type FileDragState,
   type PaneSide,
@@ -65,6 +69,7 @@ export interface FileStudioOverlaysProps {
     skippedActiveNames?: string[],
   ) => Promise<void>;
   dragUi: FileDragState | null;
+  clipboard: FileClipboardState | null;
   endpointLabel: (key: string) => string;
   onLoadPane: (
     side: PaneSide,
@@ -75,6 +80,11 @@ export interface FileStudioOverlaysProps {
   onSelectAll: (side: PaneSide) => void;
   onDuplicatePath: (side: PaneSide, endpointKey: string, dirPath: string, path: string) => Promise<void>;
   onRevealLocal: (path: string) => Promise<void>;
+  onCopyPaths: (side: PaneSide, paths: string[]) => void;
+  onCutPaths: (side: PaneSide, paths: string[]) => void;
+  onPasteToDir: (side: PaneSide, dstDirOverride?: string) => void;
+  onOpenCompress: (side: PaneSide, paths: string[]) => void;
+  onOpenProperties: (side: PaneSide, entry: FileEntry) => void;
   onTriggerTransfer: (
     from: PaneState,
     to: PaneState,
@@ -105,11 +115,17 @@ export function FileStudioOverlays({
   setConflictModal,
   onConfirmConflictTransfer,
   dragUi,
+  clipboard,
   endpointLabel,
   onLoadPane,
   onSelectAll,
   onDuplicatePath,
   onRevealLocal,
+  onCopyPaths,
+  onCutPaths,
+  onPasteToDir,
+  onOpenCompress,
+  onOpenProperties,
   onTriggerTransfer,
   onOpenBroadcast,
   onToggleShowHidden,
@@ -157,6 +173,16 @@ export function FileStudioOverlays({
             const setter = ctxMenu.side === "left" ? setLeft : setRight;
             const singleEntry = ctxMenu.paths.length === 1 ? ctxMenu.entry : null;
             const dirLabel = ctxMenu.side === "left" ? "传输到右侧" : "传输到左侧";
+            const isMac =
+              typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
+            const modKey = isMac ? "⌘" : "Ctrl+";
+            const canPasteHere = Boolean(
+              clipboard &&
+                (clipboard.mode === "copy" || clipboard.endpointKey === pane.endpointKey),
+            );
+            const isSingleArchive = Boolean(
+              singleEntry && !singleEntry.isDir && isArchiveName(singleEntry.name),
+            );
 
             return (
               <div
@@ -168,6 +194,7 @@ export function FileStudioOverlays({
               >
                 {ctxMenu.entry ? (
                   <>
+                    {/* Group 1: Open & Transfer */}
                     {singleEntry?.isDir && (
                       <button
                         className="fs-ctx-item"
@@ -231,7 +258,55 @@ export function FileStudioOverlays({
                       <span>批量分发到多台设备…</span>
                     </button>
 
-                    {singleEntry && !singleEntry.isDir && isArchiveName(singleEntry.name) && (
+                    {/* Group 2: Clipboard, Archive & Organize */}
+                    <div className="fs-ctx-sep" />
+                    <button
+                      className="fs-ctx-item"
+                      onClick={() => {
+                        const s = ctxMenu.side;
+                        const paths = ctxMenu.paths;
+                        setCtxMenu(null);
+                        onCopyPaths(s, paths);
+                      }}
+                    >
+                      <Copy className="ic xs" />
+                      <span>复制</span>
+                      <kbd className="fs-ctx-kbd">{modKey}C</kbd>
+                    </button>
+
+                    <button
+                      className="fs-ctx-item"
+                      onClick={() => {
+                        const s = ctxMenu.side;
+                        const paths = ctxMenu.paths;
+                        setCtxMenu(null);
+                        onCutPaths(s, paths);
+                      }}
+                    >
+                      <Scissors className="ic xs" />
+                      <span>剪切</span>
+                      <kbd className="fs-ctx-kbd">{modKey}X</kbd>
+                    </button>
+
+                    {singleEntry?.isDir && canPasteHere && clipboard && (
+                      <button
+                        className="fs-ctx-item"
+                        onClick={() => {
+                          const s = ctxMenu.side;
+                          const dir = singleEntry.path;
+                          setCtxMenu(null);
+                          onPasteToDir(s, dir);
+                        }}
+                      >
+                        <ClipboardPaste className="ic xs" />
+                        <span>
+                          {clipboard.mode === "cut" ? "移动到此目录" : "粘贴到此目录"}（
+                          {clipboard.paths.length} 项）
+                        </span>
+                      </button>
+                    )}
+
+                    {isSingleArchive && singleEntry ? (
                       <button
                         className="fs-ctx-item"
                         onClick={() => {
@@ -244,11 +319,27 @@ export function FileStudioOverlays({
                         <Archive className="ic xs" />
                         <span>就地解压</span>
                       </button>
+                    ) : (
+                      <button
+                        className="fs-ctx-item"
+                        onClick={() => {
+                          const s = ctxMenu.side;
+                          const paths = ctxMenu.paths;
+                          setCtxMenu(null);
+                          onOpenCompress(s, paths);
+                        }}
+                      >
+                        <Archive className="ic xs" />
+                        <span>
+                          {ctxMenu.paths.length > 1
+                            ? `打包压缩所选 ${ctxMenu.paths.length} 项…`
+                            : "打包压缩…"}
+                        </span>
+                      </button>
                     )}
 
                     {singleEntry && (
                       <>
-                        <div className="fs-ctx-sep" />
                         <button
                           className="fs-ctx-item"
                           onClick={() => {
@@ -262,32 +353,6 @@ export function FileStudioOverlays({
                         >
                           <CopyPlus className="ic xs" />
                           <span>创建副本</span>
-                        </button>
-                        {pane.endpointKey === "local" && (
-                          <button
-                            className="fs-ctx-item"
-                            onClick={() => {
-                              const p = singleEntry.path;
-                              setCtxMenu(null);
-                              void onRevealLocal(p);
-                            }}
-                          >
-                            <FolderSearch className="ic xs" />
-                            <span>{getRevealInOsLabel()}</span>
-                          </button>
-                        )}
-                        <button
-                          className="fs-ctx-item"
-                          onClick={() => {
-                            const p = singleEntry.path;
-                            setCtxMenu(null);
-                            void writeClipboardText(p)
-                              .then(() => onToast("已复制路径", p, "ok"))
-                              .catch(() => onToast("复制失败", "剪贴板权限受限", "warn"));
-                          }}
-                        >
-                          <Copy className="ic xs" />
-                          <span>复制路径</span>
                         </button>
                         <button
                           className="fs-ctx-item"
@@ -306,10 +371,53 @@ export function FileStudioOverlays({
                         >
                           <TextCursorInput className="ic xs" />
                           <span>重命名…</span>
+                          <kbd className="fs-ctx-kbd">F2</kbd>
+                        </button>
+
+                        {/* Group 3: Path, OS Reveal & Properties Inspector */}
+                        <div className="fs-ctx-sep" />
+                        <button
+                          className="fs-ctx-item"
+                          onClick={() => {
+                            const p = singleEntry.path;
+                            setCtxMenu(null);
+                            void writeClipboardText(p)
+                              .then(() => onToast("已复制路径", p, "ok"))
+                              .catch(() => onToast("复制失败", "剪贴板权限受限", "warn"));
+                          }}
+                        >
+                          <Copy className="ic xs" />
+                          <span>复制路径</span>
+                        </button>
+                        {pane.endpointKey === "local" && (
+                          <button
+                            className="fs-ctx-item"
+                            onClick={() => {
+                              const p = singleEntry.path;
+                              setCtxMenu(null);
+                              void onRevealLocal(p);
+                            }}
+                          >
+                            <FolderSearch className="ic xs" />
+                            <span>{getRevealInOsLabel()}</span>
+                          </button>
+                        )}
+                        <button
+                          className="fs-ctx-item"
+                          onClick={() => {
+                            const s = ctxMenu.side;
+                            setCtxMenu(null);
+                            onOpenProperties(s, singleEntry);
+                          }}
+                        >
+                          <Shield className="ic xs" />
+                          <span>属性与权限…</span>
+                          <kbd className="fs-ctx-kbd">{modKey}I</kbd>
                         </button>
                       </>
                     )}
 
+                    {/* Group 4: Destructive */}
                     <div className="fs-ctx-sep" />
                     <button
                       className="fs-ctx-item danger"
@@ -342,6 +450,26 @@ export function FileStudioOverlays({
                   </>
                 ) : (
                   <>
+                    {canPasteHere && clipboard && (
+                      <>
+                        <button
+                          className="fs-ctx-item"
+                          onClick={() => {
+                            const s = ctxMenu.side;
+                            setCtxMenu(null);
+                            onPasteToDir(s);
+                          }}
+                        >
+                          <ClipboardPaste className="ic xs" />
+                          <span>
+                            {clipboard.mode === "cut" ? "移动到此目录" : "粘贴到此目录"}（
+                            {clipboard.paths.length} 项）
+                          </span>
+                          <kbd className="fs-ctx-kbd">{modKey}V</kbd>
+                        </button>
+                        <div className="fs-ctx-sep" />
+                      </>
+                    )}
                     <button
                       className="fs-ctx-item"
                       onClick={() => {
@@ -381,6 +509,7 @@ export function FileStudioOverlays({
                       >
                         <CheckSquare className="ic xs" />
                         <span>全选当前目录</span>
+                        <kbd className="fs-ctx-kbd">{modKey}A</kbd>
                       </button>
                     )}
                     <button
@@ -393,6 +522,7 @@ export function FileStudioOverlays({
                     >
                       <RefreshCw className="ic xs" />
                       <span>刷新目录</span>
+                      <kbd className="fs-ctx-kbd">{modKey}R</kbd>
                     </button>
                     {pane.endpointKey === "local" ? (
                       <button
@@ -847,11 +977,13 @@ export function FileStudioOverlays({
             {dragUi.targetSide && (
               <em>
                 →{" "}
-                {dragUi.targetDirName
-                  ? `放入 ${dragUi.targetDirName}/`
-                  : `放到当前目录 ${formatShortDirPath(
-                      dragUi.targetSide === "right" ? right.path : left.path,
-                    )}`}
+                {dragUi.targetSide === dragUi.fromSide && dragUi.targetDirName
+                  ? `移动到 ${dragUi.targetDirName}/`
+                  : dragUi.targetDirName
+                    ? `放入 ${dragUi.targetDirName}/`
+                    : `放到当前目录 ${formatShortDirPath(
+                        dragUi.targetSide === "right" ? right.path : left.path,
+                      )}`}
               </em>
             )}
           </div>,

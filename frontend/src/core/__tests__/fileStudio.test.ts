@@ -3,9 +3,14 @@ import { sortExplorerEntries } from "../fileKind";
 import type { FileEntry } from "../types";
 import {
   canGoParentDir,
+  formatModeOctal,
+  formatModeSymbolic,
   parentDirPath,
+  parseOctalMode,
   pushPaneHistory,
   sortPaneEntries,
+  suggestArchiveName,
+  swapArchiveExtension,
   toggleSortField,
 } from "../../features/transfer/fileStudioHelpers";
 
@@ -171,5 +176,24 @@ describe("FileStudio sorting, navigation history and parent paths", () => {
       "b.log",
       "z.log",
     ]);
+  });
+
+  it("formats and parses Unix permission modes and suggests archive names cleanly", () => {
+    expect(formatModeSymbolic(0o755)).toBe("rwxr-xr-x");
+    expect(formatModeSymbolic(0o644)).toBe("rw-r--r--");
+    expect(formatModeSymbolic(0o600)).toBe("rw-------");
+
+    expect(formatModeOctal(0o755)).toBe("755");
+    expect(formatModeOctal(0o4755)).toBe("4755");
+    expect(parseOctalMode("755")).toBe(0o755);
+    expect(parseOctalMode("0644")).toBe(0o644);
+    expect(parseOctalMode("888")).toBeNull();
+    expect(parseOctalMode("75")).toBeNull();
+
+    expect(suggestArchiveName(["config.yaml"], "tar.gz")).toBe("config.yaml.tar.gz");
+    expect(suggestArchiveName(["old.tar.gz"], "zip")).toBe("old.zip");
+    expect(suggestArchiveName(["a.txt", "b.txt"], "tar.gz")).toMatch(/^archive-\d{8}-\d{4}\.tar\.gz$/);
+    expect(swapArchiveExtension("bundle.tar.gz", "zip")).toBe("bundle.zip");
+    expect(swapArchiveExtension("bundle.zip", "tar.gz")).toBe("bundle.tar.gz");
   });
 });

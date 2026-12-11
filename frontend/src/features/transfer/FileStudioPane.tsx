@@ -13,6 +13,7 @@ import {
   FileText,
   Folder,
   FolderPlus,
+  Link2,
   Minus,
   Pencil,
   RefreshCw,
@@ -36,6 +37,7 @@ import {
   joinDir,
   makeEndpoint,
   sortPaneEntries,
+  type FileClipboardState,
   type FileDragState,
   type FileSortField,
   type FileSortPref,
@@ -55,6 +57,9 @@ export interface FileStudioPaneProps {
   showHidden: boolean;
   sort: FileSortPref;
   onToggleSort: (field: FileSortField) => void;
+  clipboard: FileClipboardState | null;
+  onPasteClipboard: (side: PaneSide) => void;
+  onClearClipboard: () => void;
   filterInputRef: React.RefObject<HTMLInputElement>;
   dragUi: FileDragState | null;
   osDropUi: OsDropUiState | null;
@@ -104,6 +109,9 @@ export function FileStudioPane({
   showHidden,
   sort,
   onToggleSort,
+  clipboard,
+  onPasteClipboard,
+  onClearClipboard,
   filterInputRef,
   dragUi,
   osDropUi,
@@ -624,6 +632,11 @@ export function FileStudioPane({
         ) : (
           visibleEntries.map((entry) => {
             const checked = pane.selected.has(entry.path);
+            const isCutThis = Boolean(
+              clipboard?.mode === "cut" &&
+                clipboard.endpointKey === pane.endpointKey &&
+                clipboard.paths.includes(entry.path),
+            );
             const isDraggingThis = Boolean(
               dragUi?.active &&
                 dragUi.fromSide === side &&
@@ -659,8 +672,10 @@ export function FileStudioPane({
                 onDoubleClick={(e) => handleRowDoubleClick(entry, e)}
                 onContextMenu={(e) => onOpenContextMenu(side, e, entry)}
                 className={`fs-row ${checked ? "is-sel" : ""} ${
-                  isDraggingThis ? "is-dragging" : ""
-                } ${isDropFolder ? "is-drop-dir" : ""}`}
+                  isCutThis ? "is-cut" : ""
+                } ${isDraggingThis ? "is-dragging" : ""} ${
+                  isDropFolder ? "is-drop-dir" : ""
+                }`}
               >
                 {/* Clean icon-morph leading slot: shows icon at rest, morphs to checkbox on hover/selection */}
                 <button
@@ -685,6 +700,11 @@ export function FileStudioPane({
 
                 <div className="fs-main">
                   <span className="fname">{entry.name}</span>
+                  {entry.isSymlink && (
+                    <span className="fs-symlink-tag" title="符号链接（软链）· 右键查看属性与指向目标">
+                      <Link2 className="ic xs" />
+                    </span>
+                  )}
                 </div>
 
                 <span className="fmeta">{entry.isDir ? "目录" : formatBytes(entry.size)}</span>
@@ -758,7 +778,28 @@ export function FileStudioPane({
         {selectedPaths.length === 0 ? (
           <>
             <span>共 {visibleEntries.length} 项</span>
-            <span className="fs-status-hint">右键菜单操作 · 拖动互传</span>
+            {clipboard && (clipboard.mode === "copy" || clipboard.endpointKey === pane.endpointKey) ? (
+              <span className="fs-status-acts">
+                <button
+                  type="button"
+                  className="btn xs soft"
+                  title="粘贴到当前目录 (⌘/Ctrl+V)"
+                  onClick={() => onPasteClipboard(side)}
+                >
+                  {clipboard.mode === "cut" ? "移动" : "粘贴"} {clipboard.paths.length} 项到此
+                </button>
+                <button
+                  type="button"
+                  className="mini"
+                  title="清空剪贴板"
+                  onClick={onClearClipboard}
+                >
+                  <X className="ic xs" />
+                </button>
+              </span>
+            ) : (
+              <span className="fs-status-hint">右键操作 · 拖动互传或移入子目录</span>
+            )}
           </>
         ) : selectedPaths.length === 1 ? (
           <>
