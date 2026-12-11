@@ -36,10 +36,10 @@
   transition-duration: 150ms;
 }
 .modal.wide { width: 760px; }
-.modal-h { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px 12px 20px; border-bottom: 1px solid var(--line); }
+.modal-h { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px 12px 20px; border-bottom: 1px solid var(--line); flex-shrink: 0; }
 .modal-h h3 { margin: 0; display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 650; }
-.modal-b { padding: 16px 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
-.modal-f { display: flex; align-items: center; gap: 8px; padding: 12px 16px 12px 20px; border-top: 1px solid var(--line); background: var(--bg-panel); }
+.modal-b { padding: 16px 20px; flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+.modal-f { display: flex; align-items: center; gap: 8px; padding: 12px 16px 12px 20px; border-top: 1px solid var(--line); background: var(--bg-panel); flex-shrink: 0; }
 .lead { margin: 0; color: var(--fg-2); font-size: 13px; line-height: 1.6; }
 .lead b { color: var(--fg); }
 .lead code { padding: 1px 5px; border-radius: 4px; background: var(--bg-muted); font-size: 12px; }
