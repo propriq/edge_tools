@@ -119,6 +119,9 @@ jobs:
           pids=()
           while IFS= read -r -d '' file; do
             name=$(basename "$file")
+            case "$name" in
+              *.sig|SHA256SUMS*.txt) continue ;;
+            esac
             if jq --exit-status --arg name "$name" '.[] | select(.name == $name)' "$assets" >/dev/null; then
               echo "Already uploaded: $name"
               continue
