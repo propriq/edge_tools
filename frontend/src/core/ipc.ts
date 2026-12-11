@@ -189,6 +189,12 @@ export const api = {
       useSudo,
       sudoPassword: sudoPassword ?? null,
     }),
+  createFile: (endpoint: FileEndpoint, path: string) =>
+    call<void>("files_create_file", { endpoint, path }),
+  duplicatePath: (endpoint: FileEndpoint, path: string) =>
+    call<string>("files_duplicate", { endpoint, path }),
+  revealLocal: (path: string) =>
+    call<void>("files_reveal_local", { path }),
   mkdir: (endpoint: FileEndpoint, path: string) =>
     call<void>("files_mkdir", { endpoint, path }),
   renameFile: (endpoint: FileEndpoint, oldPath: string, newPath: string) =>

@@ -1,7 +1,10 @@
+import type { FileSortDir, FileSortField, FileSortPref } from "../../core/clientStorage";
 import { defaultWorkDirForUser } from "../../core/devicePaths";
 import type { DeviceRecord, FileEndpoint, FileEntry, TransferJob } from "../../core/types";
 
+export type { FileSortDir, FileSortField, FileSortPref };
 export type PaneSide = "left" | "right";
+export type InlineCreateKind = "folder" | "file" | null;
 
 export interface PaneState {
   endpointKey: string; // "local" | deviceId
@@ -14,8 +17,10 @@ export interface PaneState {
   lastClickedPath: string | null;
   editingPath: boolean;
   pathDraft: string;
-  addingFolder: boolean;
-  newFolderName: string;
+  inlineCreateKind: InlineCreateKind;
+  inlineCreateName: string;
+  history: string[];
+  historyIndex: number;
 }
 
 export interface FileDragState {
@@ -151,9 +156,105 @@ export function createInitialPaneState(endpointKey: string, path: string, pathDr
     lastClickedPath: null,
     editingPath: false,
     pathDraft,
-    addingFolder: false,
-    newFolderName: "",
+    inlineCreateKind: null,
+    inlineCreateName: "",
+    history: [],
+    historyIndex: -1,
   };
+}
+
+const naturalNameCollator = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: "base",
+});
+
+export function sortPaneEntries(entries: readonly FileEntry[], sort: FileSortPref): FileEntry[] {
+  const dirMul = sort.dir === "desc" ? -1 : 1;
+  return [...entries].sort((a, b) => {
+    if (sort.dirsFirst && a.isDir !== b.isDir) {
+      return a.isDir ? -1 : 1;
+    }
+    let diff = 0;
+    if (sort.field === "name") {
+      diff = naturalNameCollator.compare(a.name, b.name);
+    } else if (sort.field === "size") {
+      if (a.isDir && b.isDir) {
+        return naturalNameCollator.compare(a.name, b.name);
+      }
+      diff = (a.size || 0) - (b.size || 0);
+    } else if (sort.field === "mtime") {
+      diff = (a.mtime || 0) - (b.mtime || 0);
+    }
+    if (diff !== 0) return diff * dirMul;
+    return naturalNameCollator.compare(a.name, b.name);
+  });
+}
+
+export function toggleSortField(current: FileSortPref, field: FileSortField): FileSortPref {
+  if (current.field === field) {
+    return { ...current, dir: current.dir === "asc" ? "desc" : "asc" };
+  }
+  return {
+    ...current,
+    field,
+    dir: field === "name" ? "asc" : "desc",
+  };
+}
+
+export function parentDirPath(rawPath: string): string {
+  const p = (rawPath || "").trim();
+  if (!p) return "/";
+  // Windows path (e.g. C:\Users\foo)
+  if (/^[A-Za-z]:/.test(p) || p.includes("\\")) {
+    const norm = p.replace(/\//g, "\\").replace(/\\+$/, "");
+    if (/^[A-Za-z]:$/.test(norm)) return `${norm}\\`;
+    const idx = norm.lastIndexOf("\\");
+    if (idx < 0) return norm;
+    const parent = norm.slice(0, idx);
+    return /^[A-Za-z]:$/.test(parent) ? `${parent}\\` : parent || "\\";
+  }
+  if (p === "/" || p === "~") return "/";
+  const trimmed = p.replace(/\/+$/, "");
+  const idx = trimmed.lastIndexOf("/");
+  if (idx < 0) return "~";
+  return idx === 0 ? "/" : trimmed.slice(0, idx);
+}
+
+export function canGoParentDir(rawPath: string): boolean {
+  const p = (rawPath || "").trim();
+  if (!p || p === "/") return false;
+  if (/^[A-Za-z]:[\\/]*$/.test(p)) return false;
+  return parentDirPath(p) !== p;
+}
+
+const MAX_PANE_HISTORY = 50;
+
+export function pushPaneHistory(
+  history: readonly string[],
+  index: number,
+  resolvedPath: string,
+): { history: string[]; historyIndex: number } {
+  const clean = resolvedPath.trim();
+  if (!clean) return { history: [...history], historyIndex: index };
+  const clampedIdx = Math.max(-1, Math.min(index, history.length - 1));
+  if (clampedIdx >= 0 && history[clampedIdx] === clean) {
+    return { history: [...history], historyIndex: clampedIdx };
+  }
+  const base = clampedIdx >= 0 ? history.slice(0, clampedIdx + 1) : [];
+  base.push(clean);
+  if (base.length > MAX_PANE_HISTORY) {
+    const trimmed = base.slice(base.length - MAX_PANE_HISTORY);
+    return { history: trimmed, historyIndex: trimmed.length - 1 };
+  }
+  return { history: base, historyIndex: base.length - 1 };
+}
+
+export function getRevealInOsLabel(): string {
+  if (typeof navigator === "undefined") return "在系统文件管理器中显示";
+  const ua = `${navigator.platform || ""} ${navigator.userAgent || ""}`.toLowerCase();
+  if (ua.includes("mac")) return "在 Finder 中显示";
+  if (ua.includes("win")) return "在资源管理器中显示";
+  return "在文件管理器中显示";
 }
 
 export function makeEndpoint(key: string): FileEndpoint {
@@ -264,8 +365,8 @@ export function clampContextMenuPosition(
   viewportW: number,
   viewportH: number,
 ): { x: number; y: number } {
-  const menuW = 212;
-  const menuH = hasEntry ? 280 : 156;
+  const menuW = 224;
+  const menuH = hasEntry ? 344 : 216;
   return {
     x: Math.max(8, Math.min(clientX, viewportW - menuW - 8)),
     y: Math.max(8, Math.min(clientY, viewportH - menuH - 8)),

@@ -4,9 +4,11 @@ import {
   getFsLastEndpoints,
   getFsLastPaths,
   getFsShowHidden,
+  getFsSort,
   setFsLastEndpoint,
   setFsLastPath,
   setFsShowHidden,
+  setFsSort,
 } from "../../core/clientStorage";
 import { api, extractErrorMessage, isTauriRuntime } from "../../core/ipc";
 import { usePresence } from "../../core/usePresence";
@@ -14,21 +16,30 @@ import type { FileEndpoint, FileEntry } from "../../core/types";
 import { useWorkbenchStore } from "../../store/useWorkbenchStore";
 import { BroadcastModal } from "./BroadcastModal";
 import {
+  canGoParentDir,
   clampContextMenuPosition,
   createInitialPaneState,
   defaultRemoteDir,
   detectSelfTransferIssue,
+  extractPathBasename,
+  filterPaneEntries,
   formatShortDirPath,
   makeEndpoint,
   normalizeDirPath,
+  parentDirPath,
   partitionExistingConflicts,
   partitionInFlightConflicts,
+  pushPaneHistory,
   resolveEndpointLabel,
+  sortPaneEntries,
+  toggleSortField,
   type BroadcastModalState,
   type ConflictModalState,
   type DeleteModalState,
   type FileContextMenuState,
   type FileDragState,
+  type FileSortField,
+  type FileSortPref,
   type PaneSide,
   type PaneState,
   type RenameModalState,
@@ -36,6 +47,8 @@ import {
 import { FileStudioOverlays } from "./FileStudioOverlays";
 import { FileStudioPane } from "./FileStudioPane";
 import { TransferDock } from "./TransferDock";
+import { useFileStudioShortcuts } from "./useFileStudioShortcuts";
+import { useOsFileDrop } from "./useOsFileDrop";
 
 export function FileStudio() {
   const open = useWorkbenchStore((s) => s.fileStudioOpen);
@@ -50,6 +63,7 @@ export function FileStudio() {
   const clearFinishedTransfers = useWorkbenchStore((s) => s.clearFinishedTransfers);
   const upsertBookmark = useWorkbenchStore((s) => s.upsertBookmark);
   const deleteBookmark = useWorkbenchStore((s) => s.deleteBookmark);
+  const editorTarget = useWorkbenchStore((s) => s.editorTarget);
   const setEditorTarget = useWorkbenchStore((s) => s.setEditorTarget);
   const openTerminalAtDir = useWorkbenchStore((s) => s.openTerminalAtDir);
   const toast = useWorkbenchStore((s) => s.toast);
@@ -74,13 +88,17 @@ export function FileStudio() {
     ),
   );
 
+  const [activeSide, setActiveSide] = useState<PaneSide>("right");
   const [showHidden, setShowHidden] = useState<boolean>(getFsShowHidden);
+  const [sort, setSort] = useState<FileSortPref>(getFsSort);
   const [ctxMenu, setCtxMenu] = useState<FileContextMenuState | null>(null);
   const [deleteModal, setDeleteModal] = useState<DeleteModalState | null>(null);
   const [renameModal, setRenameModal] = useState<RenameModalState | null>(null);
   const [conflictModal, setConflictModal] = useState<ConflictModalState | null>(null);
   const [broadcastModal, setBroadcastModal] = useState<BroadcastModalState | null>(null);
   const presence = usePresence(open, 190);
+  const leftFilterRef = useRef<HTMLInputElement>(null);
+  const rightFilterRef = useRef<HTMLInputElement>(null);
 
   // Close right-click menu on outside pointerdown, Escape, or window resize.
   // Deliberately avoid global capture `scroll` dismissal: live-tailing background logs
@@ -148,6 +166,14 @@ export function FileStudio() {
     });
   }, []);
 
+  const handleToggleSort = useCallback((field: FileSortField) => {
+    setSort((prev) => {
+      const next = toggleSortField(prev, field);
+      setFsSort(next);
+      return next;
+    });
+  }, []);
+
   const resolveInitialPathFor = useCallback(
     (endpointKey: string) => {
       const saved = getFsLastPaths()[endpointKey];
@@ -159,49 +185,174 @@ export function FileStudio() {
     [devices],
   );
 
-  const loadPane = useCallback(async (side: PaneSide, endpointKey: string, path: string) => {
-    const setter = side === "left" ? setLeft : setRight;
-    const seq = ++reqSeqRef.current[side];
-    setFsLastEndpoint(side, endpointKey);
-    if (!isTauriRuntime()) return;
-    setter((p) => {
-      const endpointChanged = p.endpointKey !== endpointKey;
-      return {
-        ...p,
-        endpointKey,
-        path,
-        pathDraft: path,
-        entries: endpointChanged ? [] : p.entries,
-        filter: endpointChanged ? "" : p.filter,
-        editingPath: endpointChanged ? false : p.editingPath,
-        addingFolder: endpointChanged ? false : p.addingFolder,
-        loading: true,
-        error: null,
-        selected: new Set(),
-        lastClickedPath: null,
-      };
-    });
-    try {
-      const res = await api.listDir(makeEndpoint(endpointKey), path);
-      if (reqSeqRef.current[side] !== seq) return;
-      setFsLastPath(endpointKey, res.resolvedPath);
+  const loadPane = useCallback(
+    async (
+      side: PaneSide,
+      endpointKey: string,
+      path: string,
+      opts?: { historyMode?: "push" | "none"; selectPath?: string },
+    ) => {
+      const setter = side === "left" ? setLeft : setRight;
+      const historyMode = opts?.historyMode ?? "push";
+      const prevEndpointKey = (side === "left" ? leftRef.current : rightRef.current).endpointKey;
+      const endpointChanged = prevEndpointKey !== endpointKey;
+      const seq = ++reqSeqRef.current[side];
+      setFsLastEndpoint(side, endpointKey);
+      if (!isTauriRuntime()) return;
+      setter((p) => {
+        const epChanged = p.endpointKey !== endpointKey;
+        return {
+          ...p,
+          endpointKey,
+          path,
+          pathDraft: path,
+          entries: epChanged ? [] : p.entries,
+          filter: epChanged ? "" : p.filter,
+          editingPath: epChanged ? false : p.editingPath,
+          inlineCreateKind: epChanged ? null : p.inlineCreateKind,
+          inlineCreateName: epChanged ? "" : p.inlineCreateName,
+          history: epChanged ? [] : p.history,
+          historyIndex: epChanged ? -1 : p.historyIndex,
+          loading: true,
+          error: null,
+          selected: new Set(),
+          lastClickedPath: null,
+        };
+      });
+      try {
+        const res = await api.listDir(makeEndpoint(endpointKey), path);
+        if (reqSeqRef.current[side] !== seq) return;
+        setFsLastPath(endpointKey, res.resolvedPath);
+        setter((p) => {
+          const hist =
+            endpointChanged || p.history.length === 0
+              ? { history: [res.resolvedPath], historyIndex: 0 }
+              : historyMode === "push"
+                ? pushPaneHistory(p.history, p.historyIndex, res.resolvedPath)
+                : { history: p.history, historyIndex: p.historyIndex };
+          let nextSelected = new Set<string>();
+          let nextLastClicked: string | null = null;
+          if (opts?.selectPath) {
+            const matched =
+              res.entries.find((e) => e.path === opts.selectPath) ??
+              res.entries.find(
+                (e) =>
+                  normalizeDirPath(e.path) === normalizeDirPath(opts.selectPath!) ||
+                  e.name === extractPathBasename(opts.selectPath!),
+              );
+            if (matched) {
+              nextSelected = new Set([matched.path]);
+              nextLastClicked = matched.path;
+            }
+          }
+          return {
+            ...p,
+            path: res.resolvedPath,
+            pathDraft: res.resolvedPath,
+            entries: res.entries,
+            history: hist.history,
+            historyIndex: hist.historyIndex,
+            selected: nextSelected,
+            lastClickedPath: nextLastClicked,
+            loading: false,
+            error: null,
+          };
+        });
+      } catch (err) {
+        if (reqSeqRef.current[side] !== seq) return;
+        setter((p) => ({
+          ...p,
+          loading: false,
+          error: extractErrorMessage(err),
+        }));
+      }
+    },
+    [],
+  );
+
+  const handleGoBack = useCallback(
+    (side: PaneSide) => {
+      const pane = side === "left" ? leftRef.current : rightRef.current;
+      const setter = side === "left" ? setLeft : setRight;
+      if (pane.historyIndex <= 0) return;
+      const nextIdx = pane.historyIndex - 1;
+      const targetPath = pane.history[nextIdx];
+      if (!targetPath) return;
+      setter((p) => ({ ...p, historyIndex: nextIdx }));
+      void loadPane(side, pane.endpointKey, targetPath, { historyMode: "none" });
+    },
+    [loadPane],
+  );
+
+  const handleGoForward = useCallback(
+    (side: PaneSide) => {
+      const pane = side === "left" ? leftRef.current : rightRef.current;
+      const setter = side === "left" ? setLeft : setRight;
+      if (pane.historyIndex < 0 || pane.historyIndex >= pane.history.length - 1) return;
+      const nextIdx = pane.historyIndex + 1;
+      const targetPath = pane.history[nextIdx];
+      if (!targetPath) return;
+      setter((p) => ({ ...p, historyIndex: nextIdx }));
+      void loadPane(side, pane.endpointKey, targetPath, { historyMode: "none" });
+    },
+    [loadPane],
+  );
+
+  const handleGoParent = useCallback(
+    (side: PaneSide) => {
+      const pane = side === "left" ? leftRef.current : rightRef.current;
+      if (!canGoParentDir(pane.path)) return;
+      void loadPane(side, pane.endpointKey, parentDirPath(pane.path));
+    },
+    [loadPane],
+  );
+
+  const handleSelectAll = useCallback(
+    (side: PaneSide) => {
+      const pane = side === "left" ? leftRef.current : rightRef.current;
+      const setter = side === "left" ? setLeft : setRight;
+      const visible = sortPaneEntries(
+        filterPaneEntries(pane.entries, showHidden, pane.filter),
+        sort,
+      );
+      if (visible.length === 0) return;
       setter((p) => ({
         ...p,
-        path: res.resolvedPath,
-        pathDraft: res.resolvedPath,
-        entries: res.entries,
-        loading: false,
-        error: null,
+        selected: new Set(visible.map((e) => e.path)),
+        lastClickedPath: visible[visible.length - 1]?.path ?? null,
       }));
-    } catch (err) {
-      if (reqSeqRef.current[side] !== seq) return;
-      setter((p) => ({
-        ...p,
-        loading: false,
-        error: extractErrorMessage(err),
-      }));
-    }
-  }, []);
+    },
+    [showHidden, sort],
+  );
+
+  const handleDuplicatePath = useCallback(
+    async (side: PaneSide, endpointKey: string, dirPath: string, path: string) => {
+      if (!isTauriRuntime()) return;
+      try {
+        const createdPath = await api.duplicatePath(makeEndpoint(endpointKey), path);
+        await loadPane(side, endpointKey, dirPath, {
+          historyMode: "none",
+          selectPath: createdPath,
+        });
+        toast("已创建副本", extractPathBasename(createdPath), "ok");
+      } catch (err) {
+        toast("创建副本失败", extractErrorMessage(err), "warn");
+      }
+    },
+    [loadPane, toast],
+  );
+
+  const handleRevealLocal = useCallback(
+    async (path: string) => {
+      if (!isTauriRuntime()) return;
+      try {
+        await api.revealLocal(path);
+      } catch (err) {
+        toast("打开系统文件管理器失败", extractErrorMessage(err), "warn");
+      }
+    },
+    [toast],
+  );
 
   // Preserve endpoints & per-device last paths across close/reopen; follow sidebar device switch cleanly
   useEffect(() => {
@@ -692,6 +843,96 @@ export function FileStudio() {
     [setEditorTarget],
   );
 
+  const handleOsDropFiles = useCallback(
+    (targetSide: PaneSide, localPaths: string[], targetDir?: string) => {
+      if (localPaths.length === 0) return;
+      const to = targetSide === "left" ? leftRef.current : rightRef.current;
+      const inferredFromDir = parentDirPath(localPaths[0]);
+      const virtualLocalFrom = createInitialPaneState("local", inferredFromDir);
+      void triggerTransfer(virtualLocalFrom, to, localPaths, targetDir);
+    },
+    [triggerTransfer],
+  );
+
+  const hasBlockingOverlay = Boolean(
+    ctxMenu || deleteModal || renameModal || conflictModal || broadcastModal || editorTarget,
+  );
+
+  const osDropUi = useOsFileDrop({
+    open,
+    disabled: hasBlockingOverlay,
+    onDropFiles: handleOsDropFiles,
+  });
+
+  useFileStudioShortcuts({
+    open,
+    blocked: hasBlockingOverlay,
+    activeSide,
+    getPane: (side) => (side === "left" ? leftRef.current : rightRef.current),
+    getVisibleEntries: (side) => {
+      const p = side === "left" ? leftRef.current : rightRef.current;
+      return sortPaneEntries(filterPaneEntries(p.entries, showHidden, p.filter), sort);
+    },
+    onSelectAll: handleSelectAll,
+    onClearSelection: (side) => {
+      const setter = side === "left" ? setLeft : setRight;
+      setter((p) => ({ ...p, selected: new Set(), lastClickedPath: null }));
+    },
+    onClearFilter: (side) => {
+      const setter = side === "left" ? setLeft : setRight;
+      setter((p) => ({ ...p, filter: "" }));
+    },
+    onCloseInlineCreate: (side) => {
+      const setter = side === "left" ? setLeft : setRight;
+      setter((p) => ({ ...p, inlineCreateKind: null, inlineCreateName: "" }));
+    },
+    onFocusFilter: (side) => {
+      const input = side === "left" ? leftFilterRef.current : rightFilterRef.current;
+      input?.focus();
+      input?.select();
+    },
+    onRefresh: (side) => {
+      const p = side === "left" ? leftRef.current : rightRef.current;
+      void loadPane(side, p.endpointKey, p.path, { historyMode: "none" });
+    },
+    onGoBack: handleGoBack,
+    onGoForward: handleGoForward,
+    onGoParent: handleGoParent,
+    onOpenEntry: (side, entry) => {
+      const p = side === "left" ? leftRef.current : rightRef.current;
+      if (entry.isDir) {
+        void loadPane(side, p.endpointKey, entry.path);
+      } else if (entry.editable) {
+        handleOpenEditor(makeEndpoint(p.endpointKey), endpointLabel(p.endpointKey), entry.path);
+      }
+    },
+    onRenameEntry: (side, entry) => {
+      const p = side === "left" ? leftRef.current : rightRef.current;
+      setRenameModal({
+        side,
+        endpointKey: p.endpointKey,
+        dirPath: p.path,
+        entry,
+        draft: entry.name,
+        busy: false,
+      });
+    },
+    onDeletePaths: (side, paths) => {
+      const p = side === "left" ? leftRef.current : rightRef.current;
+      const entriesMap = new Map(p.entries.map((it) => [it.path, it]));
+      setDeleteModal({
+        side,
+        endpointKey: p.endpointKey,
+        endpointLabel: endpointLabel(p.endpointKey),
+        dirPath: p.path,
+        paths,
+        names: paths.map((fp) => entriesMap.get(fp)?.name || fp),
+        hasDir: paths.some((fp) => entriesMap.get(fp)?.isDir),
+        busy: false,
+      });
+    },
+  });
+
   if (!presence.mounted) return null;
 
   return (
@@ -703,7 +944,7 @@ export function FileStudio() {
         <div className="sheet-title">
           <b>文件与传输工作台</b>
           <span className="muted small">
-            单击选中 · 双击打开 · 支持左右拖放传文件与文件夹
+            单击选中 · 双击打开 · 支持左右互传与系统拖入上传
           </span>
         </div>
 
@@ -727,15 +968,24 @@ export function FileStudio() {
           side="left"
           pane={left}
           other={right}
+          isActive={activeSide === "left"}
           setPane={setLeft}
           devices={devices}
           bookmarks={bookmarks}
           showHidden={showHidden}
+          sort={sort}
+          onToggleSort={handleToggleSort}
+          filterInputRef={leftFilterRef}
           dragUi={dragUi}
+          osDropUi={osDropUi}
           suppressClickRef={suppressClickRef}
           resolveInitialPathFor={resolveInitialPathFor}
           endpointLabel={endpointLabel}
+          onActivate={() => setActiveSide("left")}
           onLoadPane={loadPane}
+          onGoBack={() => handleGoBack("left")}
+          onGoForward={() => handleGoForward("left")}
+          onGoParent={() => handleGoParent("left")}
           onStartRowDrag={handleStartRowDrag}
           onTriggerTransfer={triggerTransfer}
           onOpenContextMenu={handleOpenContextMenu}
@@ -752,15 +1002,24 @@ export function FileStudio() {
           side="right"
           pane={right}
           other={left}
+          isActive={activeSide === "right"}
           setPane={setRight}
           devices={devices}
           bookmarks={bookmarks}
           showHidden={showHidden}
+          sort={sort}
+          onToggleSort={handleToggleSort}
+          filterInputRef={rightFilterRef}
           dragUi={dragUi}
+          osDropUi={osDropUi}
           suppressClickRef={suppressClickRef}
           resolveInitialPathFor={resolveInitialPathFor}
           endpointLabel={endpointLabel}
+          onActivate={() => setActiveSide("right")}
           onLoadPane={loadPane}
+          onGoBack={() => handleGoBack("right")}
+          onGoForward={() => handleGoForward("right")}
+          onGoParent={() => handleGoParent("right")}
           onStartRowDrag={handleStartRowDrag}
           onTriggerTransfer={triggerTransfer}
           onOpenContextMenu={handleOpenContextMenu}
@@ -810,6 +1069,9 @@ export function FileStudio() {
         dragUi={dragUi}
         endpointLabel={endpointLabel}
         onLoadPane={loadPane}
+        onSelectAll={handleSelectAll}
+        onDuplicatePath={handleDuplicatePath}
+        onRevealLocal={handleRevealLocal}
         onTriggerTransfer={triggerTransfer}
         onOpenBroadcast={handleOpenBroadcast}
         onToggleShowHidden={toggleShowHidden}

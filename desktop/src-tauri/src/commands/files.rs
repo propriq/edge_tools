@@ -1,10 +1,11 @@
 use super::{require_main, AppCoreState};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::files::{
     DirListing, FileEndpoint, FileFingerprint, TextFileContent, TransferJob,
 };
 use serde::Deserialize;
-use tauri::{State, Webview};
+use tauri::{AppHandle, State, Webview};
+use tauri_plugin_opener::OpenerExt;
 
 #[tauri::command]
 pub async fn files_list_dir(
@@ -49,6 +50,47 @@ pub async fn files_save_text(
             sudo_password.as_deref(),
         )
         .await
+}
+
+#[tauri::command]
+pub async fn files_create_file(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    endpoint: FileEndpoint,
+    path: String,
+) -> AppResult<()> {
+    require_main(&caller)?;
+    state.files.create_file(&endpoint, &path).await
+}
+
+#[tauri::command]
+pub async fn files_duplicate(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    endpoint: FileEndpoint,
+    path: String,
+) -> AppResult<String> {
+    require_main(&caller)?;
+    state.files.duplicate_path(&endpoint, &path).await
+}
+
+#[tauri::command]
+pub async fn files_reveal_local(
+    app: AppHandle,
+    caller: Webview,
+    path: String,
+) -> AppResult<()> {
+    require_main(&caller)?;
+    let resolved = crate::files::service::resolve_local(&path);
+    if !resolved.exists() {
+        return Err(AppError::NotFound(format!(
+            "本机路径不存在: {}",
+            resolved.to_string_lossy()
+        )));
+    }
+    app.opener()
+        .reveal_item_in_dir(&resolved)
+        .map_err(|e| AppError::Io(format!("无法在系统文件管理器中显示: {e}")))
 }
 
 #[tauri::command]

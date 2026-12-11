@@ -5,11 +5,15 @@ import {
   Archive,
   ArrowLeft,
   ArrowRight,
+  CheckSquare,
   Copy,
+  CopyPlus,
   Eye,
   EyeOff,
+  FilePlus,
   FolderOpen,
   FolderPlus,
+  FolderSearch,
   Pencil,
   RefreshCw,
   Send,
@@ -26,6 +30,7 @@ import { formatTransferSize } from "./transferFormat";
 import {
   formatShortDirPath,
   formatShortMtime,
+  getRevealInOsLabel,
   isArchiveName,
   joinDir,
   makeEndpoint,
@@ -61,7 +66,15 @@ export interface FileStudioOverlaysProps {
   ) => Promise<void>;
   dragUi: FileDragState | null;
   endpointLabel: (key: string) => string;
-  onLoadPane: (side: PaneSide, endpointKey: string, path: string) => Promise<void>;
+  onLoadPane: (
+    side: PaneSide,
+    endpointKey: string,
+    path: string,
+    opts?: { historyMode?: "push" | "none"; selectPath?: string },
+  ) => Promise<void>;
+  onSelectAll: (side: PaneSide) => void;
+  onDuplicatePath: (side: PaneSide, endpointKey: string, dirPath: string, path: string) => Promise<void>;
+  onRevealLocal: (path: string) => Promise<void>;
   onTriggerTransfer: (
     from: PaneState,
     to: PaneState,
@@ -94,6 +107,9 @@ export function FileStudioOverlays({
   dragUi,
   endpointLabel,
   onLoadPane,
+  onSelectAll,
+  onDuplicatePath,
+  onRevealLocal,
   onTriggerTransfer,
   onOpenBroadcast,
   onToggleShowHidden,
@@ -119,7 +135,10 @@ export function FileStudioOverlays({
     try {
       await api.renameFile(makeEndpoint(modal.endpointKey), modal.entry.path, newPath);
       setRenameModal(null);
-      await onLoadPane(modal.side, modal.endpointKey, modal.dirPath);
+      await onLoadPane(modal.side, modal.endpointKey, modal.dirPath, {
+        historyMode: "none",
+        selectPath: newPath,
+      });
       onToast("重命名成功", `${modal.entry.name} → ${nextName}`, "ok");
     } catch (err) {
       setRenameModal(null);
@@ -233,6 +252,33 @@ export function FileStudioOverlays({
                         <button
                           className="fs-ctx-item"
                           onClick={() => {
+                            const s = ctxMenu.side;
+                            const epKey = pane.endpointKey;
+                            const dirPath = pane.path;
+                            const targetPath = singleEntry.path;
+                            setCtxMenu(null);
+                            void onDuplicatePath(s, epKey, dirPath, targetPath);
+                          }}
+                        >
+                          <CopyPlus className="ic xs" />
+                          <span>创建副本</span>
+                        </button>
+                        {pane.endpointKey === "local" && (
+                          <button
+                            className="fs-ctx-item"
+                            onClick={() => {
+                              const p = singleEntry.path;
+                              setCtxMenu(null);
+                              void onRevealLocal(p);
+                            }}
+                          >
+                            <FolderSearch className="ic xs" />
+                            <span>{getRevealInOsLabel()}</span>
+                          </button>
+                        )}
+                        <button
+                          className="fs-ctx-item"
+                          onClick={() => {
                             const p = singleEntry.path;
                             setCtxMenu(null);
                             void writeClipboardText(p)
@@ -300,24 +346,67 @@ export function FileStudioOverlays({
                       className="fs-ctx-item"
                       onClick={() => {
                         setCtxMenu(null);
-                        setter((p) => ({ ...p, addingFolder: true, newFolderName: "" }));
+                        setter((p) => ({
+                          ...p,
+                          inlineCreateKind: "file",
+                          inlineCreateName: "",
+                        }));
+                      }}
+                    >
+                      <FilePlus className="ic xs" />
+                      <span>新建文件</span>
+                    </button>
+                    <button
+                      className="fs-ctx-item"
+                      onClick={() => {
+                        setCtxMenu(null);
+                        setter((p) => ({
+                          ...p,
+                          inlineCreateKind: "folder",
+                          inlineCreateName: "",
+                        }));
                       }}
                     >
                       <FolderPlus className="ic xs" />
                       <span>新建文件夹</span>
                     </button>
+                    {pane.entries.length > 0 && (
+                      <button
+                        className="fs-ctx-item"
+                        onClick={() => {
+                          const s = ctxMenu.side;
+                          setCtxMenu(null);
+                          onSelectAll(s);
+                        }}
+                      >
+                        <CheckSquare className="ic xs" />
+                        <span>全选当前目录</span>
+                      </button>
+                    )}
                     <button
                       className="fs-ctx-item"
                       onClick={() => {
                         const s = ctxMenu.side;
                         setCtxMenu(null);
-                        void onLoadPane(s, pane.endpointKey, pane.path);
+                        void onLoadPane(s, pane.endpointKey, pane.path, { historyMode: "none" });
                       }}
                     >
                       <RefreshCw className="ic xs" />
                       <span>刷新目录</span>
                     </button>
-                    {pane.endpointKey !== "local" && (
+                    {pane.endpointKey === "local" ? (
+                      <button
+                        className="fs-ctx-item"
+                        onClick={() => {
+                          const dir = pane.path;
+                          setCtxMenu(null);
+                          void onRevealLocal(dir);
+                        }}
+                      >
+                        <FolderSearch className="ic xs" />
+                        <span>{getRevealInOsLabel()}</span>
+                      </button>
+                    ) : (
                       <button
                         className="fs-ctx-item"
                         onClick={() => {

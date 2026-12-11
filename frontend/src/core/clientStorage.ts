@@ -16,6 +16,8 @@ export const CLIENT_STORAGE_KEYS = {
   fsLastPaths: "et-fs-last-paths",
   fsLastEndpoints: "et-fs-endpoints",
   fsShowHidden: "et-fs-show-hidden",
+  fsSort: "et-fs-sort-v1",
+  explorerSort: "et-explorer-sort-v1",
   explorerShortcutOrder: "et-explorer-shortcut-order-v1",
   mqttDeviceUi: "et-mqtt-device-ui-v1",
   mqttGlobalUi: "et-mqtt-global-ui-v1",
@@ -40,6 +42,21 @@ export interface FsLastEndpoints {
   left?: string;
   right?: string;
 }
+
+export type FileSortField = "name" | "size" | "mtime";
+export type FileSortDir = "asc" | "desc";
+export interface FileSortPref {
+  field: FileSortField;
+  dir: FileSortDir;
+  dirsFirst: boolean;
+}
+export type ExplorerSortMode = "smart" | "name-asc" | "mtime-desc" | "size-desc";
+
+export const DEFAULT_FS_SORT: FileSortPref = {
+  field: "name",
+  dir: "asc",
+  dirsFirst: true,
+};
 
 export type MqttLayoutMode = "split" | "merged" | "down" | "up";
 export type MqttJsonFoldMode = "smart" | "all" | "compact";
@@ -453,6 +470,36 @@ export function setFsShowHidden(show: boolean): void {
   writeRaw(CLIENT_STORAGE_KEYS.fsShowHidden, show ? "1" : "0");
 }
 
+export function getFsSort(): FileSortPref {
+  const raw = readJson<unknown>(CLIENT_STORAGE_KEYS.fsSort);
+  if (!isPlainRecord(raw)) return { ...DEFAULT_FS_SORT };
+  const field: FileSortField =
+    raw.field === "size" || raw.field === "mtime" || raw.field === "name"
+      ? raw.field
+      : DEFAULT_FS_SORT.field;
+  const dir: FileSortDir =
+    raw.dir === "desc" || raw.dir === "asc" ? raw.dir : DEFAULT_FS_SORT.dir;
+  const dirsFirst =
+    typeof raw.dirsFirst === "boolean" ? raw.dirsFirst : DEFAULT_FS_SORT.dirsFirst;
+  return { field, dir, dirsFirst };
+}
+
+export function setFsSort(pref: FileSortPref): void {
+  writeJson(CLIENT_STORAGE_KEYS.fsSort, pref);
+}
+
+export function getExplorerSort(): ExplorerSortMode {
+  const raw = readRaw(CLIENT_STORAGE_KEYS.explorerSort);
+  if (raw === "name-asc" || raw === "mtime-desc" || raw === "size-desc" || raw === "smart") {
+    return raw;
+  }
+  return "smart";
+}
+
+export function setExplorerSort(mode: ExplorerSortMode): void {
+  writeRaw(CLIENT_STORAGE_KEYS.explorerSort, mode);
+}
+
 export function getExplorerShortcutOrder(deviceId: string): string[] {
   const map = readJson<unknown>(CLIENT_STORAGE_KEYS.explorerShortcutOrder);
   if (!isPlainRecord(map)) return [];
@@ -648,6 +695,10 @@ export const clientStorage = {
   setFsLastEndpoint,
   getFsShowHidden,
   setFsShowHidden,
+  getFsSort,
+  setFsSort,
+  getExplorerSort,
+  setExplorerSort,
   getExplorerShortcutOrder,
   setExplorerShortcutOrder,
   getMqttDeviceUiMap,

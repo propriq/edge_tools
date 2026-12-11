@@ -197,6 +197,129 @@ impl FileService {
         }
     }
 
+    pub async fn create_file(&self, endpoint: &FileEndpoint, path: &str) -> AppResult<()> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.ends_with('\\') {
+            return Err(AppError::InvalidInput("请输入有效的文件名".into()));
+        }
+        match endpoint {
+            FileEndpoint::Local => create_local_file(&resolve_local(trimmed)),
+            FileEndpoint::Device { device_id } => {
+                let (transport, _) = self
+                    .runtime
+                    .get_transport(device_id, Duration::from_secs(12))
+                    .await?;
+                match transport {
+                    DeviceTransport::Local => create_local_file(&resolve_local(trimmed)),
+                    DeviceTransport::Ssh(conn) => {
+                        let sftp = conn.sftp().await?;
+                        let resolved = resolve_remote(&sftp, trimmed).await?;
+                        if sftp.symlink_metadata(&resolved).await.is_ok() {
+                            return Err(AppError::InvalidInput("目标文件已存在".into()));
+                        }
+                        match sftp.create(&resolved).await {
+                            Ok(_file) => Ok(()),
+                            Err(e) => {
+                                let msg = e.to_string();
+                                if is_permission_error(&msg) {
+                                    let pw = self.runtime.device_password(device_id);
+                                    exec_remote_sudo_cmd(
+                                        &conn,
+                                        pw.as_deref(),
+                                        &["touch", "--", &resolved],
+                                        "创建远端文件",
+                                        Duration::from_secs(15),
+                                    )
+                                    .await
+                                } else {
+                                    Err(AppError::Io(format!("创建远端文件失败: {msg}")))
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(test)]
+                    DeviceTransport::Mock { .. } => Ok(()),
+                }
+            }
+        }
+    }
+
+    pub async fn duplicate_path(&self, endpoint: &FileEndpoint, path: &str) -> AppResult<String> {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput("路径不能为空".into()));
+        }
+        match endpoint {
+            FileEndpoint::Local => duplicate_local_path(&resolve_local(trimmed)),
+            FileEndpoint::Device { device_id } => {
+                let (transport, _) = self
+                    .runtime
+                    .get_transport(device_id, Duration::from_secs(12))
+                    .await?;
+                match transport {
+                    DeviceTransport::Local => duplicate_local_path(&resolve_local(trimmed)),
+                    DeviceTransport::Ssh(conn) => {
+                        let sftp = conn.sftp().await?;
+                        let resolved = resolve_remote(&sftp, trimmed).await?;
+                        let norm = resolved.trim_end_matches('/');
+                        if norm.is_empty() {
+                            return Err(AppError::InvalidInput("无法复制根目录".into()));
+                        }
+                        let meta = sftp
+                            .symlink_metadata(norm)
+                            .await
+                            .map_err(|e| AppError::Io(format!("无法访问源文件: {e}")))?;
+                        let (parent, name) = match norm.rsplit_once('/') {
+                            Some(("", n)) => ("/", n),
+                            Some((p, n)) => (p, n),
+                            None => (".", norm),
+                        };
+                        let mut dst = None;
+                        for attempt in 1..=99 {
+                            let cand_name = build_duplicate_name(name, meta.is_dir(), attempt);
+                            let cand_path = if parent == "/" {
+                                format!("/{cand_name}")
+                            } else {
+                                format!("{parent}/{cand_name}")
+                            };
+                            if sftp.symlink_metadata(&cand_path).await.is_err() {
+                                dst = Some(cand_path);
+                                break;
+                            }
+                        }
+                        let dst_path = dst
+                            .ok_or_else(|| AppError::Io("同类副本数量过多，请先手动整理".into()))?;
+                        let cmd = format!(
+                            "cp -a -- {} {}",
+                            shell_quote(norm),
+                            shell_quote(&dst_path)
+                        );
+                        let out = conn.exec(&cmd, Duration::from_secs(60)).await?;
+                        if out.exit_code != 0 {
+                            let err_msg = out.stderr.trim();
+                            if is_permission_error(err_msg) {
+                                let pw = self.runtime.device_password(device_id);
+                                exec_remote_sudo_cmd(
+                                    &conn,
+                                    pw.as_deref(),
+                                    &["cp", "-a", "--", norm, &dst_path],
+                                    "创建副本",
+                                    Duration::from_secs(60),
+                                )
+                                .await?;
+                            } else {
+                                return Err(AppError::Io(format!("创建副本失败: {err_msg}")));
+                            }
+                        }
+                        Ok(dst_path)
+                    }
+                    #[cfg(test)]
+                    DeviceTransport::Mock { .. } => Ok(format!("{trimmed}.copy")),
+                }
+            }
+        }
+    }
+
     pub async fn mkdir(&self, endpoint: &FileEndpoint, path: &str) -> AppResult<()> {
         match endpoint {
             FileEndpoint::Local => {
@@ -829,6 +952,105 @@ fn is_permission_error(msg: &str) -> bool {
         || lower.contains("eperm")
 }
 
+fn create_local_file(path: &Path) -> AppResult<()> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(AppError::InvalidInput("目标文件已存在".into()))
+        }
+        Err(e) => Err(AppError::Io(format!("创建本机文件失败: {e}"))),
+    }
+}
+
+pub(crate) fn build_duplicate_name(name: &str, is_dir: bool, attempt: usize) -> String {
+    let suffix = if attempt <= 1 {
+        "copy".to_string()
+    } else {
+        format!("copy{attempt}")
+    };
+    if is_dir {
+        return format!("{name}-{suffix}");
+    }
+    let lower = name.to_ascii_lowercase();
+    for compound in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+        if lower.ends_with(compound) && name.len() > compound.len() {
+            let split_at = name.len() - compound.len();
+            let (stem, ext) = name.split_at(split_at);
+            return format!("{stem}.{suffix}{ext}");
+        }
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if !stem.is_empty() && !ext.is_empty() {
+            return format!("{stem}.{suffix}.{ext}");
+        }
+    }
+    format!("{name}.{suffix}")
+}
+
+fn copy_local_entry(src: &Path, dst: &Path) -> AppResult<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(src)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, dst)?;
+            return Ok(());
+        }
+        #[cfg(windows)]
+        {
+            if target.is_dir() {
+                std::os::windows::fs::symlink_dir(&target, dst)?;
+            } else {
+                std::os::windows::fs::symlink_file(&target, dst)?;
+            }
+            return Ok(());
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = target;
+            std::fs::copy(src, dst)?;
+            return Ok(());
+        }
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_local_entry(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    std::fs::copy(src, dst)?;
+    Ok(())
+}
+
+fn duplicate_local_path(src: &Path) -> AppResult<String> {
+    let meta = std::fs::symlink_metadata(src)
+        .map_err(|e| AppError::Io(format!("无法访问本机源文件: {e}")))?;
+    let parent = src
+        .parent()
+        .ok_or_else(|| AppError::InvalidInput("无法复制根目录".into()))?;
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| AppError::InvalidInput("无法解析源文件名".into()))?;
+    let mut dst = None;
+    for attempt in 1..=99 {
+        let cand = parent.join(build_duplicate_name(name, meta.is_dir(), attempt));
+        if std::fs::symlink_metadata(&cand).is_err() {
+            dst = Some(cand);
+            break;
+        }
+    }
+    let dst_path = dst.ok_or_else(|| AppError::Io("同类副本数量过多，请先手动整理".into()))?;
+    copy_local_entry(src, &dst_path)?;
+    Ok(dst_path.to_string_lossy().into_owned())
+}
+
 fn is_not_found_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("no such file") || lower.contains("nosuchfile") || lower.contains("enoent")
@@ -974,6 +1196,45 @@ mod tests {
         assert_eq!(
             build_sudo_shell_cmd(&["mkdir", "-p", "--", "/etc/my_app"], false),
             "sudo -n -- 'mkdir' '-p' '--' '/etc/my_app'"
+        );
+    }
+
+    #[test]
+    fn builds_clean_duplicate_names_for_files_dotfiles_archives_and_dirs() {
+        assert_eq!(build_duplicate_name("config.yaml", false, 1), "config.copy.yaml");
+        assert_eq!(build_duplicate_name("config.yaml", false, 2), "config.copy2.yaml");
+        assert_eq!(build_duplicate_name("logs.tar.gz", false, 1), "logs.copy.tar.gz");
+        assert_eq!(build_duplicate_name(".env", false, 1), ".env.copy");
+        assert_eq!(build_duplicate_name("Makefile", false, 1), "Makefile.copy");
+        assert_eq!(build_duplicate_name("workspace", true, 1), "workspace-copy");
+        assert_eq!(build_duplicate_name("workspace", true, 3), "workspace-copy3");
+    }
+
+    #[test]
+    fn creates_and_duplicates_local_files_and_dirs_without_clobbering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("params.yaml");
+        create_local_file(&file).unwrap();
+        assert!(file.exists());
+        // Creating again must refuse to overwrite
+        assert!(create_local_file(&file).is_err());
+
+        std::fs::write(&file, "speed: 1.2\n").unwrap();
+        let copy1 = PathBuf::from(duplicate_local_path(&file).unwrap());
+        assert_eq!(copy1.file_name().unwrap(), "params.copy.yaml");
+        assert_eq!(std::fs::read_to_string(&copy1).unwrap(), "speed: 1.2\n");
+
+        let copy2 = PathBuf::from(duplicate_local_path(&file).unwrap());
+        assert_eq!(copy2.file_name().unwrap(), "params.copy2.yaml");
+
+        let dir = tmp.path().join("calib");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/cam.json"), "{}").unwrap();
+        let dir_copy = PathBuf::from(duplicate_local_path(&dir).unwrap());
+        assert_eq!(dir_copy.file_name().unwrap(), "calib-copy");
+        assert_eq!(
+            std::fs::read_to_string(dir_copy.join("sub/cam.json")).unwrap(),
+            "{}"
         );
     }
 }

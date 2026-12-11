@@ -175,14 +175,41 @@ export function extractDateFromPath(path: string): string | null {
   return null;
 }
 
+export type ExplorerSortMode = "smart" | "name-asc" | "mtime-desc" | "size-desc";
+
 /**
  * Sort flat FileExplorer entries predictably:
- * 1. Directories first — date-named folders sorted newest-first at top, then other folders naturally.
- * 2. Files next — non-gz files before `.gz` archives, naturally sorted by name.
+ * - `"smart"` (default): date-named folders newest-first, other folders naturally, non-gz files before `.gz`.
+ * - `"name-asc"`: directories first, natural name ascending.
+ * - `"mtime-desc"`: directories first, newest modified first.
+ * - `"size-desc"`: directories first (by name), files largest first.
  */
-export function sortExplorerEntries(entries: readonly FileEntry[]): FileEntry[] {
+export function sortExplorerEntries(
+  entries: readonly FileEntry[],
+  mode: ExplorerSortMode = "smart",
+): FileEntry[] {
   return [...entries].sort((a, b) => {
     if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+
+    if (mode === "name-asc") {
+      return naturalNameCompare(a.name, b.name);
+    }
+
+    if (mode === "mtime-desc") {
+      const diff = (b.mtime || 0) - (a.mtime || 0);
+      if (diff !== 0) return diff;
+      return naturalNameCompare(a.name, b.name);
+    }
+
+    if (mode === "size-desc") {
+      if (a.isDir && b.isDir) {
+        return naturalNameCompare(a.name, b.name);
+      }
+      const diff = (b.size || 0) - (a.size || 0);
+      if (diff !== 0) return diff;
+      return naturalNameCompare(a.name, b.name);
+    }
+
     if (a.isDir && b.isDir) {
       const da = parseDateDirName(a.name);
       const db = parseDateDirName(b.name);

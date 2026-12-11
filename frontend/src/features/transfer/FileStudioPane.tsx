@@ -1,19 +1,25 @@
 import type React from "react";
 import {
   Archive,
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   Check,
+  ChevronLeft,
   ChevronRight,
   FileCode,
+  FilePlus,
   FileText,
   Folder,
   FolderPlus,
+  Minus,
   Pencil,
   RefreshCw,
   Send,
   Star,
   Terminal,
+  Upload,
   X,
 } from "lucide-react";
 import { api, extractErrorMessage } from "../../core/ipc";
@@ -22,30 +28,49 @@ import type { Bookmark, DeviceRecord, FileEndpoint, FileEntry } from "../../core
 import { DeviceSelect } from "../devices/DeviceSelect";
 import {
   buildBreadcrumbs,
+  canGoParentDir,
   filterPaneEntries,
   formatFullMtime,
   formatShortMtime,
   isArchiveName,
   joinDir,
   makeEndpoint,
+  sortPaneEntries,
   type FileDragState,
+  type FileSortField,
+  type FileSortPref,
   type PaneSide,
   type PaneState,
 } from "./fileStudioHelpers";
+import type { OsDropUiState } from "./useOsFileDrop";
 
 export interface FileStudioPaneProps {
   side: PaneSide;
   pane: PaneState;
   other: PaneState;
+  isActive: boolean;
   setPane: React.Dispatch<React.SetStateAction<PaneState>>;
   devices: DeviceRecord[];
   bookmarks: Bookmark[];
   showHidden: boolean;
+  sort: FileSortPref;
+  onToggleSort: (field: FileSortField) => void;
+  filterInputRef: React.RefObject<HTMLInputElement>;
   dragUi: FileDragState | null;
+  osDropUi: OsDropUiState | null;
   suppressClickRef: React.MutableRefObject<boolean>;
   resolveInitialPathFor: (endpointKey: string) => string;
   endpointLabel: (key: string) => string;
-  onLoadPane: (side: PaneSide, endpointKey: string, path: string) => Promise<void>;
+  onActivate: () => void;
+  onLoadPane: (
+    side: PaneSide,
+    endpointKey: string,
+    path: string,
+    opts?: { historyMode?: "push" | "none"; selectPath?: string },
+  ) => Promise<void>;
+  onGoBack: () => void;
+  onGoForward: () => void;
+  onGoParent: () => void;
   onStartRowDrag: (side: PaneSide, entry: FileEntry, paths: string[], e: React.PointerEvent) => void;
   onTriggerTransfer: (
     from: PaneState,
@@ -72,15 +97,24 @@ export function FileStudioPane({
   side,
   pane,
   other,
+  isActive,
   setPane,
   devices,
   bookmarks,
   showHidden,
+  sort,
+  onToggleSort,
+  filterInputRef,
   dragUi,
+  osDropUi,
   suppressClickRef,
   resolveInitialPathFor,
   endpointLabel,
+  onActivate,
   onLoadPane,
+  onGoBack,
+  onGoForward,
+  onGoParent,
   onStartRowDrag,
   onTriggerTransfer,
   onOpenContextMenu,
@@ -96,11 +130,82 @@ export function FileStudioPane({
   const scopedBms = bookmarks.filter((b) => b.scope === scope);
   const matchedBm = scopedBms.find((b) => b.path === pane.path);
   const crumbs = buildBreadcrumbs(pane.path);
-  const visibleEntries = filterPaneEntries(pane.entries, showHidden, pane.filter);
+  const visibleEntries = sortPaneEntries(
+    filterPaneEntries(pane.entries, showHidden, pane.filter),
+    sort,
+  );
 
   const selectedPaths = Array.from(pane.selected);
+  const visibleSelectedCount = visibleEntries.reduce(
+    (acc, item) => (pane.selected.has(item.path) ? acc + 1 : acc),
+    0,
+  );
+  const allVisibleSelected =
+    visibleEntries.length > 0 && visibleSelectedCount === visibleEntries.length;
+  const someVisibleSelected =
+    visibleSelectedCount > 0 && visibleSelectedCount < visibleEntries.length;
+
+  const canBack = pane.historyIndex > 0;
+  const canForward =
+    pane.historyIndex >= 0 && pane.historyIndex < pane.history.length - 1;
+  const canParent = canGoParentDir(pane.path);
+
   const arrowDir = side === "left" ? "发送到右侧" : "发送到左侧";
-  const isDropPane = Boolean(dragUi?.active && dragUi.targetSide === side && !dragUi.targetDir);
+  const isInternalDropPane = Boolean(
+    dragUi?.active && dragUi.targetSide === side && !dragUi.targetDir,
+  );
+  const isOsDropPane = Boolean(osDropUi && osDropUi.targetSide === side && !osDropUi.targetDir);
+  const isDropPane = isInternalDropPane || isOsDropPane;
+  const isOsDropTargetSide = Boolean(osDropUi && osDropUi.targetSide === side);
+
+  const toggleSelectAll = () => {
+    if (visibleEntries.length === 0) return;
+    setPane((p) => {
+      if (allVisibleSelected) {
+        return { ...p, selected: new Set(), lastClickedPath: null };
+      }
+      return {
+        ...p,
+        selected: new Set(visibleEntries.map((item) => item.path)),
+        lastClickedPath: visibleEntries[visibleEntries.length - 1]?.path ?? null,
+      };
+    });
+  };
+
+  const submitInlineCreate = async () => {
+    const kind = pane.inlineCreateKind;
+    const rawName = pane.inlineCreateName.trim();
+    if (!kind || !rawName) return;
+    if (rawName.includes("/") || rawName.includes("\\")) {
+      onToast("名称无效", "名称不能包含路径分隔符", "warn");
+      return;
+    }
+    const full = joinDir(pane.path, rawName);
+    setPane((p) => ({ ...p, inlineCreateKind: null, inlineCreateName: "" }));
+    try {
+      if (kind === "folder") {
+        await api.mkdir(makeEndpoint(pane.endpointKey), full);
+        await onLoadPane(side, pane.endpointKey, pane.path, {
+          historyMode: "none",
+          selectPath: full,
+        });
+        onToast("已新建文件夹", rawName, "ok");
+      } else {
+        await api.createFile(makeEndpoint(pane.endpointKey), full);
+        await onLoadPane(side, pane.endpointKey, pane.path, {
+          historyMode: "none",
+          selectPath: full,
+        });
+        onToast("已新建文件", `${rawName} · 双击或按 Enter 编辑`, "ok");
+      }
+    } catch (err) {
+      onToast(
+        kind === "folder" ? "新建目录失败" : "新建文件失败",
+        extractErrorMessage(err),
+        "warn",
+      );
+    }
+  };
 
   const handleRowPointerDown = (entry: FileEntry, e: React.PointerEvent) => {
     if (e.button !== 0) return;
@@ -166,7 +271,11 @@ export function FileStudioPane({
       : null;
 
   return (
-    <div data-fs-pane={side} className={`fcol ${isDropPane ? "is-over" : ""}`}>
+    <div
+      data-fs-pane={side}
+      className={`fcol ${isActive ? "is-active" : ""} ${isDropPane ? "is-over" : ""}`}
+      onPointerDownCapture={onActivate}
+    >
       <div className="fcol-top">
         <div className="fcol-ep">
           <DeviceSelect
@@ -199,6 +308,36 @@ export function FileStudioPane({
       </div>
 
       <div className="fcol-nav">
+        <div className="fcol-nav-hist">
+          <button
+            type="button"
+            className="mini"
+            disabled={!canBack}
+            title="后退 (Alt+← / ⌘[)"
+            onClick={onGoBack}
+          >
+            <ChevronLeft className="ic xs" />
+          </button>
+          <button
+            type="button"
+            className="mini"
+            disabled={!canForward}
+            title="前进 (Alt+→ / ⌘])"
+            onClick={onGoForward}
+          >
+            <ChevronRight className="ic xs" />
+          </button>
+          <button
+            type="button"
+            className="mini"
+            disabled={!canParent}
+            title="返回上级目录 (Backspace / Alt+↑)"
+            onClick={onGoParent}
+          >
+            <ArrowUp className="ic xs" />
+          </button>
+        </div>
+
         {pane.editingPath ? (
           <input
             className="fs-path-in"
@@ -263,17 +402,58 @@ export function FileStudioPane({
 
         <div className="fs-filter">
           <input
+            ref={filterInputRef}
             placeholder="筛选…"
             value={pane.filter}
             onChange={(e) => setPane((p) => ({ ...p, filter: e.target.value }))}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                if (pane.filter) {
+                  setPane((p) => ({ ...p, filter: "" }));
+                } else {
+                  e.currentTarget.blur();
+                }
+              }
+            }}
           />
+          {pane.filter && (
+            <button
+              type="button"
+              className="fs-filter-clr"
+              title="清空筛选"
+              onClick={() => setPane((p) => ({ ...p, filter: "" }))}
+            >
+              <X className="ic xs" />
+            </button>
+          )}
         </div>
 
         <button
-          className="mini"
+          type="button"
+          className={`mini ${pane.inlineCreateKind === "file" ? "is-on" : ""}`}
+          title="新建文件"
+          onClick={() =>
+            setPane((p) => ({
+              ...p,
+              inlineCreateKind: p.inlineCreateKind === "file" ? null : "file",
+              inlineCreateName: "",
+            }))
+          }
+        >
+          <FilePlus className="ic xs" />
+        </button>
+
+        <button
+          type="button"
+          className={`mini ${pane.inlineCreateKind === "folder" ? "is-on" : ""}`}
           title="新建文件夹"
           onClick={() =>
-            setPane((p) => ({ ...p, addingFolder: !p.addingFolder, newFolderName: "" }))
+            setPane((p) => ({
+              ...p,
+              inlineCreateKind: p.inlineCreateKind === "folder" ? null : "folder",
+              inlineCreateName: "",
+            }))
           }
         >
           <FolderPlus className="ic xs" />
@@ -281,6 +461,7 @@ export function FileStudioPane({
 
         {pane.endpointKey !== "local" && (
           <button
+            type="button"
             className="mini"
             title="在下方终端打开此目录（不关闭文件工作台）"
             onClick={() => onOpenTerminalAtDir(pane.endpointKey, pane.path)}
@@ -290,37 +471,125 @@ export function FileStudioPane({
         )}
 
         <button
+          type="button"
           className="mini"
-          title="刷新目录"
-          onClick={() => void onLoadPane(side, pane.endpointKey, pane.path)}
+          title="刷新目录 (⌘/Ctrl+R)"
+          onClick={() => void onLoadPane(side, pane.endpointKey, pane.path, { historyMode: "none" })}
         >
           <RefreshCw className="ic xs" />
         </button>
       </div>
 
-      {pane.addingFolder && (
+      {pane.inlineCreateKind && (
         <div className="fs-inline-add">
+          {pane.inlineCreateKind === "file" ? (
+            <FilePlus className="ic xs muted" />
+          ) : (
+            <FolderPlus className="ic xs muted" />
+          )}
           <input
             autoFocus
-            placeholder="输入新目录名，回车创建…"
-            value={pane.newFolderName}
-            onChange={(e) => setPane((p) => ({ ...p, newFolderName: e.target.value }))}
-            onKeyDown={async (e) => {
-              if (e.key === "Escape") setPane((p) => ({ ...p, addingFolder: false }));
-              if (e.key === "Enter" && pane.newFolderName.trim()) {
-                const full = joinDir(pane.path, pane.newFolderName.trim());
-                setPane((p) => ({ ...p, addingFolder: false, newFolderName: "" }));
-                try {
-                  await api.mkdir(makeEndpoint(pane.endpointKey), full);
-                  await onLoadPane(side, pane.endpointKey, pane.path);
-                } catch (err) {
-                  onToast("新建目录失败", extractErrorMessage(err), "warn");
-                }
+            placeholder={
+              pane.inlineCreateKind === "file"
+                ? "输入新文件名，回车创建（如 run.sh / params.yaml）…"
+                : "输入新目录名，回车创建…"
+            }
+            value={pane.inlineCreateName}
+            onChange={(e) => setPane((p) => ({ ...p, inlineCreateName: e.target.value }))}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setPane((p) => ({ ...p, inlineCreateKind: null, inlineCreateName: "" }));
+              }
+              if (e.key === "Enter" && pane.inlineCreateName.trim()) {
+                e.preventDefault();
+                void submitInlineCreate();
               }
             }}
           />
+          <button
+            type="button"
+            className="btn xs primary"
+            disabled={!pane.inlineCreateName.trim()}
+            onClick={() => void submitInlineCreate()}
+          >
+            创建
+          </button>
+          <button
+            type="button"
+            className="mini"
+            title="取消 (Esc)"
+            onClick={() =>
+              setPane((p) => ({ ...p, inlineCreateKind: null, inlineCreateName: "" }))
+            }
+          >
+            <X className="ic xs" />
+          </button>
         </div>
       )}
+
+      {/* Calm 26px sortable column header with tri-state Select All */}
+      <div className="fs-thead" role="row">
+        <button
+          type="button"
+          className="fs-thead-cb"
+          disabled={visibleEntries.length === 0}
+          title={allVisibleSelected ? "取消全选" : "全选当前目录 (⌘/Ctrl+A)"}
+          onClick={toggleSelectAll}
+        >
+          <span
+            className={`cb ${allVisibleSelected || someVisibleSelected ? "on" : ""}`}
+          >
+            {allVisibleSelected ? (
+              <Check className="ic xs" />
+            ) : someVisibleSelected ? (
+              <Minus className="ic xs" />
+            ) : null}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className={`fs-sort-btn ${sort.field === "name" ? "is-on" : ""}`}
+          onClick={() => onToggleSort("name")}
+        >
+          <span>名称</span>
+          {sort.field === "name" &&
+            (sort.dir === "asc" ? (
+              <ArrowUp className="ic xs fs-sort-ic" />
+            ) : (
+              <ArrowDown className="ic xs fs-sort-ic" />
+            ))}
+        </button>
+
+        <button
+          type="button"
+          className={`fs-sort-btn is-right ${sort.field === "size" ? "is-on" : ""}`}
+          onClick={() => onToggleSort("size")}
+        >
+          {sort.field === "size" &&
+            (sort.dir === "asc" ? (
+              <ArrowUp className="ic xs fs-sort-ic" />
+            ) : (
+              <ArrowDown className="ic xs fs-sort-ic" />
+            ))}
+          <span>大小</span>
+        </button>
+
+        <button
+          type="button"
+          className={`fs-sort-btn is-right ${sort.field === "mtime" ? "is-on" : ""}`}
+          onClick={() => onToggleSort("mtime")}
+        >
+          {sort.field === "mtime" &&
+            (sort.dir === "asc" ? (
+              <ArrowUp className="ic xs fs-sort-ic" />
+            ) : (
+              <ArrowDown className="ic xs fs-sort-ic" />
+            ))}
+          <span>修改时间</span>
+        </button>
+      </div>
 
       <div
         className="flist"
@@ -362,9 +631,12 @@ export function FileStudioPane({
             );
             const isDropFolder = Boolean(
               entry.isDir &&
-                dragUi?.active &&
-                dragUi.targetSide === side &&
-                dragUi.targetDir === entry.path,
+                ((dragUi?.active &&
+                  dragUi.targetSide === side &&
+                  dragUi.targetDir === entry.path) ||
+                  (osDropUi &&
+                    osDropUi.targetSide === side &&
+                    osDropUi.targetDir === entry.path)),
             );
             const rowIcon = entry.isDir ? (
               <Folder className="ic xs muted" />
@@ -466,6 +738,20 @@ export function FileStudioPane({
           })
         )}
       </div>
+
+      {isOsDropTargetSide && osDropUi && (
+        <div className="fs-os-drop-banner" aria-live="polite">
+          <Upload className="ic xs" />
+          <span>
+            松开{pane.endpointKey === "local" ? "复制到" : "上传到"}
+            <b>
+              {endpointLabel(pane.endpointKey)}
+              {osDropUi.targetDirName ? ` / ${osDropUi.targetDirName}` : ` · ${pane.path}`}
+            </b>
+            {osDropUi.fileCount > 0 ? `（${osDropUi.fileCount} 项）` : ""}
+          </span>
+        </div>
+      )}
 
       {/* Calm fixed-height status bar (zero layout jump on single select; inline batch actions only on multi-select) */}
       <div className="fs-status">

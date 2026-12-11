@@ -2,6 +2,8 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
   Archive,
+  ArrowUpDown,
+  Check,
   ChevronDown,
   ChevronRight,
   Download,
@@ -32,9 +34,11 @@ import {
   parentOfPath,
   parseDateDirName,
   sortExplorerEntries,
+  type ExplorerSortMode,
 } from "../../core/fileKind";
 import { api, extractErrorMessage, isTauriRuntime } from "../../core/ipc";
 import { startLogPointerDrag } from "../../core/logDrag";
+import { Popover } from "../../core/Popover";
 import { describeRuntime, formatBytes } from "../../core/runtimeHelpers";
 import { todayIso } from "../../store/types";
 import { makeLogKey, useWorkbenchStore } from "../../store/useWorkbenchStore";
@@ -68,6 +72,10 @@ export const FileExplorer = memo(function FileExplorer() {
   const toast = useWorkbenchStore((s) => s.toast);
 
   const [rootMenuOpen, setRootMenuOpen] = useState(false);
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
+  const [sortMode, setSortMode] = useState<ExplorerSortMode>(() =>
+    clientStorage.getExplorerSort(),
+  );
   const [editingPath, setEditingPath] = useState(false);
   const [pathDraft, setPathDraft] = useState("");
   const [filterOpen, setFilterOpen] = useState(false);
@@ -77,6 +85,7 @@ export const FileExplorer = memo(function FileExplorer() {
     activeDeviceId ? clientStorage.getExplorerShortcutOrder(activeDeviceId) : [],
   );
   const rootBtnRef = useRef<HTMLButtonElement>(null);
+  const sortBtnRef = useRef<HTMLButtonElement>(null);
   const suppressClickRef = useRef(false);
 
   const currentPath = device
@@ -99,8 +108,8 @@ export const FileExplorer = memo(function FileExplorer() {
   );
 
   const sortedEntries = useMemo(
-    () => sortExplorerEntries(ws?.explorerEntries ?? []),
-    [ws?.explorerEntries],
+    () => sortExplorerEntries(ws?.explorerEntries ?? [], sortMode),
+    [ws?.explorerEntries, sortMode],
   );
 
   const filteredEntries = useMemo(() => {
@@ -287,6 +296,23 @@ export const FileExplorer = memo(function FileExplorer() {
 
           <div className="ex-nav-ops">
             <button
+              ref={sortBtnRef}
+              type="button"
+              className={`ex-op-btn ${sortMenuOpen || sortMode !== "smart" ? "is-on" : ""}`}
+              title={
+                sortMode === "smart"
+                  ? "排序方式：智能默认"
+                  : sortMode === "name-asc"
+                    ? "排序方式：按名称 A→Z"
+                    : sortMode === "mtime-desc"
+                      ? "排序方式：按最新修改"
+                      : "排序方式：按文件大小"
+              }
+              onClick={() => setSortMenuOpen((v) => !v)}
+            >
+              <ArrowUpDown className="ic xs" />
+            </button>
+            <button
               type="button"
               className={`ex-op-btn ${filterOpen || fileFilter ? "is-on" : ""}`}
               title="筛选当前目录文件"
@@ -309,6 +335,37 @@ export const FileExplorer = memo(function FileExplorer() {
               <RefreshCw className="ic xs" />
             </button>
           </div>
+
+          <Popover
+            open={sortMenuOpen}
+            anchorRef={sortBtnRef}
+            onClose={() => setSortMenuOpen(false)}
+            align="right"
+            width={164}
+          >
+            {(
+              [
+                { id: "smart", label: "智能默认（日志优先）" },
+                { id: "name-asc", label: "按名称 A → Z" },
+                { id: "mtime-desc", label: "按最新修改" },
+                { id: "size-desc", label: "按文件大小" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={`pop-item ${sortMode === opt.id ? "is-on" : ""}`}
+                onClick={() => {
+                  setSortMode(opt.id);
+                  clientStorage.setExplorerSort(opt.id);
+                  setSortMenuOpen(false);
+                }}
+              >
+                <span style={{ flex: 1 }}>{opt.label}</span>
+                {sortMode === opt.id && <Check className="ic xs" />}
+              </button>
+            ))}
+          </Popover>
 
           <ExplorerShortcutMenu
             open={rootMenuOpen}
