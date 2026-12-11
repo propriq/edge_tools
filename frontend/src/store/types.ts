@@ -197,6 +197,8 @@ export interface AppUpdateState {
   readyToRestart: boolean;
   downloadedPath: string | null;
   sha256Verified: boolean;
+  promptOpen: boolean;
+  dismissedVersion: string | null;
   result: import("../core/types").UpdateCheckResult | null;
   progress: import("../core/types").UpdateProgressEvent | null;
   error: string | null;
@@ -208,6 +210,8 @@ export const DEFAULT_UPDATE_STATE: AppUpdateState = {
   readyToRestart: false,
   downloadedPath: null,
   sha256Verified: false,
+  promptOpen: false,
+  dismissedVersion: null,
   result: null,
   progress: null,
   error: null,
@@ -521,6 +525,9 @@ export interface UiSlice {
   openDownloadedUpdate: (revealFolder?: boolean) => Promise<void>;
   restartToApplyUpdate: () => Promise<void>;
   handleUpdateProgress: (ev: import("../core/types").UpdateProgressEvent) => void;
+  openUpdatePrompt: () => void;
+  closeUpdatePrompt: () => void;
+  skipUpdateVersion: (version: string) => void;
 }
 
 export interface WorkbenchState

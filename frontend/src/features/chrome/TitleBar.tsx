@@ -1,9 +1,12 @@
 import { memo } from "react";
 import {
+  ArrowUpCircle,
+  Download,
   Folder,
   Globe,
   PanelLeft,
   Radio,
+  RotateCw,
   Settings,
   Terminal,
 } from "lucide-react";
@@ -48,10 +51,20 @@ export const TitleBar = memo(function TitleBar() {
   const setSettingsOpen = useWorkbenchStore((s) => s.setSettingsOpen);
   const updateHasNew = useWorkbenchStore((s) => Boolean(s.updateState.result?.hasUpdate));
   const updateLatestVer = useWorkbenchStore((s) => s.updateState.result?.latestVersion ?? "");
+  const updateDownloading = useWorkbenchStore((s) => s.updateState.downloading);
+  const updatePercent = useWorkbenchStore((s) => s.updateState.progress?.percent ?? null);
+  const updatePhase = useWorkbenchStore((s) => s.updateState.progress?.phase ?? "");
   const updateReadyToRestart = useWorkbenchStore((s) => s.updateState.readyToRestart);
+  const updateDownloaded = useWorkbenchStore((s) => Boolean(s.updateState.downloadedPath));
+  const updatePromptOpen = useWorkbenchStore((s) => s.updateState.promptOpen);
+  const openUpdatePrompt = useWorkbenchStore((s) => s.openUpdatePrompt);
+  const closeUpdatePrompt = useWorkbenchStore((s) => s.closeUpdatePrompt);
   const setBrowserPopoverOpen = useWorkbenchStore((s) => s.setBrowserPopoverOpen);
   const setDeviceModal = useWorkbenchStore((s) => s.setDeviceModal);
   const toast = useWorkbenchStore((s) => s.toast);
+
+  const showUpdatePill =
+    updateHasNew || updateDownloading || updateReadyToRestart || updateDownloaded;
 
   const activeHue = getDeviceHue(activeDeviceId);
 
@@ -228,27 +241,67 @@ export const TitleBar = memo(function TitleBar() {
 
         <span className="tb-sep" />
 
+        {showUpdatePill && (
+          <button
+            type="button"
+            className={`tb-upd-pill ${
+              updateReadyToRestart || updateDownloaded
+                ? "is-ready"
+                : updateDownloading
+                  ? "is-busy"
+                  : ""
+            } ${updatePromptOpen ? "is-open" : ""}`}
+            onClick={() => (updatePromptOpen ? closeUpdatePrompt() : openUpdatePrompt())}
+            title={
+              updateReadyToRestart
+                ? `新版本 v${updateLatestVer} 已就绪 · 点击查看并重启生效`
+                : updateDownloading
+                  ? `正在更新至 v${updateLatestVer} · 点击查看进度`
+                  : updateDownloaded
+                    ? `新版本 v${updateLatestVer} 安装包已下载 · 点击打开安装`
+                    : `发现新版本 v${updateLatestVer} · 点击查看更新内容`
+            }
+            aria-pressed={updatePromptOpen}
+          >
+            {updateDownloading && (
+              <span
+                className="tb-upd-bar"
+                style={{
+                  width: `${Math.max(10, Math.min(100, updatePercent ?? 18))}%`,
+                }}
+                aria-hidden="true"
+              />
+            )}
+            {updateReadyToRestart ? (
+              <RotateCw className="ic xs" />
+            ) : updateDownloading ? (
+              <Download className="ic xs" />
+            ) : (
+              <ArrowUpCircle className="ic xs" />
+            )}
+            <span>
+              {updateReadyToRestart
+                ? "重启更新"
+                : updateDownloading
+                  ? updatePhase === "installing"
+                    ? "安装中…"
+                    : updatePercent !== null
+                      ? `更新 ${Math.round(updatePercent)}%`
+                      : "下载中…"
+                  : updateDownloaded
+                    ? `安装 v${updateLatestVer}`
+                    : `更新 v${updateLatestVer}`}
+            </span>
+          </button>
+        )}
+
         <button
           type="button"
           className="tb-tool"
-          onClick={() =>
-            setSettingsOpen(true, updateReadyToRestart ? "about" : undefined)
-          }
-          title={
-            updateReadyToRestart
-              ? "新版本已就绪 · 点击前往重启生效"
-              : updateHasNew
-                ? `设置 (⌘,) · 发现新版本 v${updateLatestVer}`
-                : "设置 (⌘,)"
-          }
+          onClick={() => setSettingsOpen(true)}
+          title="设置 (⌘,)"
         >
           <Settings className="ic sm" />
-          {(updateHasNew || updateReadyToRestart) && (
-            <span
-              className={`tb-update-dot ${updateReadyToRestart ? "is-ready" : ""}`}
-              aria-hidden="true"
-            />
-          )}
         </button>
       </div>
     </header>

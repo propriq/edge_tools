@@ -361,8 +361,8 @@ export function AboutUpdateSection() {
 
         <div className="set-row">
           <div className="set-row-info">
-            <b>启动时静默检查更新</b>
-            <small>启动后在后台检查一次，仅在右上角设置图标显示微弱提示点，绝不弹窗打扰</small>
+            <b>自动检查更新</b>
+            <small>启动后与后台定时静默检查，发现新版本时在顶栏与右下角展示非阻塞更新提示</small>
           </div>
           <button
             type="button"

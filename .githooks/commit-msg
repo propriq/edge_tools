@@ -1,0 +1,63 @@
+#!/usr/bin/env sh
+# Edge Tools 提交信息校验钩子：
+# 1. 要求采用 Conventional Commits 前缀，例如 feat(updater): ... / fix(logs): ...
+# 2. 要求提交主题描述必须使用中文（Release 更新日志由 git commit 主题自动生成，确保用户可读）
+
+COMMIT_MSG_FILE="$1"
+if [ -z "$COMMIT_MSG_FILE" ] || [ ! -f "$COMMIT_MSG_FILE" ]; then
+  exit 0
+fi
+
+# 读取首行非注释、非空提交主题
+SUBJECT="$(awk '!/^#/ && NF { print; exit }' "$COMMIT_MSG_FILE")"
+if [ -z "$SUBJECT" ]; then
+  exit 0
+fi
+
+# 放行 Git 自动生成的合并/回滚/autosquash 提交
+case "$SUBJECT" in
+  Merge\ *|Revert\ *|fixup!\ *|squash!\ *|amend!\ *)
+    exit 0
+    ;;
+esac
+
+if command -v perl >/dev/null 2>&1; then
+  SUBJECT="$SUBJECT" perl -Mutf8 -MEncode=decode -e '
+    binmode STDERR, ":encoding(UTF-8)";
+    my $s = decode("UTF-8", $ENV{SUBJECT} // "");
+    if ($s !~ /^(feat|fix|refactor|docs|chore|ci|perf|test|style|build)(?:\([a-zA-Z0-9_.,\/-]+\))?!?:\s*(.+)$/) {
+      print STDERR "\n[commit-msg 拦截] 提交主题不符合 Conventional Commits 规范。\n";
+      print STDERR "  当前提交: $s\n";
+      print STDERR "  正确示例: feat(updater): 顶栏新增更新提示胶囊与右下角浮卡\n";
+      print STDERR "            fix(logs): 修复虚拟列表向上滚动偶发白屏\n\n";
+      exit 1;
+    }
+    my $desc = $2;
+    if ($desc !~ /\p{Han}/) {
+      print STDERR "\n[commit-msg 拦截] 提交描述必须使用中文（更新日志由提交主题自动生成）。\n";
+      print STDERR "  当前提交: $s\n";
+      print STDERR "  正确示例: feat(updater): 顶栏新增更新提示胶囊与右下角浮卡\n";
+      print STDERR "            fix(updater): 修复 macOS 应用内更新后重启界面异常\n\n";
+      exit 1;
+    }
+    exit 0;
+  '
+  exit $?
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+  SUBJECT="$SUBJECT" python3 - <<'PY'
+import os, re, sys
+s = os.environ.get("SUBJECT", "")
+m = re.match(r"^(feat|fix|refactor|docs|chore|ci|perf|test|style|build)(?:\([a-zA-Z0-9_.,/-]+\))?!?:\s*(.+)$", s)
+if not m:
+    sys.stderr.write(f"\n[commit-msg 拦截] 提交主题不符合 Conventional Commits 规范。\n  当前提交: {s}\n  示例: feat(updater): 顶栏新增更新提示\n\n")
+    sys.exit(1)
+if not re.search(r"[\u4e00-\u9fff]", m.group(2)):
+    sys.stderr.write(f"\n[commit-msg 拦截] 提交描述必须使用中文（更新日志由提交主题自动生成）。\n  当前提交: {s}\n  示例: fix(updater): 修复 macOS 自更新重启异常\n\n")
+    sys.exit(1)
+PY
+  exit $?
+fi
+
+exit 0

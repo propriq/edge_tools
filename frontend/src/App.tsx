@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { TitleBar } from "./features/chrome/TitleBar";
 import { ToastStack } from "./features/chrome/ToastStack";
+import { UpdateBanner } from "./features/chrome/UpdateBanner";
 import { FileExplorer } from "./features/explorer/FileExplorer";
 import { LogCanvas } from "./features/logs/LogCanvas";
 import { TerminalDrawer } from "./features/terminal/TerminalDrawer";
@@ -431,7 +432,10 @@ export function App() {
         {(everMounted.deviceModal || deviceModalOpen) && <DeviceModal />}
         {(everMounted.browser || browserPopoverOpen) && <BrowserPopover />}
       </Suspense>
-      <ToastStack />
+      <div className="corner-stack">
+        <ToastStack />
+        <UpdateBanner />
+      </div>
     </div>
   );
 }

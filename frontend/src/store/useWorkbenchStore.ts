@@ -59,6 +59,7 @@ export const useWorkbenchStore = create<WorkbenchState>()((...a) => {
       const pendingChunks = new Map<string, LogChunkEvent>();
       const CHUNK_COALESCE_MS = 50;
       let chunkFlushTimer: number | null = null;
+      let bootUpdateTimer: number | null = null;
       let lastChunkFlushAt = 0;
       const flushPendingChunks = () => {
         chunkFlushTimer = null;
@@ -249,9 +250,10 @@ export const useWorkbenchStore = create<WorkbenchState>()((...a) => {
           await get().selectDevice(firstDev.id, { fromBoot: true });
         }
 
-        // Silent non-intrusive startup update check (shows subtle dot on Settings icon only)
+        // Non-intrusive startup update check (surfaces topbar pill + dismissible card on new version)
         if (boot.preferences.updateAutoCheck !== false) {
-          window.setTimeout(() => {
+          bootUpdateTimer = window.setTimeout(() => {
+            bootUpdateTimer = null;
             void get().checkForUpdates({ silent: true });
           }, 4000);
         }
@@ -266,8 +268,20 @@ export const useWorkbenchStore = create<WorkbenchState>()((...a) => {
         get().evictInactiveLogBuffers();
       }, 120_000);
 
+      // Periodic background update check every 4 hours while auto-check is enabled
+      const periodicUpdateTimer = window.setInterval(() => {
+        if (get().prefs.updateAutoCheck !== false) {
+          void get().checkForUpdates({ silent: true });
+        }
+      }, 4 * 60 * 60 * 1000);
+
       return () => {
         window.clearInterval(sweepTimer);
+        window.clearInterval(periodicUpdateTimer);
+        if (bootUpdateTimer !== null) {
+          window.clearTimeout(bootUpdateTimer);
+          bootUpdateTimer = null;
+        }
         if (chunkFlushTimer !== null) {
           window.clearTimeout(chunkFlushTimer);
           chunkFlushTimer = null;

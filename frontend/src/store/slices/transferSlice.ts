@@ -38,9 +38,18 @@ export const createTransferSlice: WorkbenchSliceCreator<TransferSlice> = (set) =
   },
 
   setFileStudioOpen: (open) =>
-    set((s) => ({
-      fileStudioOpen: open,
-      fleetHubOpen: open ? false : s.fleetHubOpen,
-    })),
+    set((s) => {
+      if (!open) return { fileStudioOpen: false };
+      const devId = s.activeDeviceId;
+      const tw = devId ? s.termWorkspaces[devId] : undefined;
+      return {
+        fileStudioOpen: true,
+        fleetHubOpen: false,
+        termWorkspaces:
+          devId && tw?.max
+            ? { ...s.termWorkspaces, [devId]: { ...tw, max: false } }
+            : s.termWorkspaces,
+      };
+    }),
   setEditorTarget: (target) => set({ editorTarget: target }),
 });

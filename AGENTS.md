@@ -118,8 +118,10 @@ Edge Tools 定位为面向一线调试工程师的高质感、易拓展桌面工
 - **SQLite 存储**：`desktop/src-tauri/src/storage/db.rs` 仅保留连接与初始化，新表 CRUD 建独立仓库文件 `storage/<domain>_repo.rs`（同模块 `impl Storage`）。
 - **传输引擎与组件**：`files/transfer/` 已按模型、队列调度、下载/上传/中转执行器、tar 编解码与测试拆分为独立子模块；单个 UI 组件目标控制在 350 行以内，超过 500 行应拆分视图、弹窗与纯函数 helper，并将纯逻辑写入 `frontend/src/core/__tests__/<domain>.test.ts`。
 
-### 5.2 分支命名与提交前必检清单
+### 5.2 分支命名、中文提交规范与提交前必检清单
 - 分支：`feat/<name>`、`fix/<name>`、`refactor/<name>`、`docs/<name>`，保持「一小分支、一件事、可独立测试与回滚」。
+- **中文提交信息规范（硬约束）**：发版更新日志（Release Notes）由 `git log` 提交主题自动生成并直接展示在应用内更新弹窗中，因此所有 commit 主题必须采用 **Conventional Commits 英文前缀 + 清晰直观的中文描述**（如 `feat(updater): 顶栏新增更新胶囊与右下角更新提示`、`fix(logs): 修复虚拟列表向上滚动偶发白屏`、`chore(release): 发布 v0.2.3`）。
+  - 仓库已提供 [`.githooks/commit-msg`](.githooks/commit-msg) 自动拦截纯英文提交，首次克隆后启用：`git config core.hooksPath .githooks`。
 - **提交前必须全部通过**：
   ```bash
   cargo test --manifest-path desktop/src-tauri/Cargo.toml

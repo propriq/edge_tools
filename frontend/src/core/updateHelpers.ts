@@ -78,3 +78,40 @@ export function buildDiagnosticsSummary(info: {
     `Renderer: ${info.renderMode || "Native WebView"}`,
   ].join("\n");
 }
+
+/**
+ * Extract up to `maxLines` concise, human-readable changelog lines from Release notes
+ * for the floating update prompt card.
+ */
+export function extractReleaseSummaryLines(notes: string, maxLines = 4): string[] {
+  if (!notes || maxLines <= 0) return [];
+  const out: string[] = [];
+  for (const rawLine of notes.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (/^#{1,6}\s/.test(trimmed)) continue;
+    if (/^\*\*Full Changelog\*\*/i.test(trimmed)) continue;
+    if (/^[-*_]{3,}$/.test(trimmed)) continue;
+
+    const cleaned = trimmed
+      .replace(/^[-*•]\s+/, "")
+      .replace(/\s*\(`?[0-9a-f]{7,40}`?\)\s*$/i, "")
+      .trim();
+    if (!cleaned) continue;
+    out.push(cleaned);
+    if (out.length >= maxLines) break;
+  }
+  return out;
+}
+
+export function shouldAutoOpenUpdatePrompt(params: {
+  hasUpdate: boolean;
+  latestVersion: string;
+  dismissedVersion: string | null;
+  settingsAboutOpen: boolean;
+}): boolean {
+  if (!params.hasUpdate || params.settingsAboutOpen) return false;
+  const latest = params.latestVersion.trim();
+  if (!latest) return false;
+  return params.dismissedVersion !== latest;
+}

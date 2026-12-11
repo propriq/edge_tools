@@ -221,7 +221,8 @@
 :root[data-render-mode="sw"] .fleet-hub,
 :root[data-render-mode="sw"] .sheet,
 :root[data-render-mode="sw"] .ed-backdrop,
-:root[data-render-mode="sw"] .ed-drawer {
+:root[data-render-mode="sw"] .ed-drawer,
+:root[data-render-mode="sw"] .upd-card {
   transition: none;
   animation: none;
 }
@@ -231,7 +232,8 @@
 :root[data-render-mode="sw"] .fleet-hub.is-mounting,
 :root[data-render-mode="sw"] .sheet.is-mounting,
 :root[data-render-mode="sw"] .ed-backdrop.is-mounting,
-:root[data-render-mode="sw"] .ed-backdrop.is-mounting .ed-drawer {
+:root[data-render-mode="sw"] .ed-backdrop.is-mounting .ed-drawer,
+:root[data-render-mode="sw"] .upd-card.is-mounting {
   opacity: 1;
   transform: none;
 }

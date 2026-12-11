@@ -21,6 +21,7 @@ export const CLIENT_STORAGE_KEYS = {
   explorerShortcutOrder: "et-explorer-shortcut-order-v1",
   mqttDeviceUi: "et-mqtt-device-ui-v1",
   mqttGlobalUi: "et-mqtt-global-ui-v1",
+  dismissedUpdateVersion: "et-dismissed-update-version-v1",
 } as const;
 
 export type DockDensity = "compact" | "default" | "spacious";
@@ -185,6 +186,14 @@ function writeRaw(key: string, value: string): void {
     getStorage()?.setItem(key, value);
   } catch {
     // ignore storage quota or privacy-mode errors
+  }
+}
+
+function removeRaw(key: string): void {
+  try {
+    getStorage()?.removeItem(key);
+  } catch {
+    // ignore storage access errors
   }
 }
 
@@ -658,6 +667,20 @@ export function purgeDeviceClientStorage(deviceId: string): void {
   }
 }
 
+export function getDismissedUpdateVersion(): string | null {
+  const raw = readRaw(CLIENT_STORAGE_KEYS.dismissedUpdateVersion)?.trim();
+  return raw ? raw : null;
+}
+
+export function setDismissedUpdateVersion(version: string | null): void {
+  const cleaned = version?.trim();
+  if (!cleaned) {
+    removeRaw(CLIENT_STORAGE_KEYS.dismissedUpdateVersion);
+    return;
+  }
+  writeRaw(CLIENT_STORAGE_KEYS.dismissedUpdateVersion, cleaned);
+}
+
 export const clientStorage = {
   keys: CLIENT_STORAGE_KEYS,
   getRecentDevices,
@@ -705,5 +728,7 @@ export const clientStorage = {
   setMqttDeviceUiMap,
   getMqttGlobalUi,
   setMqttGlobalUi,
+  getDismissedUpdateVersion,
+  setDismissedUpdateVersion,
   purgeDeviceClientStorage,
 };

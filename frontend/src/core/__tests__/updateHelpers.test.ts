@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   buildDebInstallCommand,
   buildDiagnosticsSummary,
+  extractReleaseSummaryLines,
   formatInstallActionLabel,
   formatPackageFormatLabel,
   formatUpdateBytes,
   formatUpdateSourceLabel,
+  shouldAutoOpenUpdatePrompt,
 } from "../updateHelpers";
 
 describe("Update Helpers", () => {
@@ -51,5 +53,69 @@ describe("Update Helpers", () => {
     expect(out).toContain("Edge Tools v0.2.1 (21ca674)");
     expect(out).toContain("Platform: linux/x86_64 (Linux DEB)");
     expect(out).toContain("Renderer: GPU 原生 DMA-BUF 加速");
+  });
+
+  it("extracts concise release summary lines without headings, commit hashes, or changelog footer", () => {
+    const notes = [
+      "## 更新内容",
+      "",
+      "- feat(updater): 顶栏新增更新胶囊与右下角浮卡 (`a1b2c3d`)",
+      "- fix(updater): 修复 macOS 应用内更新后重启界面异常 (`deadbeef`)",
+      "- fix(logs): 修复虚拟列表向上滚动偶发白屏 (`1234567`)",
+      "- refactor(files): 优化文件排序性能 (`89abcde`)",
+      "- docs: 补充中文提交规范 (`fedcba9`)",
+      "",
+      "**Full Changelog**: https://github.com/propriq/edge_tools/compare/v0.2.2...v0.2.3",
+    ].join("\n");
+
+    expect(extractReleaseSummaryLines(notes, 3)).toEqual([
+      "feat(updater): 顶栏新增更新胶囊与右下角浮卡",
+      "fix(updater): 修复 macOS 应用内更新后重启界面异常",
+      "fix(logs): 修复虚拟列表向上滚动偶发白屏",
+    ]);
+    expect(extractReleaseSummaryLines("", 4)).toEqual([]);
+  });
+
+  it("decides accurately when to auto-open the floating update prompt", () => {
+    expect(
+      shouldAutoOpenUpdatePrompt({
+        hasUpdate: true,
+        latestVersion: "0.2.3",
+        dismissedVersion: null,
+        settingsAboutOpen: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldAutoOpenUpdatePrompt({
+        hasUpdate: true,
+        latestVersion: "0.2.3",
+        dismissedVersion: "0.2.3",
+        settingsAboutOpen: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAutoOpenUpdatePrompt({
+        hasUpdate: true,
+        latestVersion: "0.2.4",
+        dismissedVersion: "0.2.3",
+        settingsAboutOpen: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldAutoOpenUpdatePrompt({
+        hasUpdate: true,
+        latestVersion: "0.2.3",
+        dismissedVersion: null,
+        settingsAboutOpen: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAutoOpenUpdatePrompt({
+        hasUpdate: false,
+        latestVersion: "0.2.2",
+        dismissedVersion: null,
+        settingsAboutOpen: false,
+      }),
+    ).toBe(false);
   });
 });

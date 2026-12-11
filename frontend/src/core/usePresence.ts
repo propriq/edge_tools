@@ -34,15 +34,24 @@ export function usePresence(open: boolean, exitMs = 160): PresenceState {
 
     if (open) {
       setPhase((prev) => (prev === "enter" ? "enter" : "mounting"));
+      let entered = false;
       let raf2 = 0;
+      const enterNow = () => {
+        if (entered) return;
+        entered = true;
+        setPhase("enter");
+      };
       const raf1 = window.requestAnimationFrame(() => {
-        raf2 = window.requestAnimationFrame(() => {
-          setPhase("enter");
-        });
+        raf2 = window.requestAnimationFrame(enterNow);
       });
+      // Safety net: if the WebView throttles or stalls rAF (e.g., transient compositor/occlusion hiccup),
+      // never leave modals, popovers, or sheets stuck invisible in `.is-mounting`.
+      const fallbackTimer = window.setTimeout(enterNow, 80);
       return () => {
+        entered = true;
         window.cancelAnimationFrame(raf1);
         if (raf2) window.cancelAnimationFrame(raf2);
+        window.clearTimeout(fallbackTimer);
       };
     }
 

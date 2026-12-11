@@ -561,13 +561,274 @@ body.is-dragging-dv .dpill:hover .dpill-flip-alt {
   border-radius: 999px; background: hsl(var(--dev-h, 212) 78% 48%); color: #fff;
   font-size: 9px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center;
 }
-.tb-update-dot {
-  position: absolute; top: 5px; right: 5px; z-index: 2; width: 6px; height: 6px;
-  border-radius: 50%; background: var(--accent);
-  box-shadow: 0 0 0 1.5px var(--bg-panel); pointer-events: none;
+.tb-upd-pill {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  margin-right: 2px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line-strong));
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-panel));
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 150ms var(--ease-out), border-color 150ms var(--ease-out),
+    transform 120ms var(--ease-out), box-shadow 150ms var(--ease-out);
 }
-.tb-update-dot.is-ready { background: var(--ok); }
+.tb-upd-pill:hover {
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-panel));
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--line-strong));
+}
+.tb-upd-pill:active {
+  transform: scale(0.98);
+}
+.tb-upd-pill.is-open {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.tb-upd-pill.is-ready {
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--line-strong));
+  background: color-mix(in srgb, var(--ok) 12%, var(--bg-panel));
+  color: var(--ok);
+}
+.tb-upd-pill.is-ready:hover {
+  background: color-mix(in srgb, var(--ok) 18%, var(--bg-panel));
+  border-color: color-mix(in srgb, var(--ok) 56%, var(--line-strong));
+}
+.tb-upd-pill.is-ready.is-open {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 22%, transparent);
+}
+.tb-upd-bar {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--accent);
+  transition: width 220ms var(--ease-out);
+  pointer-events: none;
+}
 .tb-sep { width: 1px; height: 16px; background: var(--line-strong); margin: 0 3px; flex-shrink: 0; }
+
+/* ---------- Non-blocking Bottom-Right Update Card (T3-style) ---------- */
+.corner-stack {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+  pointer-events: none;
+}
+.corner-stack .toasts {
+  position: static;
+  right: auto;
+  bottom: auto;
+}
+.upd-card {
+  width: 356px;
+  max-width: calc(100vw - 32px);
+  padding: 13px 14px 12px;
+  border-radius: 13px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-3);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  pointer-events: auto;
+  opacity: 0;
+  transform: translateY(10px) scale(0.985);
+  transition: opacity 180ms var(--ease-out), transform 200ms var(--ease-out);
+}
+.upd-card.is-mounting {
+  opacity: 0;
+  transform: translateY(10px) scale(0.985);
+  pointer-events: none;
+}
+.upd-card.is-enter {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+.upd-card.is-exit {
+  opacity: 0;
+  transform: translateY(8px) scale(0.985);
+  transition-duration: 150ms;
+  pointer-events: none;
+}
+.upd-card.is-ready {
+  border-color: color-mix(in srgb, var(--ok) 36%, var(--line-strong));
+}
+.upd-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.upd-card-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.upd-ic-accent {
+  color: var(--accent);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.upd-ic-ok {
+  color: var(--ok);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.upd-card-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.upd-card-heading b {
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--fg);
+  line-height: 1.25;
+}
+.upd-card-meta {
+  font-size: 11px;
+  color: var(--fg-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.upd-card-close {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--fg-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease;
+}
+.upd-card-close:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.upd-card-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg-2);
+}
+.upd-card-notes {
+  margin: 0;
+  padding: 8px 10px 8px 22px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg-panel) 78%, transparent);
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--fg-1);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.upd-card-notes li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.upd-card-prog {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.upd-card-prog-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--fg-2);
+}
+.upd-card-prog-num {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-1);
+  flex-shrink: 0;
+}
+.upd-card-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+  overflow: hidden;
+}
+.upd-card-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 180ms var(--ease-out);
+}
+.upd-card-err {
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--err) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--err) 30%, transparent);
+  color: var(--err);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.upd-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+.upd-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.upd-card-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.upd-card-skip {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  font-size: 11px;
+  color: var(--fg-3);
+  cursor: pointer;
+  border-radius: 5px;
+  transition: color 120ms ease, background 120ms ease;
+}
+.upd-card-skip:hover {
+  color: var(--fg-1);
+  background: var(--bg-hover);
+}
+.upd-card-sign {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ok);
+  opacity: 0.85;
+}
 
 /* ---------- Purified Single-Diagram Connection & Board Topology Popover (516px) ---------- */
 .topo-card { display: flex; flex-direction: column; gap: 9px; padding: 4px; }

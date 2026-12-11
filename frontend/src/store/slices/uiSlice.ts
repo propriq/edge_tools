@@ -1,6 +1,7 @@
 import { clientStorage } from "../../core/clientStorage";
 import { api, extractErrorMessage, isTauriRuntime } from "../../core/ipc";
 import { applyLogFontWeight, applyMonoFont, applyWindowAppearance } from "../../core/themes";
+import { shouldAutoOpenUpdatePrompt } from "../../core/updateHelpers";
 import { applyDockDensityToRoot } from "../../features/chrome/dockTelemetry";
 import {
   DEFAULT_LAYOUT,
@@ -23,7 +24,10 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
   dataDir: "",
   logDir: "",
   renderMode: "",
-  updateState: DEFAULT_UPDATE_STATE,
+  updateState: {
+    ...DEFAULT_UPDATE_STATE,
+    dismissedVersion: clientStorage.getDismissedUpdateVersion(),
+  },
 
   bookmarks: [],
   webShortcuts: [],
@@ -232,7 +236,17 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
     }),
   setLayout: (patch) => set((s) => ({ layout: { ...s.layout, ...patch } })),
   setSettingsOpen: (open, tab) =>
-    set((s) => ({ settingsOpen: open, settingsTab: tab ?? s.settingsTab })),
+    set((s) => {
+      const nextTab = tab ?? s.settingsTab;
+      const openingAbout = open && nextTab === "about";
+      return {
+        settingsOpen: open,
+        settingsTab: nextTab,
+        updateState: openingAbout
+          ? { ...s.updateState, promptOpen: false }
+          : s.updateState,
+      };
+    }),
   setDeviceModal: (modal) => set({ deviceModal: modal }),
   setBrowserPopoverOpen: (open) => set({ browserPopoverOpen: open }),
   setBrowserTunnelCount: (count) => set({ browserTunnelCount: count }),
@@ -252,15 +266,32 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
     }));
     try {
       const res = await api.checkForUpdates(opts?.source, opts?.customUrl);
-      set((s) => ({
-        updateState: {
-          ...s.updateState,
-          checking: false,
-          result: res,
-          error: null,
-          readyToRestart: res.hasUpdate ? s.updateState.readyToRestart : false,
-        },
-      }));
+      set((s) => {
+        const isNewDiscovery =
+          !s.updateState.result?.hasUpdate ||
+          s.updateState.result.latestVersion !== res.latestVersion;
+        const shouldOpenPrompt =
+          res.hasUpdate &&
+          isNewDiscovery &&
+          shouldAutoOpenUpdatePrompt({
+            hasUpdate: res.hasUpdate,
+            latestVersion: res.latestVersion,
+            dismissedVersion: s.updateState.dismissedVersion,
+            settingsAboutOpen: s.settingsOpen && s.settingsTab === "about",
+          });
+        return {
+          updateState: {
+            ...s.updateState,
+            checking: false,
+            result: res,
+            error: null,
+            readyToRestart: res.hasUpdate ? s.updateState.readyToRestart : false,
+            promptOpen: res.hasUpdate
+              ? s.updateState.promptOpen || shouldOpenPrompt
+              : false,
+          },
+        };
+      });
       return res;
     } catch (err) {
       const msg = extractErrorMessage(err);
@@ -297,17 +328,25 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
     }));
     try {
       const done = await api.downloadAndInstallUpdate();
-      set((s) => ({
-        updateState: {
-          ...s.updateState,
-          downloading: false,
-          progress: done,
-          readyToRestart: done.phase === "readyToRestart" || s.updateState.readyToRestart,
-          downloadedPath: done.filePath ?? s.updateState.downloadedPath,
-          sha256Verified: done.sha256Verified,
-          error: null,
-        },
-      }));
+      set((s) => {
+        const ready = done.phase === "readyToRestart" || s.updateState.readyToRestart;
+        const settingsAboutOpen = s.settingsOpen && s.settingsTab === "about";
+        return {
+          updateState: {
+            ...s.updateState,
+            downloading: false,
+            progress: done,
+            readyToRestart: ready,
+            downloadedPath: done.filePath ?? s.updateState.downloadedPath,
+            sha256Verified: done.sha256Verified,
+            promptOpen:
+              (ready || done.phase === "downloaded") && !settingsAboutOpen
+                ? true
+                : s.updateState.promptOpen,
+            error: null,
+          },
+        };
+      });
       if (done.phase === "readyToRestart") {
         get().toast("更新已就绪", "点击重启应用即可切换到新版本", "ok");
       } else if (done.phase === "downloaded") {
@@ -358,16 +397,53 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
   },
 
   handleUpdateProgress: (ev) => {
+    set((s) => {
+      const ready = ev.phase === "readyToRestart" ? true : s.updateState.readyToRestart;
+      const settingsAboutOpen = s.settingsOpen && s.settingsTab === "about";
+      return {
+        updateState: {
+          ...s.updateState,
+          downloading:
+            ev.phase === "downloading" || ev.phase === "verifying" || ev.phase === "installing",
+          readyToRestart: ready,
+          downloadedPath: ev.filePath ?? s.updateState.downloadedPath,
+          sha256Verified: ev.sha256Verified || s.updateState.sha256Verified,
+          promptOpen:
+            (ev.phase === "readyToRestart" || ev.phase === "downloaded") && !settingsAboutOpen
+              ? true
+              : s.updateState.promptOpen,
+          progress: ev,
+          error:
+            ev.phase === "error"
+              ? ev.message
+              : ev.phase === "cancelled"
+                ? null
+                : s.updateState.error,
+        },
+      };
+    });
+  },
+
+  openUpdatePrompt: () =>
+    set((s) => ({
+      updateState: { ...s.updateState, promptOpen: true },
+    })),
+
+  closeUpdatePrompt: () =>
+    set((s) => ({
+      updateState: { ...s.updateState, promptOpen: false },
+    })),
+
+  skipUpdateVersion: (version) => {
+    const cleaned = version.trim();
+    if (cleaned) {
+      clientStorage.setDismissedUpdateVersion(cleaned);
+    }
     set((s) => ({
       updateState: {
         ...s.updateState,
-        downloading:
-          ev.phase === "downloading" || ev.phase === "verifying" || ev.phase === "installing",
-        readyToRestart: ev.phase === "readyToRestart" ? true : s.updateState.readyToRestart,
-        downloadedPath: ev.filePath ?? s.updateState.downloadedPath,
-        sha256Verified: ev.sha256Verified || s.updateState.sha256Verified,
-        progress: ev,
-        error: ev.phase === "error" ? ev.message : ev.phase === "cancelled" ? null : s.updateState.error,
+        dismissedVersion: cleaned || s.updateState.dismissedVersion,
+        promptOpen: false,
       },
     }));
   },
