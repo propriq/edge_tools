@@ -259,3 +259,89 @@ export function classifyTerminalShortcut(
   }
   return "pty";
 }
+
+export interface XtermViewportMetrics {
+  canvasH: number;
+  rows: number;
+  bufType: "normal" | "alternate";
+}
+
+interface XtermViewportInternal {
+  _latestYDisp?: number;
+  _sync?: () => void;
+  queueSync?: () => void;
+  _scrollableElement?: {
+    setScrollDimensions?: (dims: { height: number; scrollHeight: number }) => void;
+    setScrollPosition?: (pos: { scrollTop: number }) => void;
+  };
+}
+
+export interface XtermViewportTarget {
+  readonly rows: number;
+  readonly buffer?: {
+    readonly active?: {
+      readonly type?: "normal" | "alternate";
+    };
+  };
+  readonly _core?: {
+    readonly _renderService?: {
+      readonly dimensions?: {
+        readonly css?: {
+          readonly canvas?: {
+            readonly height?: number;
+          };
+        };
+      };
+    };
+    readonly _viewport?: XtermViewportInternal;
+  };
+}
+
+/**
+ * Reads the live rendered canvas height, terminal rows, and active buffer kind from xterm.js 6.
+ * Returns `null` when the renderer has not measured a positive height yet (e.g. collapsed drawer).
+ */
+export function readXtermViewportMetrics(
+  term: XtermViewportTarget,
+): XtermViewportMetrics | null {
+  const canvasH = term._core?._renderService?.dimensions?.css?.canvas?.height ?? 0;
+  if (!(canvasH > 0)) return null;
+  const bufType = term.buffer?.active?.type === "alternate" ? "alternate" : "normal";
+  return { canvasH, rows: term.rows, bufType };
+}
+
+/**
+ * Re-synchronizes xterm.js 6's `Viewport` (`SmoothScrollableElement`) with the renderer's live
+ * `canvas.height` and active buffer.
+ *
+ * Works around two xterm.js 6.0.0 regressions:
+ * 1. Resizing while hidden/offscreen (`RenderService._isPaused`) defers `DomRenderer.handleResize`
+ *    into `_pausedResizeTask` while `Viewport._sync` runs against the stale smaller `canvas.height`,
+ *    creating a phantom scrollbar on the right even in Vim's alternate screen; `_pausedResizeTask.flush()`
+ *    then updates `canvas.height` without ever notifying `Viewport`, and subsequent no-op `fit()` calls
+ *    do not fire `onResize`.
+ * 2. In alternate screen, floating-point `(canvasH / rows) * rows` can exceed `canvasH` by ~1e-14,
+ *    letting `ScrollState` (`forceIntegerValues: false`) intercept wheel events on `scrollTop`.
+ */
+export function syncXtermViewport(term: XtermViewportTarget): boolean {
+  const metrics = readXtermViewportMetrics(term);
+  const viewport = term._core?._viewport;
+  if (!metrics || !viewport) return false;
+
+  viewport._latestYDisp = undefined;
+  if (typeof viewport._sync === "function") {
+    viewport._sync();
+  } else {
+    viewport.queueSync?.();
+  }
+
+  if (metrics.bufType === "alternate") {
+    const scrollable = viewport._scrollableElement;
+    scrollable?.setScrollDimensions?.({
+      height: metrics.canvasH,
+      scrollHeight: metrics.canvasH,
+    });
+    scrollable?.setScrollPosition?.({ scrollTop: 0 });
+  }
+  return true;
+}

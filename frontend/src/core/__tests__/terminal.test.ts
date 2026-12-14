@@ -21,10 +21,12 @@ import {
   isAppPrimaryModifier,
   isDeviceRuntimeReady,
   isDeviceRuntimeReconnecting,
+  readXtermViewportMetrics,
   resolveTermTabDotClass,
   SAFE_EXIT_MODE_RESET,
   searchTerminalBuffer,
   shouldAutoReopenTerminal,
+  syncXtermViewport,
 } from "../terminalHelpers";
 import type { DeviceRuntimeSnapshot } from "../types";
 
@@ -410,5 +412,83 @@ describe("Terminal Helpers", () => {
     } finally {
       unsub();
     }
+  });
+
+  it("resyncs xterm 6 Viewport and clamps alternate-screen scroll dimensions to kill phantom scrollbars", () => {
+    const calls: string[] = [];
+    let latestYDisp: number | undefined = 12;
+    let dims: { height: number; scrollHeight: number } | null = null;
+    let pos: { scrollTop: number } | null = null;
+
+    const altTerm = {
+      rows: 36,
+      buffer: { active: { type: "alternate" as const } },
+      _core: {
+        _renderService: { dimensions: { css: { canvas: { height: 648 } } } },
+        _viewport: {
+          get _latestYDisp() {
+            return latestYDisp;
+          },
+          set _latestYDisp(v: number | undefined) {
+            latestYDisp = v;
+          },
+          _sync: () => calls.push("sync"),
+          _scrollableElement: {
+            setScrollDimensions: (d: { height: number; scrollHeight: number }) => {
+              dims = d;
+              calls.push("dims");
+            },
+            setScrollPosition: (p: { scrollTop: number }) => {
+              pos = p;
+              calls.push("pos");
+            },
+          },
+        },
+      },
+    };
+
+    expect(readXtermViewportMetrics(altTerm)).toEqual({
+      canvasH: 648,
+      rows: 36,
+      bufType: "alternate",
+    });
+    expect(syncXtermViewport(altTerm)).toBe(true);
+    expect(latestYDisp).toBeUndefined();
+    expect(calls).toEqual(["sync", "dims", "pos"]);
+    expect(dims).toEqual({ height: 648, scrollHeight: 648 });
+    expect(pos).toEqual({ scrollTop: 0 });
+
+    // Normal buffer must sync via `_sync()` WITHOUT clobbering scrollback height or scrollTop
+    const normalCalls: string[] = [];
+    const normalTerm = {
+      rows: 36,
+      buffer: { active: { type: "normal" as const } },
+      _core: {
+        _renderService: { dimensions: { css: { canvas: { height: 648 } } } },
+        _viewport: {
+          _latestYDisp: 5,
+          _sync: () => normalCalls.push("sync"),
+          _scrollableElement: {
+            setScrollDimensions: () => normalCalls.push("dims"),
+            setScrollPosition: () => normalCalls.push("pos"),
+          },
+        },
+      },
+    };
+    expect(syncXtermViewport(normalTerm)).toBe(true);
+    expect(normalCalls).toEqual(["sync"]);
+
+    // Collapsed 0-height drawer must skip sync cleanly
+    const collapsedTerm = {
+      rows: 24,
+      buffer: { active: { type: "alternate" as const } },
+      _core: {
+        _renderService: { dimensions: { css: { canvas: { height: 0 } } } },
+        _viewport: { _sync: () => normalCalls.push("collapsed") },
+      },
+    };
+    expect(readXtermViewportMetrics(collapsedTerm)).toBeNull();
+    expect(syncXtermViewport(collapsedTerm)).toBe(false);
+    expect(normalCalls).toEqual(["sync"]);
   });
 });

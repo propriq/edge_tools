@@ -18,9 +18,11 @@ import {
   isDeviceRuntimeReady,
   isDeviceRuntimeReconnecting,
   isMacPlatform,
+  readXtermViewportMetrics,
   SAFE_EXIT_MODE_RESET,
   searchTerminalBuffer,
   shouldAutoReopenTerminal,
+  syncXtermViewport,
   type TerminalDisconnectKind,
   type TerminalSearchMatch,
 } from "../../core/terminalHelpers";
@@ -82,6 +84,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
   const resizeTimerRef = useRef<number | null>(null);
   const redrawNudgeTimerRef = useRef<number | null>(null);
   const fitAndSyncRef = useRef<(opts?: FitSyncOptions) => void>(() => {});
+  const syncViewportRef = useRef<(force?: boolean) => void>(() => {});
 
   const uiTheme = useWorkbenchStore((s) => s.prefs.uiTheme);
   const termTheme = useWorkbenchStore((s) => s.prefs.termTheme);
@@ -241,6 +244,39 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
     termRef.current = term;
     fitRef.current = fit;
 
+    let disposed = false;
+    let pendingViewportMicrotask = false;
+    let lastViewportSync = { canvasH: 0, rows: 0, bufType: "" };
+    const syncViewportIfNeeded = (force = false) => {
+      if (disposed || termRef.current !== term) return;
+      const snap = readXtermViewportMetrics(term);
+      if (!snap) return;
+      if (
+        !force &&
+        snap.canvasH === lastViewportSync.canvasH &&
+        snap.rows === lastViewportSync.rows &&
+        snap.bufType === lastViewportSync.bufType
+      ) {
+        return;
+      }
+      if (syncXtermViewport(term)) {
+        lastViewportSync = snap;
+      }
+      if (!pendingViewportMicrotask) {
+        pendingViewportMicrotask = true;
+        queueMicrotask(() => {
+          pendingViewportMicrotask = false;
+          if (disposed || termRef.current !== term) return;
+          const post = readXtermViewportMetrics(term);
+          if (post && syncXtermViewport(term)) {
+            lastViewportSync = post;
+          }
+        });
+      }
+    };
+    syncViewportRef.current = syncViewportIfNeeded;
+    syncViewportIfNeeded(true);
+
     const scheduleBackendResize = (force = false) => {
       const sid = sessionIdRef.current;
       const t = termRef.current;
@@ -302,6 +338,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
           remeasureXtermCharSize(termRef.current);
         }
         fitRef.current.fit();
+        syncViewportIfNeeded(true);
         scheduleBackendResize(forceResize);
       } catch {
         // ignore hidden container fit errors
@@ -463,6 +500,11 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
       }
     });
 
+    const renderDisposable = term.onRender(() => syncViewportIfNeeded(false));
+    const bufferChangeDisposable = term.buffer.onBufferChange(() =>
+      syncViewportIfNeeded(true),
+    );
+
     const resizeObserver = new ResizeObserver(() => fitAndSync());
     resizeObserver.observe(el);
 
@@ -473,6 +515,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
     }
 
     return () => {
+      disposed = true;
       window.removeEventListener("et:layout-settled", onLayoutSettled);
       if (fitRaf !== null) cancelAnimationFrame(fitRaf);
       if (dragFitTimer !== null) {
@@ -497,10 +540,13 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
       unsubRef.current = () => {};
       attachedSessionRef.current = null;
       fitAndSyncRef.current = () => {};
+      syncViewportRef.current = () => {};
       textarea?.removeEventListener("compositionstart", onCompStart);
       textarea?.removeEventListener("compositionend", onCompEnd);
       textarea?.removeEventListener("paste", onNativePasteCapture, true);
       resizeObserver.disconnect();
+      renderDisposable.dispose();
+      bufferChangeDisposable.dispose();
       dataDisposable.dispose();
       term.dispose();
       termRef.current = null;
@@ -697,6 +743,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
           ) {
             try {
               fitRef.current.fit();
+              syncViewportRef.current(true);
             } catch {
               // ignore hidden container fit errors
             }
