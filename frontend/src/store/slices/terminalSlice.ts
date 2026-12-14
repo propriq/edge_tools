@@ -74,7 +74,13 @@ export const createTerminalSlice: WorkbenchSliceCreator<TerminalSlice> = (set, g
 
   openTerminalAtDir: (deviceId, cwd) => {
     if (get().activeDeviceId !== deviceId) {
-      set({ activeDeviceId: deviceId });
+      set((s) => ({
+        activeDeviceId: deviceId,
+        fileStudioTarget:
+          s.fileStudioTarget && s.fileStudioTarget.deviceId !== deviceId
+            ? null
+            : s.fileStudioTarget,
+      }));
     }
     get().createTerminalTab(deviceId, cwd);
   },

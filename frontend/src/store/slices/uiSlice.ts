@@ -113,8 +113,10 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
             : [...s.bookmarks, saved],
         };
       });
+      return true;
     } catch (err) {
       get().toast("保存书签失败", extractErrorMessage(err), "warn");
+      return false;
     }
   },
 
@@ -225,6 +227,7 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
     set((s) => ({
       fleetHubOpen: open,
       fileStudioOpen: open ? false : s.fileStudioOpen,
+      fileStudioTarget: open ? null : s.fileStudioTarget,
     })),
   toggleFleetHub: () =>
     set((s) => {
@@ -232,6 +235,7 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
       return {
         fleetHubOpen: next,
         fileStudioOpen: next ? false : s.fileStudioOpen,
+        fileStudioTarget: next ? null : s.fileStudioTarget,
       };
     }),
   setLayout: (patch) => set((s) => ({ layout: { ...s.layout, ...patch } })),

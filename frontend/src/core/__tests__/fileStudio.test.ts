@@ -8,6 +8,7 @@ import {
   parentDirPath,
   parseOctalMode,
   pushPaneHistory,
+  resolveFileStudioTargetSide,
   sortPaneEntries,
   suggestArchiveName,
   swapArchiveExtension,
@@ -195,5 +196,19 @@ describe("FileStudio sorting, navigation history and parent paths", () => {
     expect(suggestArchiveName(["a.txt", "b.txt"], "tar.gz")).toMatch(/^archive-\d{8}-\d{4}\.tar\.gz$/);
     expect(swapArchiveExtension("bundle.tar.gz", "zip")).toBe("bundle.zip");
     expect(swapArchiveExtension("bundle.zip", "tar.gz")).toBe("bundle.tar.gz");
+  });
+
+  it("picks the right FileStudio pane side when jumping from FileExplorer", () => {
+    // Standard local (left) + remote (right)
+    expect(resolveFileStudioTargetSide("local", "dev-1", "dev-1")).toBe("right");
+    expect(resolveFileStudioTargetSide("local", "dev-1", "dev-2")).toBe("right");
+    // Swapped panes: remote on left, local on right
+    expect(resolveFileStudioTargetSide("dev-1", "local", "dev-1")).toBe("left");
+    expect(resolveFileStudioTargetSide("dev-1", "local", "dev-2")).toBe("left");
+    // Two remote panes: preserve the other device pane when target already lives on left
+    expect(resolveFileStudioTargetSide("dev-1", "dev-2", "dev-1")).toBe("left");
+    expect(resolveFileStudioTargetSide("dev-1", "dev-2", "dev-2")).toBe("right");
+    // Both local fallback
+    expect(resolveFileStudioTargetSide("local", "local", "dev-1")).toBe("right");
   });
 });

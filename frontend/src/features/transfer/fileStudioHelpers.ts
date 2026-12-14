@@ -524,6 +524,17 @@ export function partitionInFlightConflicts(
   return { activeNames, remainingPaths };
 }
 
+export function resolveFileStudioTargetSide(
+  leftEp: string,
+  rightEp: string,
+  targetDeviceId: string,
+): PaneSide {
+  if (rightEp === targetDeviceId) return "right";
+  if (leftEp === targetDeviceId) return "left";
+  if (rightEp === "local" && leftEp !== "local") return "left";
+  return "right";
+}
+
 export function partitionExistingConflicts(
   srcEntries: FileEntry[],
   dstEntries: FileEntry[],

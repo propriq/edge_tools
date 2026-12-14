@@ -19,6 +19,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
+import { writeClipboardText } from "../../core/clipboard";
 import { clientStorage } from "../../core/clientStorage";
 import {
   basenameOfPath,
@@ -40,8 +41,10 @@ import { api, extractErrorMessage, isTauriRuntime } from "../../core/ipc";
 import { startLogPointerDrag } from "../../core/logDrag";
 import { Popover } from "../../core/Popover";
 import { describeRuntime, formatBytes } from "../../core/runtimeHelpers";
+import type { FileEntry } from "../../core/types";
 import { todayIso } from "../../store/types";
 import { makeLogKey, useWorkbenchStore } from "../../store/useWorkbenchStore";
+import { ExplorerContextMenu, type ExplorerContextMenuState } from "./ExplorerContextMenu";
 import { ExplorerShortcutMenu } from "./ExplorerShortcutMenu";
 
 export const FileExplorer = memo(function FileExplorer() {
@@ -63,6 +66,10 @@ export const FileExplorer = memo(function FileExplorer() {
   const browseExplorerDir = useWorkbenchStore((s) => s.browseExplorerDir);
   const openLogTab = useWorkbenchStore((s) => s.openLogTab);
   const setEditorTarget = useWorkbenchStore((s) => s.setEditorTarget);
+  const openFileStudioAt = useWorkbenchStore((s) => s.openFileStudioAt);
+  const setFileStudioOpen = useWorkbenchStore((s) => s.setFileStudioOpen);
+  const openTerminalAtDir = useWorkbenchStore((s) => s.openTerminalAtDir);
+  const setTerminalMax = useWorkbenchStore((s) => s.setTerminalMax);
   const setLayout = useWorkbenchStore((s) => s.setLayout);
   const setDragPayload = useWorkbenchStore((s) => s.setDragPayload);
   const retryDevice = useWorkbenchStore((s) => s.retryDevice);
@@ -81,6 +88,7 @@ export const FileExplorer = memo(function FileExplorer() {
   const [filterOpen, setFilterOpen] = useState(false);
   const [fileFilter, setFileFilter] = useState("");
   const [showHidden, setShowHidden] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<ExplorerContextMenuState | null>(null);
   const [shortcutOrder, setShortcutOrder] = useState<string[]>(() =>
     activeDeviceId ? clientStorage.getExplorerShortcutOrder(activeDeviceId) : [],
   );
@@ -97,10 +105,15 @@ export const FileExplorer = memo(function FileExplorer() {
     setEditingPath(false);
     setFilterOpen(false);
     setFileFilter("");
+    setCtxMenu(null);
     setShortcutOrder(
       activeDeviceId ? clientStorage.getExplorerShortcutOrder(activeDeviceId) : [],
     );
   }, [activeDeviceId]);
+
+  useEffect(() => {
+    setCtxMenu(null);
+  }, [currentPath]);
 
   const shortcutItems = useMemo(
     () => (device ? buildExplorerShortcuts(device, bookmarks, shortcutOrder) : []),
@@ -189,10 +202,27 @@ export const FileExplorer = memo(function FileExplorer() {
         ? "工作目录"
         : basenameOfPath(currentPath) || "目录";
 
-  const hasSavedShortcut =
-    isAtLogRoot ||
-    isAtDefaultDir ||
-    remoteBookmarks.some((b) => normalizePath(b.path) === normalizePath(currentPath));
+  const isLocalDevice = device.kind === "local";
+  const isResolvedConfigLogRoot =
+    Boolean(ws?.logTree?.resolvedRoot) &&
+    normalizePath(ws?.logRootPath || device.logRoot) === normalizePath(device.logRoot);
+
+  const isDirSavedShortcut = (dirPath: string): boolean => {
+    const norm = normalizePath(dirPath);
+    if (!norm) return true;
+    if (device.logRoot?.trim() && norm === normalizePath(device.logRoot)) return true;
+    if (
+      isResolvedConfigLogRoot &&
+      ws?.logTree?.resolvedRoot &&
+      norm === normalizePath(ws.logTree.resolvedRoot)
+    ) {
+      return true;
+    }
+    if (device.defaultDir?.trim() && norm === normalizePath(device.defaultDir)) return true;
+    return remoteBookmarks.some((b) => normalizePath(b.path) === norm);
+  };
+
+  const hasSavedShortcut = isDirSavedShortcut(currentPath);
 
   const navigateToPath = (nextPath: string) => {
     const clean = nextPath.trim();
@@ -269,11 +299,54 @@ export const FileExplorer = memo(function FileExplorer() {
     });
   };
 
+  const handleOpenSplitCompare = (entry: FileEntry) => {
+    if (!isTextPreviewable(entry.name)) return;
+    setFileStudioOpen(false);
+    if (useWorkbenchStore.getState().termWorkspaces[device.id]?.max) {
+      setTerminalMax(device.id, false);
+    }
+    const tabDate = resolveFileDate(entry.path);
+    void openLogTab(
+      {
+        key: makeLogKey(device.id, tabDate, entry.path),
+        deviceId: device.id,
+        date: tabDate,
+        name: entry.name,
+        path: entry.path,
+        isGz: isPreviewableGzFile(entry.name),
+      },
+      { splitCompare: true, ownerDeviceId: device.id },
+    );
+  };
+
+  const handleOpenInFileStudio = (dirPath: string, selectPath?: string) => {
+    openFileStudioAt({ deviceId: device.id, dirPath, selectPath });
+  };
+
+  const handleOpenInTerminal = (dirPath: string) => {
+    openTerminalAtDir(device.id, dirPath);
+  };
+
+  const handleCopyText = async (text: string, label: string) => {
+    try {
+      await writeClipboardText(text);
+      toast(`已复制${label}`, text, "ok");
+    } catch (err) {
+      toast("复制失败", extractErrorMessage(err), "warn");
+    }
+  };
+
+  const handleBookmarkDir = async (dirPath: string) => {
+    if (!dirPath) return;
+    const label = basenameOfPath(dirPath);
+    const ok = await upsertBookmark("remote", label, dirPath, false);
+    if (ok) {
+      toast("已收藏常用目录", `${label} (${dirPath})`, "ok");
+    }
+  };
+
   const handlePinCurrentDir = async () => {
-    if (!currentPath) return;
-    const label = basenameOfPath(currentPath);
-    await upsertBookmark("remote", label, currentPath, false);
-    toast("已收藏常用目录", `${label} (${currentPath})`, "ok");
+    await handleBookmarkDir(currentPath);
   };
 
   const hasEntries = sortedEntries.length > 0;
@@ -287,7 +360,10 @@ export const FileExplorer = memo(function FileExplorer() {
             ref={rootBtnRef}
             type="button"
             className={`ex-loc-btn ${rootMenuOpen ? "is-open" : ""}`}
-            onClick={() => setRootMenuOpen((v) => !v)}
+            onClick={() => {
+              setCtxMenu(null);
+              setRootMenuOpen((v) => !v);
+            }}
             title={`${currentPath}\n点击切换常用目录`}
           >
             <span className="ex-loc-title">{locationTitle}</span>
@@ -308,7 +384,10 @@ export const FileExplorer = memo(function FileExplorer() {
                       ? "排序方式：按最新修改"
                       : "排序方式：按文件大小"
               }
-              onClick={() => setSortMenuOpen((v) => !v)}
+              onClick={() => {
+                setCtxMenu(null);
+                setSortMenuOpen((v) => !v);
+              }}
             >
               <ArrowUpDown className="ic xs" />
             </button>
@@ -491,7 +570,26 @@ export const FileExplorer = memo(function FileExplorer() {
           </div>
         )}
 
-        <div className={`ex-body ${display.isDisconnected ? "is-dim" : ""}`}>
+        <div
+          className={`ex-body ${display.isDisconnected ? "is-dim" : ""}`}
+          onScroll={() => {
+            if (ctxMenu) setCtxMenu(null);
+          }}
+          onContextMenu={(e) => {
+            if (!currentPath) return;
+            if ((e.target as HTMLElement).closest("button, input, textarea")) return;
+            e.preventDefault();
+            setRootMenuOpen(false);
+            setSortMenuOpen(false);
+            setCtxMenu({
+              kind: "blank",
+              x: e.clientX,
+              y: e.clientY,
+              dirPath: currentPath,
+              isBookmarked: isDirSavedShortcut(currentPath),
+            });
+          }}
+        >
           {!hasEntries &&
           (rt?.phase.phase === "connecting" ||
             rt?.phase.phase === "reconnecting" ||
@@ -569,6 +667,9 @@ export const FileExplorer = memo(function FileExplorer() {
               const recentlyActive = isFileRecentlyActive(entry, nowSecs);
               const isOpen = !entry.isDir && openPaths.has(entry.path);
               const isActive = !entry.isDir && activePath === entry.path;
+              const isCtxTarget =
+                (ctxMenu?.kind === "file" || ctxMenu?.kind === "dir") &&
+                ctxMenu.entry.path === entry.path;
 
               const tabDate = entry.isDir ? todayStr : resolveFileDate(entry.path);
               const key = makeLogKey(device.id, tabDate, entry.path);
@@ -586,7 +687,36 @@ export const FileExplorer = memo(function FileExplorer() {
                   key={entry.path}
                   className={`ex-entry ${isOpen ? "is-open" : ""} ${
                     isActive ? "is-active" : ""
-                  } ${isGz ? "is-gz" : ""} ${!entry.isDir && !previewable ? "is-bin" : ""}`}
+                  } ${isCtxTarget ? "is-ctx" : ""} ${isGz ? "is-gz" : ""} ${
+                    !entry.isDir && !previewable ? "is-bin" : ""
+                  }`}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setRootMenuOpen(false);
+                    setSortMenuOpen(false);
+                    if (entry.isDir) {
+                      setCtxMenu({
+                        kind: "dir",
+                        x: e.clientX,
+                        y: e.clientY,
+                        entry,
+                        isBookmarked: isDirSavedShortcut(entry.path),
+                        dirDate,
+                        dayZipPaths,
+                      });
+                    } else {
+                      setCtxMenu({
+                        kind: "file",
+                        x: e.clientX,
+                        y: e.clientY,
+                        entry,
+                        previewable,
+                        editable: entry.editable,
+                        isGz,
+                      });
+                    }
+                  }}
                   onPointerDown={(e) => {
                     if (!previewable) return;
                     if ((e.target as HTMLElement).closest(".ex-row-ops")) return;
@@ -635,7 +765,9 @@ export const FileExplorer = memo(function FileExplorer() {
                       ? entry.path
                       : previewable
                         ? `${entry.path} (${formatBytes(entry.size)})\n单击打开查看 · 拖到右侧并排对比`
-                        : `${entry.path} (${formatBytes(entry.size)})\n二进制文件（支持右侧按钮下载）`
+                        : isLocalDevice
+                          ? `${entry.path} (${formatBytes(entry.size)})\n二进制文件（右键可在文件工作台中显示）`
+                          : `${entry.path} (${formatBytes(entry.size)})\n二进制文件（支持右侧按钮下载）`
                   }
                 >
                   {entry.isDir ? (
@@ -680,24 +812,28 @@ export const FileExplorer = memo(function FileExplorer() {
                   ) : (
                     <>
                       <span className="ex-size">{formatBytes(entry.size)}</span>
-                      <span className="ex-row-ops" onClick={(e) => e.stopPropagation()}>
-                        {entry.editable && !isGz && (
-                          <button
-                            className="ex-dl"
-                            title="在编辑器中修改并保存"
-                            onClick={() => handleEditFile(entry.path)}
-                          >
-                            <Pencil className="ic xs" />
-                          </button>
-                        )}
-                        <button
-                          className="ex-dl"
-                          title="直接下载到本地"
-                          onClick={() => void handleDownloadFile(entry.path, entry.name)}
-                        >
-                          <Download className="ic xs" />
-                        </button>
-                      </span>
+                      {((entry.editable && !isGz) || !isLocalDevice) && (
+                        <span className="ex-row-ops" onClick={(e) => e.stopPropagation()}>
+                          {entry.editable && !isGz && (
+                            <button
+                              className="ex-dl"
+                              title="在编辑器中修改并保存"
+                              onClick={() => handleEditFile(entry.path)}
+                            >
+                              <Pencil className="ic xs" />
+                            </button>
+                          )}
+                          {!isLocalDevice && (
+                            <button
+                              className="ex-dl"
+                              title="直接下载到本地"
+                              onClick={() => void handleDownloadFile(entry.path, entry.name)}
+                            >
+                              <Download className="ic xs" />
+                            </button>
+                          )}
+                        </span>
+                      )}
                     </>
                   )}
                 </div>
@@ -706,6 +842,23 @@ export const FileExplorer = memo(function FileExplorer() {
           )}
         </div>
       </div>
+
+      {ctxMenu && (
+        <ExplorerContextMenu
+          menu={ctxMenu}
+          isLocalDevice={isLocalDevice}
+          onClose={() => setCtxMenu(null)}
+          onOpenSplitCompare={handleOpenSplitCompare}
+          onEditFile={handleEditFile}
+          onOpenInFileStudio={handleOpenInFileStudio}
+          onOpenInTerminal={handleOpenInTerminal}
+          onCopyText={(text, label) => void handleCopyText(text, label)}
+          onDownloadFile={(path, name) => void handleDownloadFile(path, name)}
+          onDownloadDay={(date, paths) => void handleDownloadDay(date, paths)}
+          onBookmarkDir={(dirPath) => void handleBookmarkDir(dirPath)}
+          onRefresh={handleRefresh}
+        />
+      )}
     </section>
   );
 });

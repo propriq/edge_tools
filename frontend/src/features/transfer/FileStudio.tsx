@@ -13,6 +13,7 @@ import {
 import { api, extractErrorMessage, isTauriRuntime } from "../../core/ipc";
 import { usePresence } from "../../core/usePresence";
 import type { FileEndpoint, FileEntry } from "../../core/types";
+import type { FileStudioTarget } from "../../store/types";
 import { useWorkbenchStore } from "../../store/useWorkbenchStore";
 import { BroadcastModal } from "./BroadcastModal";
 import { CompressModal } from "./CompressModal";
@@ -33,6 +34,7 @@ import {
   partitionInFlightConflicts,
   pushPaneHistory,
   resolveEndpointLabel,
+  resolveFileStudioTargetSide,
   sortPaneEntries,
   suggestArchiveName,
   toggleSortField,
@@ -59,6 +61,8 @@ import { useOsFileDrop } from "./useOsFileDrop";
 export function FileStudio() {
   const open = useWorkbenchStore((s) => s.fileStudioOpen);
   const setOpen = useWorkbenchStore((s) => s.setFileStudioOpen);
+  const fileStudioTarget = useWorkbenchStore((s) => s.fileStudioTarget);
+  const clearFileStudioTarget = useWorkbenchStore((s) => s.clearFileStudioTarget);
   const devices = useWorkbenchStore((s) => s.devices);
   const groups = useWorkbenchStore((s) => s.groups);
   const activeDeviceId = useWorkbenchStore((s) => s.activeDeviceId);
@@ -163,6 +167,18 @@ export function FileStudio() {
   rightRef.current = right;
   const lastActiveDevOnOpenRef = useRef<string | null>(null);
   const hasOpenedOnceRef = useRef(false);
+  const handledTargetIdRef = useRef(0);
+  const activeOpenTargetRef = useRef<FileStudioTarget | null>(null);
+  const pendingSelectRef = useRef<{
+    left: { selectPath: string; revealSelected: boolean } | null;
+    right: { selectPath: string; revealSelected: boolean } | null;
+  }>({ left: null, right: null });
+  const revealSeqRef = useRef(0);
+  const [revealRequest, setRevealRequest] = useState<{
+    side: PaneSide;
+    path: string;
+    seq: number;
+  } | null>(null);
 
   // Pointer-event cross-pane drag-and-drop state (reliable across WKWebView / WebKitGTK / WebView2)
   const dragRef = useRef<FileDragState | null>(null);
@@ -201,13 +217,27 @@ export function FileStudio() {
       side: PaneSide,
       endpointKey: string,
       path: string,
-      opts?: { historyMode?: "push" | "none"; selectPath?: string },
+      opts?: {
+        historyMode?: "push" | "none";
+        selectPath?: string;
+        clearFilter?: boolean;
+        revealSelected?: boolean;
+      },
     ) => {
       const setter = side === "left" ? setLeft : setRight;
       const historyMode = opts?.historyMode ?? "push";
       const prevEndpointKey = (side === "left" ? leftRef.current : rightRef.current).endpointKey;
       const endpointChanged = prevEndpointKey !== endpointKey;
       const seq = ++reqSeqRef.current[side];
+      if (opts?.selectPath) {
+        pendingSelectRef.current[side] = {
+          selectPath: opts.selectPath,
+          revealSelected: Boolean(opts.revealSelected),
+        };
+      } else {
+        pendingSelectRef.current[side] = null;
+        setRevealRequest((prev) => (prev?.side === side ? null : prev));
+      }
       setFsLastEndpoint(side, endpointKey);
       if (!isTauriRuntime()) return;
       setter((p) => {
@@ -218,7 +248,7 @@ export function FileStudio() {
           path,
           pathDraft: path,
           entries: epChanged ? [] : p.entries,
-          filter: epChanged ? "" : p.filter,
+          filter: epChanged || opts?.clearFilter ? "" : p.filter,
           editingPath: epChanged ? false : p.editingPath,
           inlineCreateKind: epChanged ? null : p.inlineCreateKind,
           inlineCreateName: epChanged ? "" : p.inlineCreateName,
@@ -233,7 +263,21 @@ export function FileStudio() {
       try {
         const res = await api.listDir(makeEndpoint(endpointKey), path);
         if (reqSeqRef.current[side] !== seq) return;
+        pendingSelectRef.current[side] = null;
         setFsLastPath(endpointKey, res.resolvedPath);
+        let matchedSelectPath: string | null = null;
+        if (opts?.selectPath) {
+          const matched =
+            res.entries.find((e) => e.path === opts.selectPath) ??
+            res.entries.find(
+              (e) =>
+                normalizeDirPath(e.path) === normalizeDirPath(opts.selectPath!) ||
+                e.name === extractPathBasename(opts.selectPath!),
+            );
+          if (matched) {
+            matchedSelectPath = matched.path;
+          }
+        }
         setter((p) => {
           const hist =
             endpointChanged || p.history.length === 0
@@ -241,21 +285,9 @@ export function FileStudio() {
               : historyMode === "push"
                 ? pushPaneHistory(p.history, p.historyIndex, res.resolvedPath)
                 : { history: p.history, historyIndex: p.historyIndex };
-          let nextSelected = new Set<string>();
-          let nextLastClicked: string | null = null;
-          if (opts?.selectPath) {
-            const matched =
-              res.entries.find((e) => e.path === opts.selectPath) ??
-              res.entries.find(
-                (e) =>
-                  normalizeDirPath(e.path) === normalizeDirPath(opts.selectPath!) ||
-                  e.name === extractPathBasename(opts.selectPath!),
-              );
-            if (matched) {
-              nextSelected = new Set([matched.path]);
-              nextLastClicked = matched.path;
-            }
-          }
+          const nextSelected = matchedSelectPath
+            ? new Set<string>([matchedSelectPath])
+            : new Set<string>();
           return {
             ...p,
             path: res.resolvedPath,
@@ -264,13 +296,21 @@ export function FileStudio() {
             history: hist.history,
             historyIndex: hist.historyIndex,
             selected: nextSelected,
-            lastClickedPath: nextLastClicked,
+            lastClickedPath: matchedSelectPath,
             loading: false,
             error: null,
           };
         });
+        if (opts?.revealSelected && matchedSelectPath) {
+          setRevealRequest({
+            side,
+            path: matchedSelectPath,
+            seq: ++revealSeqRef.current,
+          });
+        }
       } catch (err) {
         if (reqSeqRef.current[side] !== seq) return;
+        pendingSelectRef.current[side] = null;
         setter((p) => ({
           ...p,
           loading: false,
@@ -528,6 +568,9 @@ export function FileStudio() {
     if (!open) {
       reqSeqRef.current.left += 1;
       reqSeqRef.current.right += 1;
+      activeOpenTargetRef.current = null;
+      pendingSelectRef.current = { left: null, right: null };
+      setRevealRequest(null);
       setCtxMenu(null);
       return;
     }
@@ -536,12 +579,67 @@ export function FileStudio() {
       Boolean(key && (key === "local" || devices.some((d) => d.id === key)));
 
     const savedEps = getFsLastEndpoints();
-    const leftEp = validEndpoint(leftRef.current.endpointKey)
+    const rawLeftEp = validEndpoint(leftRef.current.endpointKey)
       ? leftRef.current.endpointKey
       : validEndpoint(savedEps.left)
         ? savedEps.left!
         : "local";
+    const rawRightEp = validEndpoint(rightRef.current.endpointKey)
+      ? rightRef.current.endpointKey
+      : validEndpoint(savedEps.right)
+        ? savedEps.right!
+        : validEndpoint(activeDeviceId)
+          ? activeDeviceId!
+          : devices[0]?.id || "local";
 
+    const storeTarget = useWorkbenchStore.getState().fileStudioTarget;
+    const candidateTarget = storeTarget ?? activeOpenTargetRef.current;
+    const targetStillValid = Boolean(
+      candidateTarget &&
+        validEndpoint(candidateTarget.deviceId) &&
+        (!activeDeviceId ||
+          candidateTarget.deviceId === "local" ||
+          candidateTarget.deviceId === activeDeviceId),
+    );
+
+    if (targetStillValid && candidateTarget) {
+      activeOpenTargetRef.current = candidateTarget;
+      handledTargetIdRef.current = candidateTarget.requestId;
+      if (storeTarget?.requestId === candidateTarget.requestId) {
+        clearFileStudioTarget(candidateTarget.requestId);
+      }
+      hasOpenedOnceRef.current = true;
+      lastActiveDevOnOpenRef.current = activeDeviceId;
+
+      const targetSide = resolveFileStudioTargetSide(
+        rawLeftEp,
+        rawRightEp,
+        candidateTarget.deviceId,
+      );
+      if (
+        candidateTarget.selectPath &&
+        extractPathBasename(candidateTarget.selectPath).startsWith(".")
+      ) {
+        setShowHidden(true);
+      }
+      setActiveSide(targetSide);
+      const otherSide: PaneSide = targetSide === "left" ? "right" : "left";
+      const otherEp = otherSide === "left" ? rawLeftEp : rawRightEp;
+      void loadPane(otherSide, otherEp, resolveInitialPathFor(otherEp));
+      void loadPane(targetSide, candidateTarget.deviceId, candidateTarget.dirPath, {
+        clearFilter: true,
+        selectPath: candidateTarget.selectPath,
+        revealSelected: Boolean(candidateTarget.selectPath),
+      });
+      return;
+    }
+
+    activeOpenTargetRef.current = null;
+    if (storeTarget) {
+      clearFileStudioTarget(storeTarget.requestId);
+    }
+
+    const leftEp = rawLeftEp;
     let rightEp = rightRef.current.endpointKey;
     const activeChanged =
       Boolean(activeDeviceId) && activeDeviceId !== lastActiveDevOnOpenRef.current;
@@ -566,6 +664,45 @@ export function FileStudio() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  // Handle explicit jump targets when FileStudio is already open (e.g. from FileExplorer right-click)
+  useEffect(() => {
+    if (!open || !fileStudioTarget) return;
+    if (fileStudioTarget.requestId === handledTargetIdRef.current) return;
+    handledTargetIdRef.current = fileStudioTarget.requestId;
+    clearFileStudioTarget(fileStudioTarget.requestId);
+
+    const valid =
+      fileStudioTarget.deviceId === "local" ||
+      devices.some((d) => d.id === fileStudioTarget.deviceId);
+    if (!valid) return;
+    if (
+      activeDeviceId &&
+      fileStudioTarget.deviceId !== "local" &&
+      fileStudioTarget.deviceId !== activeDeviceId
+    ) {
+      return;
+    }
+
+    activeOpenTargetRef.current = fileStudioTarget;
+    const targetSide = resolveFileStudioTargetSide(
+      leftRef.current.endpointKey,
+      rightRef.current.endpointKey,
+      fileStudioTarget.deviceId,
+    );
+    if (
+      fileStudioTarget.selectPath &&
+      extractPathBasename(fileStudioTarget.selectPath).startsWith(".")
+    ) {
+      setShowHidden(true);
+    }
+    setActiveSide(targetSide);
+    void loadPane(targetSide, fileStudioTarget.deviceId, fileStudioTarget.dirPath, {
+      clearFilter: true,
+      selectPath: fileStudioTarget.selectPath,
+      revealSelected: Boolean(fileStudioTarget.selectPath),
+    });
+  }, [open, fileStudioTarget, activeDeviceId, devices, loadPane, clearFileStudioTarget]);
+
   // While FileStudio stays open, immediately follow topbar / board / FleetHub device switches
   useEffect(() => {
     if (!open || !activeDeviceId) return;
@@ -574,6 +711,7 @@ export function FileStudio() {
     const prevActive = lastActiveDevOnOpenRef.current;
     if (activeDeviceId === prevActive) return;
     lastActiveDevOnOpenRef.current = activeDeviceId;
+    activeOpenTargetRef.current = null;
 
     const leftEp = leftRef.current.endpointKey;
     const rightEp = rightRef.current.endpointKey;
@@ -618,10 +756,20 @@ export function FileStudio() {
     const lLabel = resolveEndpointLabel(lKey, devices);
     const rLabel = resolveEndpointLabel(rKey, devices);
     if (newlyDoneKeys.has(lKey) || newlyDoneLabels.has(lLabel)) {
-      void loadPane("left", lKey, leftRef.current.path);
+      const pending = pendingSelectRef.current.left;
+      void loadPane("left", lKey, leftRef.current.path, {
+        historyMode: "none",
+        selectPath: pending?.selectPath,
+        revealSelected: pending?.revealSelected,
+      });
     }
     if (newlyDoneKeys.has(rKey) || newlyDoneLabels.has(rLabel)) {
-      void loadPane("right", rKey, rightRef.current.path);
+      const pending = pendingSelectRef.current.right;
+      void loadPane("right", rKey, rightRef.current.path, {
+        historyMode: "none",
+        selectPath: pending?.selectPath,
+        revealSelected: pending?.revealSelected,
+      });
     }
   }, [transfers, open, devices, loadPane, toast]);
 
@@ -1225,6 +1373,10 @@ export function FileStudio() {
           onOpenEditor={handleOpenEditor}
           onExtractArchive={handleExtractArchive}
           onOpenTerminalAtDir={openTerminalAtDir}
+          revealRequest={revealRequest?.side === "left" ? revealRequest : null}
+          onRevealConsumed={(seq) =>
+            setRevealRequest((prev) => (prev?.seq === seq ? null : prev))
+          }
           onToast={toast}
         />
         <div className="sheet-gap" />
@@ -1262,6 +1414,10 @@ export function FileStudio() {
           onOpenEditor={handleOpenEditor}
           onExtractArchive={handleExtractArchive}
           onOpenTerminalAtDir={openTerminalAtDir}
+          revealRequest={revealRequest?.side === "right" ? revealRequest : null}
+          onRevealConsumed={(seq) =>
+            setRevealRequest((prev) => (prev?.seq === seq ? null : prev))
+          }
           onToast={toast}
         />
       </div>

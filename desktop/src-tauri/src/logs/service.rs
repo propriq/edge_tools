@@ -430,7 +430,13 @@ impl LogService {
 
         let res = match transport {
             DeviceTransport::Local => {
-                let bytes = std::fs::copy(remote_path, local_dest)?;
+                let src = Path::new(remote_path);
+                if is_same_local_path(src, local_dest) {
+                    return Err(AppError::InvalidInput(
+                        "目标路径与源文件相同，已取消操作以防止覆盖源文件".into(),
+                    ));
+                }
+                let bytes = std::fs::copy(src, local_dest)?;
                 Ok(bytes)
             }
             DeviceTransport::Ssh(conn) => {
@@ -1074,6 +1080,27 @@ fn decompress_gzip_lossy(raw: &[u8]) -> AppResult<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
+fn is_same_local_path(src: &Path, dst: &Path) -> bool {
+    if src == dst {
+        return true;
+    }
+    if let (Ok(c_src), Ok(c_dst)) = (std::fs::canonicalize(src), std::fs::canonicalize(dst)) {
+        if c_src == c_dst {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(m_src), Ok(m_dst)) = (std::fs::metadata(src), std::fs::metadata(dst)) {
+            if m_src.dev() == m_dst.dev() && m_src.ino() == m_dst.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1273,5 +1300,51 @@ mod tests {
 
         assert_eq!(combined.len(), expected.len());
         assert_eq!(combined, expected);
+    }
+
+    #[tokio::test]
+    async fn download_log_file_refuses_same_local_source_and_dest() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        let src_file = dir.path().join("robot.log");
+        let original = "critical robot telemetry\nline 2\n";
+        std::fs::write(&src_file, original).unwrap();
+
+        let local_dev = storage
+            .create_device(CreateDeviceInput {
+                name: "local-guard".into(),
+                short_code: None,
+                kind: Some("local".into()),
+                group_id: None,
+                favorite: None,
+                host: "".into(),
+                port: None,
+                username: None,
+                auth_type: Some("none".into()),
+                key_path: None,
+                password: None,
+                passphrase: None,
+                copy_secret_from_device_id: None,
+                jump_device_id: None,
+                is_jump_host: None,
+                host_device_id: None,
+                board_role: None,
+                log_root: Some(dir.path().to_string_lossy().into_owned()),
+                default_dir: None,
+                web_port: None,
+                notes: None,
+            })
+            .unwrap();
+
+        let runtime = DeviceRuntimeManager::new(storage.clone(), Arc::new(NoopEventSink));
+        runtime.focus_device(&local_dev.id).await.unwrap();
+        let log_svc = LogService::new(storage, runtime, Arc::new(NoopLogSink));
+
+        let err = log_svc
+            .download_log_file(&local_dev.id, &src_file.to_string_lossy(), &src_file)
+            .await
+            .expect_err("copying a local file onto itself must be rejected");
+        assert!(matches!(err, AppError::InvalidInput(_)));
+        assert_eq!(std::fs::read_to_string(&src_file).unwrap(), original);
     }
 }

@@ -47,6 +47,7 @@ export function useFileStudioShortcuts(opts: UseFileStudioShortcutsOptions) {
     const onKeyDown = (e: KeyboardEvent) => {
       const cur = ref.current;
       if (!cur.open || cur.blocked || e.defaultPrevented) return;
+      if (document.querySelector('[role="menu"]')) return;
 
       const mod = e.metaKey || e.ctrlKey;
       const lower = e.key.toLowerCase();

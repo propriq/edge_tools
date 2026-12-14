@@ -317,9 +317,21 @@ body.resizing .ex-sidebar {
   padding-left: 8px;
 }
 .ex-file:hover,
-.ex-entry:hover {
+.ex-entry:hover,
+.ex-entry.is-ctx {
   background: var(--bg-hover);
   color: var(--fg);
+}
+.ex-entry.is-ctx:not(.is-active) {
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+.ex-ctx:focus {
+  outline: none;
+}
+.ex-ctx .ctx-item:focus-visible {
+  background: var(--accent);
+  color: #fff;
+  outline: none;
 }
 .ex-file.is-open,
 .ex-entry.is-open {
@@ -442,7 +454,7 @@ body.resizing .ex-sidebar {
   box-shadow: var(--shadow-1);
 }
 .ex-file:hover .ex-size,
-.ex-entry:hover .ex-size,
+.ex-entry:has(.ex-row-ops):hover .ex-size,
 .ex-date:hover em {
   display: none;
 }

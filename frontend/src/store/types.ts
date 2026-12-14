@@ -425,15 +425,29 @@ export interface TerminalSlice {
   closeAllTerminals: (ownerDeviceId: string) => void;
 }
 
+export interface FileStudioTarget {
+  requestId: number;
+  deviceId: string;
+  dirPath: string;
+  selectPath?: string;
+}
+
 export interface TransferSlice {
   transfers: TransferJob[];
   fileStudioOpen: boolean;
+  fileStudioTarget: FileStudioTarget | null;
   editorTarget: EditorTarget | null;
 
   upsertTransferJob: (job: TransferJob) => void;
   dismissTransferJob: (jobId: string) => void;
   clearFinishedTransfers: () => void;
   setFileStudioOpen: (open: boolean) => void;
+  openFileStudioAt: (target: {
+    deviceId: string;
+    dirPath: string;
+    selectPath?: string;
+  }) => void;
+  clearFileStudioTarget: (requestId?: number) => void;
   setEditorTarget: (target: EditorTarget | null) => void;
 }
 
@@ -487,7 +501,7 @@ export interface UiSlice {
     path: string,
     isLogs?: boolean,
     id?: string,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   deleteBookmark: (id: string) => Promise<void>;
   upsertWebShortcut: (
     input: import("../core/types").UpsertWebShortcutInput,

@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import type React from "react";
 import {
   Archive,
@@ -90,11 +91,13 @@ export interface FileStudioPaneProps {
     label: string,
     path: string,
     isLogs?: boolean,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onDeleteBookmark: (id: string) => Promise<void>;
   onOpenEditor: (endpoint: FileEndpoint, deviceName: string, path: string) => void;
   onExtractArchive: (endpointKey: string, archivePath: string) => Promise<void>;
   onOpenTerminalAtDir: (deviceId: string, cwd?: string) => void;
+  revealRequest?: { path: string; seq: number } | null;
+  onRevealConsumed?: (seq: number) => void;
   onToast: (title: string, detail?: string, tone?: "info" | "ok" | "warn") => void;
 }
 
@@ -132,8 +135,30 @@ export function FileStudioPane({
   onOpenEditor,
   onExtractArchive,
   onOpenTerminalAtDir,
+  revealRequest,
+  onRevealConsumed,
   onToast,
 }: FileStudioPaneProps) {
+  const listRef = useRef<HTMLDivElement>(null);
+  const lastRevealedSeqRef = useRef(0);
+  const onRevealConsumedRef = useRef(onRevealConsumed);
+  onRevealConsumedRef.current = onRevealConsumed;
+
+  useEffect(() => {
+    if (!revealRequest || pane.loading) return;
+    if (revealRequest.seq === lastRevealedSeqRef.current) return;
+    const container = listRef.current;
+    if (!container) return;
+    const rows = container.querySelectorAll<HTMLElement>("[data-fs-path]");
+    for (const row of rows) {
+      if (row.dataset.fsPath === revealRequest.path) {
+        lastRevealedSeqRef.current = revealRequest.seq;
+        row.scrollIntoView({ block: "center", behavior: "smooth" });
+        onRevealConsumedRef.current?.(revealRequest.seq);
+        return;
+      }
+    }
+  }, [revealRequest, pane.loading, showHidden]);
   const scope = pane.endpointKey === "local" ? "local" : "remote";
   const scopedBms = bookmarks.filter((b) => b.scope === scope);
   const matchedBm = scopedBms.find((b) => b.path === pane.path);
@@ -400,8 +425,9 @@ export function FileStudioPane({
               void onDeleteBookmark(matchedBm.id);
             } else {
               const seg = pane.path.split(/[\\/]/).filter(Boolean).pop() || "目录";
-              void onUpsertBookmark(scope, seg, pane.path, false);
-              onToast("已收藏目录书签", `${seg} → ${pane.path}`, "ok");
+              void onUpsertBookmark(scope, seg, pane.path, false).then((ok) => {
+                if (ok) onToast("已收藏目录书签", `${seg} → ${pane.path}`, "ok");
+              });
             }
           }}
         >
@@ -600,6 +626,7 @@ export function FileStudioPane({
       </div>
 
       <div
+        ref={listRef}
         className="flist"
         onContextMenu={(e) => onOpenContextMenu(side, e, null)}
         onClick={() => {
@@ -665,6 +692,7 @@ export function FileStudioPane({
               <div
                 key={entry.path}
                 data-fs-side={side}
+                data-fs-path={entry.path}
                 data-fs-drop-dir={entry.isDir ? entry.path : undefined}
                 data-fs-drop-name={entry.isDir ? entry.name : undefined}
                 onPointerDown={(e) => handleRowPointerDown(entry, e)}

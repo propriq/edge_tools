@@ -183,6 +183,10 @@ export const createDeviceSlice: WorkbenchSliceCreator<DeviceSlice> = (set, get) 
         activeDeviceId: deviceId,
         dockTabOrder: nextDockTabs,
         fleetHubOpen: fromBoot ? s.fleetHubOpen : false,
+        fileStudioTarget:
+          s.fileStudioTarget && s.fileStudioTarget.deviceId !== deviceId
+            ? null
+            : s.fileStudioTarget,
         workspaces: { ...s.workspaces, [deviceId]: existingWs },
         termWorkspaces: { ...s.termWorkspaces, [deviceId]: existingTerm },
       };
@@ -456,6 +460,10 @@ export const createDeviceSlice: WorkbenchSliceCreator<DeviceSlice> = (set, get) 
           logBuffers: nextBuffers,
           logViews: nextViews,
           editorTarget: nextEditorTarget,
+          fileStudioTarget:
+            s.fileStudioTarget && s.fileStudioTarget.deviceId === id
+              ? null
+              : s.fileStudioTarget,
           recentDeviceIds: s.recentDeviceIds.filter((rid) => rid !== id),
           dockTabOrder: s.dockTabOrder.filter((tid) => tid !== id),
           activeDeviceId: s.activeDeviceId === id ? remaining[0]?.id ?? null : s.activeDeviceId,
