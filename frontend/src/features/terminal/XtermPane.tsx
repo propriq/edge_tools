@@ -39,6 +39,7 @@ interface XtermPaneProps {
   tabId: string;
   leaf: TermPaneLeaf;
   isFocused: boolean;
+  isHidden?: boolean;
 }
 
 const RESIZE_DEBOUNCE_MS = 80;
@@ -60,7 +61,13 @@ function remeasureXtermCharSize(term: Terminal): void {
   core?._charSizeService?.measure?.();
 }
 
-export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, isFocused }: XtermPaneProps) {
+export const XtermPane = memo(function XtermPane({
+  ownerDeviceId,
+  tabId,
+  leaf,
+  isFocused,
+  isHidden = false,
+}: XtermPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -68,6 +75,9 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
   // Tracks which backend session is already attached & hydrated on this xterm instance,
   // preventing duplicate scrollback replay when `bindPaneSession` updates `leaf.sessionId`.
   const attachedSessionRef = useRef<string | null>(null);
+  // Tracks which backend session has completed initial scrollback hydration so early
+  // ResizeObserver/effect timers never race a SIGWINCH ahead of `finishHydration`.
+  const hydratedSessionRef = useRef<string | null>(null);
   // Monotonic generation token so a cancelled/older mount's async scrollback IPC
   // can NEVER clobber a newer mount's live listener or attachedSessionRef (e.g. StrictMode / fast tab switch).
   const attachGenRef = useRef<number>(0);
@@ -130,6 +140,8 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
   isDrawerOpenRef.current = isDrawerOpen;
   const isFocusedRef = useRef(isFocused);
   isFocusedRef.current = isFocused;
+  const isHiddenRef = useRef(isHidden);
+  isHiddenRef.current = isHidden;
   const searchOpenRef = useRef(searchOpen);
   searchOpenRef.current = searchOpen;
   const isLocalDeviceRef = useRef(isLocalDevice);
@@ -153,7 +165,13 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
 
   const focusTerminalIfAllowed = useCallback(() => {
     const term = termRef.current;
-    if (!term || !isDrawerOpenRef.current || !isFocusedRef.current || searchOpenRef.current) {
+    if (
+      !term ||
+      !isDrawerOpenRef.current ||
+      !isFocusedRef.current ||
+      isHiddenRef.current ||
+      searchOpenRef.current
+    ) {
       return;
     }
     const state = useWorkbenchStore.getState();
@@ -281,6 +299,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
       const sid = sessionIdRef.current;
       const t = termRef.current;
       if (!sid || !t || !isTauriRuntime()) return;
+      if (hydratedSessionRef.current !== sid) return;
       const cols = t.cols;
       const rows = t.rows;
       const last = lastSentSizeRef.current;
@@ -295,6 +314,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
         const curSid = sessionIdRef.current;
         const curTerm = termRef.current;
         if (!curSid || !curTerm || !isTauriRuntime()) return;
+        if (hydratedSessionRef.current !== curSid) return;
         const curLast = lastSentSizeRef.current;
         if (
           !force &&
@@ -318,7 +338,15 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
     let settleFitTimer: number | null = null;
     let lastFitBox = { w: 0, h: 0 };
     const runFitNow = (opts?: FitSyncOptions) => {
-      if (!fitRef.current || !termRef.current || !isDrawerOpenRef.current) return;
+      if (
+        !fitRef.current ||
+        !termRef.current ||
+        !isDrawerOpenRef.current ||
+        isHiddenRef.current ||
+        isHydratingRef.current
+      ) {
+        return;
+      }
       const w = el.clientWidth;
       const h = el.clientHeight;
       if (h < 24 || w < 40) return;
@@ -539,6 +567,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
       unsubRef.current();
       unsubRef.current = () => {};
       attachedSessionRef.current = null;
+      hydratedSessionRef.current = null;
       fitAndSyncRef.current = () => {};
       syncViewportRef.current = () => {};
       textarea?.removeEventListener("compositionstart", onCompStart);
@@ -571,9 +600,9 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
     fitAndSyncRef.current({ forceFit: true, remeasureFont: true });
   }, [uiTheme, termTheme, fontSize, monoFont, logFontWeight]);
 
-  // Fit xterm when drawer opens, maximizes/restores, or switches dock position
+  // Fit xterm when drawer opens, maximizes/restores, switches dock position, or unzooms sibling pane
   useEffect(() => {
-    if (!isDrawerOpen) return;
+    if (!isDrawerOpen || isHidden) return;
     fitAndSyncRef.current({ forceFit: true });
     const settleFitTimer = window.setTimeout(() => {
       fitAndSyncRef.current({ forceFit: true });
@@ -581,14 +610,14 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
     return () => {
       window.clearTimeout(settleFitTimer);
     };
-  }, [isDrawerOpen, isDrawerMax, dockPos]);
+  }, [isDrawerOpen, isDrawerMax, dockPos, isHidden]);
 
   // Focus/blur xterm and blink cursor ONLY on the single active pane (kills N-1 idle repaint timers!)
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
-    term.options.cursorBlink = isFocused && isDrawerOpen;
-    if (!isDrawerOpen) {
+    term.options.cursorBlink = isFocused && isDrawerOpen && !isHidden;
+    if (!isDrawerOpen || isHidden) {
       term.blur();
       return;
     }
@@ -611,7 +640,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
       window.clearTimeout(earlyFocusTimer);
       window.clearTimeout(settleTimer);
     };
-  }, [isFocused, isDrawerOpen, searchOpen, focusTerminalIfAllowed]);
+  }, [isFocused, isDrawerOpen, isHidden, searchOpen, focusTerminalIfAllowed]);
 
   // Run buffer search whenever search query changes while open
   useEffect(() => {
@@ -666,6 +695,15 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
     const attachAndHydrate = async (sid: string, resetBeforeReplay: boolean) => {
       const myGen = ++attachGenRef.current;
       unsubRef.current();
+      hydratedSessionRef.current = null;
+      if (resizeTimerRef.current !== null) {
+        window.clearTimeout(resizeTimerRef.current);
+        resizeTimerRef.current = null;
+      }
+      if (redrawNudgeTimerRef.current !== null) {
+        window.clearTimeout(redrawNudgeTimerRef.current);
+        redrawNudgeTimerRef.current = null;
+      }
       let hydratedSeq: number | null = null;
 
       const unsubData = subscribeTerminalData(sid, (bytes, seq) => {
@@ -693,6 +731,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
           term.writeln(`\r\n\x1b[90m[${reason}]\x1b[0m`);
         }
         attachedSessionRef.current = null;
+        hydratedSessionRef.current = null;
         if (recoverable && !isLocalDeviceRef.current) {
           disconnectKindRef.current = "recoverable";
           setDisconnectState({
@@ -729,6 +768,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
         if (attachGenRef.current !== myGen || !termRef.current) return;
         isHydratingRef.current = false;
         hasRenderedHistoryRef.current = true;
+        hydratedSessionRef.current = sid;
         hydratedSeq = snap.seq;
         // Atomically drop chunks already included in `snap` and deliver strictly newer live chunks
         resumeTerminalSession(sid, snap.seq);
@@ -737,6 +777,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
           if (
             fitRef.current &&
             isDrawerOpenRef.current &&
+            !isHiddenRef.current &&
             el &&
             el.clientWidth >= 40 &&
             el.clientHeight >= 24
@@ -755,9 +796,12 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
             window.clearTimeout(redrawNudgeTimerRef.current);
             redrawNudgeTimerRef.current = null;
           }
-          if (snap.inAltScreen && snap.altTruncated && cols > 20) {
-            // Long-running live TUI whose static header/footer rotated out of the alt ring buffer:
-            // trigger a single SIGWINCH so htop/vim/tmux immediately repaints a crisp full screen.
+          const needsAltRedrawNudge =
+            snap.inAltScreen && cols > 20 && (snap.altTruncated || resetBeforeReplay);
+          if (needsAltRedrawNudge) {
+            // Re-attached or truncated live TUI (vim/htop/tmux): the remote kernel drops
+            // duplicate TIOCSWINSZ when cols/rows match, so nudge cols-1 -> cols to guarantee
+            // a clean SIGWINCH full-screen repaint at the exact current dimensions.
             void api.resizeTerminal(sid, cols - 1, rows);
             redrawNudgeTimerRef.current = window.setTimeout(() => {
               redrawNudgeTimerRef.current = null;
@@ -834,6 +878,7 @@ export const XtermPane = memo(function XtermPane({ ownerDeviceId, tabId, leaf, i
           unsubRef.current();
           unsubRef.current = () => {};
           attachedSessionRef.current = null;
+        hydratedSessionRef.current = null;
           // Fall straight through to Case 2 without clearing `leaf.sessionId` first so we don't
           // trigger a racing second `openTerminal` effect call on the same pane.
         }

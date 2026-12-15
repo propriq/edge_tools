@@ -95,9 +95,154 @@ export function removeLeaf(node: TermNode, targetPaneId: string): TermNode | nul
   return { ...node, a: nextA, b: nextB };
 }
 
+export interface LayoutRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface PaneLayoutEntry {
+  leaf: TermPaneLeaf;
+  rect: LayoutRect;
+}
+
+export interface SplitterLayoutEntry {
+  splitId: string;
+  dir: SplitDir;
+  ratio: number;
+  parentRect: LayoutRect;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface SplitTreeLayout {
+  panes: PaneLayoutEntry[];
+  splitters: SplitterLayoutEntry[];
+}
+
+export const MIN_SPLIT_RATIO = 0.18;
+export const MAX_SPLIT_RATIO = 0.82;
+
+export function clampSplitRatio(ratio: number): number {
+  return Math.max(MIN_SPLIT_RATIO, Math.min(MAX_SPLIT_RATIO, ratio));
+}
+
+/**
+ * Computes flat normalized [0..1] rects for every leaf pane and splitter divider in a split tree.
+ * Rendering panes in a flat keyed list using these rects prevents React from unmounting/remounting
+ * surviving `XtermPane` instances when a sibling pane is split, closed, or zoomed.
+ */
+export function computeSplitLayout(
+  node: TermNode,
+  ratioOverrides?: Record<string, number>,
+): SplitTreeLayout {
+  const panes: PaneLayoutEntry[] = [];
+  const splitters: SplitterLayoutEntry[] = [];
+
+  const visit = (cur: TermNode, rect: LayoutRect): void => {
+    if (cur.type === "leaf") {
+      panes.push({ leaf: cur, rect });
+      return;
+    }
+    const rawRatio = ratioOverrides?.[cur.id] ?? cur.ratio;
+    const ratio = clampSplitRatio(rawRatio);
+    if (cur.dir === "row") {
+      const aWidth = rect.width * ratio;
+      const splitX = rect.left + aWidth;
+      splitters.push({
+        splitId: cur.id,
+        dir: "row",
+        ratio,
+        parentRect: rect,
+        left: splitX,
+        top: rect.top,
+        width: 0,
+        height: rect.height,
+      });
+      visit(cur.a, {
+        left: rect.left,
+        top: rect.top,
+        width: aWidth,
+        height: rect.height,
+      });
+      visit(cur.b, {
+        left: splitX,
+        top: rect.top,
+        width: rect.width - aWidth,
+        height: rect.height,
+      });
+    } else {
+      const aHeight = rect.height * ratio;
+      const splitY = rect.top + aHeight;
+      splitters.push({
+        splitId: cur.id,
+        dir: "col",
+        ratio,
+        parentRect: rect,
+        left: rect.left,
+        top: splitY,
+        width: rect.width,
+        height: 0,
+      });
+      visit(cur.a, {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: aHeight,
+      });
+      visit(cur.b, {
+        left: rect.left,
+        top: splitY,
+        width: rect.width,
+        height: rect.height - aHeight,
+      });
+    }
+  };
+
+  visit(node, { left: 0, top: 0, width: 1, height: 1 });
+  return { panes, splitters };
+}
+
+/**
+ * Returns panes in a stable append-only DOM order based on `previousOrder`:
+ * existing panes keep their exact relative indices (preventing DOM `insertBefore` moves
+ * when a sibling is inserted to the left/top), while removed panes are pruned and new panes
+ * are appended at the end. Visual placement is driven purely by each entry's absolute rect.
+ */
+export function orderPanesStably(
+  panes: PaneLayoutEntry[],
+  previousOrder: readonly string[],
+): { ordered: PaneLayoutEntry[]; nextOrder: string[] } {
+  const byId = new Map<string, PaneLayoutEntry>();
+  for (const entry of panes) {
+    byId.set(entry.leaf.id, entry);
+  }
+  const ordered: PaneLayoutEntry[] = [];
+  const nextOrder: string[] = [];
+  for (const id of previousOrder) {
+    const entry = byId.get(id);
+    if (entry) {
+      ordered.push(entry);
+      nextOrder.push(id);
+      byId.delete(id);
+    }
+  }
+  for (const entry of panes) {
+    if (byId.has(entry.leaf.id)) {
+      ordered.push(entry);
+      nextOrder.push(entry.leaf.id);
+      byId.delete(entry.leaf.id);
+    }
+  }
+  return { ordered, nextOrder };
+}
+
 export function setSplitRatio(node: TermNode, splitId: string, ratio: number): TermNode {
   if (node.type === "leaf") return node;
-  const clamped = Math.max(0.18, Math.min(0.82, ratio));
+  const clamped = clampSplitRatio(ratio);
   if (node.id === splitId) {
     return { ...node, ratio: clamped };
   }

@@ -116,10 +116,6 @@ export const TerminalDrawer = memo(function TerminalDrawer() {
       : null;
   const leaves = activeTab ? collectLeaves(activeTab.root) : [];
   const isSplit = leaves.length > 1;
-  const zoomedLeaf =
-    activeTab && activeTab.zoomedPaneId
-      ? findLeaf(activeTab.root, activeTab.zoomedPaneId)
-      : null;
 
   // Keep newly created / active terminal tab scrolled into view horizontally without touching outer ancestors
   useEffect(() => {
@@ -401,9 +397,10 @@ export const TerminalDrawer = memo(function TerminalDrawer() {
             <div className="dock-stage">
               {activeTab && (
                 <SplitNodeView
+                  key={activeTab.id}
                   ownerDeviceId={activeDeviceId}
                   tabId={activeTab.id}
-                  node={zoomedLeaf || activeTab.root}
+                  node={activeTab.root}
                   focusPaneId={activeTab.focusPaneId}
                   zoomedPaneId={activeTab.zoomedPaneId}
                   isSplitRoot={isSplit}

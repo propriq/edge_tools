@@ -137,10 +137,14 @@ impl ScrollbackState {
     pub fn snapshot(&self) -> ScrollbackSnapshot {
         let normal_raw: Vec<u8> = self.normal_bytes.iter().copied().collect();
         let normal_clean = sanitize_scrollback_head(&normal_raw, self.normal_truncated);
+        let pending_esc = self.pending_escape_bytes();
 
         if !self.in_alt_screen {
+            let mut bytes = Vec::with_capacity(normal_clean.len() + pending_esc.len());
+            bytes.extend_from_slice(normal_clean);
+            bytes.extend_from_slice(&pending_esc);
             return ScrollbackSnapshot {
-                bytes: normal_clean.to_vec(),
+                bytes,
                 seq: self.seq,
                 in_alt_screen: false,
                 alt_truncated: false,
@@ -151,16 +155,42 @@ impl ScrollbackState {
         let alt_clean = sanitize_alt_scrollback_head(&alt_raw, self.alt_truncated);
         let enter_seq = format!("\x1b[?{}h", self.alt_enter_mode);
 
-        let mut bytes = Vec::with_capacity(normal_clean.len() + enter_seq.len() + alt_clean.len());
+        let mut bytes = Vec::with_capacity(
+            normal_clean.len() + enter_seq.len() + alt_clean.len() + pending_esc.len(),
+        );
         bytes.extend_from_slice(normal_clean);
         bytes.extend_from_slice(enter_seq.as_bytes());
         bytes.extend_from_slice(alt_clean);
+        bytes.extend_from_slice(&pending_esc);
 
         ScrollbackSnapshot {
             bytes,
             seq: self.seq,
             in_alt_screen: true,
             alt_truncated: self.alt_truncated,
+        }
+    }
+
+    /// Returns any buffered incomplete escape prefix held in `self.parse_state` that has not
+    /// been flushed into `normal_bytes`/`alt_bytes` yet. Appending it to `snapshot()` guarantees
+    /// that a subsequent live chunk (`seq > snap.seq`) completing a split CSI/ESC sequence never
+    /// renders raw tail fragments (like `34H`) as literal text.
+    fn pending_escape_bytes(&self) -> Vec<u8> {
+        match &self.parse_state {
+            ParseState::Ground | ParseState::Osc | ParseState::DcsString => Vec::new(),
+            ParseState::Esc | ParseState::OscEsc | ParseState::DcsStringEsc => vec![0x1b],
+            ParseState::EscIntermediate(buf) => {
+                let mut out = Vec::with_capacity(1 + buf.len());
+                out.push(0x1b);
+                out.extend_from_slice(buf);
+                out
+            }
+            ParseState::Csi(buf) => {
+                let mut out = Vec::with_capacity(2 + buf.len());
+                out.extend_from_slice(b"\x1b[");
+                out.extend_from_slice(buf);
+                out
+            }
         }
     }
 
@@ -640,5 +670,32 @@ mod tests {
 
         // Must never emit `?1049l` on the normal buffer.
         assert!(!seq.contains("?1049l"));
+    }
+
+    #[test]
+    fn snapshot_preserves_incomplete_escape_prefix_across_chunk_boundary() {
+        let mut sb = ScrollbackState::new();
+        sb.append(b"prompt$ vim\r\n\x1b[?1049h\x1b[1;1Hline1");
+
+        // Chunk 1 ends mid-CSI (`\x1b[12;`) right when frontend takes a scrollback snapshot
+        let seq1 = sb.append(b"\x1b[12;");
+        let snap1 = sb.snapshot();
+        assert_eq!(snap1.seq, seq1);
+        assert!(snap1.in_alt_screen);
+        assert!(snap1.bytes.ends_with(b"\x1b[12;"));
+
+        // Replaying snap1 followed by live chunk 2 (`34Hline2`) yields an intact `\x1b[12;34H`!
+        let mut combined = snap1.bytes.clone();
+        combined.extend_from_slice(b"34Hline2");
+        assert!(combined.ends_with(b"\x1b[12;34Hline2"));
+
+        // Normal screen mid-ESC + OSC-ESC boundaries are also preserved
+        let mut sb_norm = ScrollbackState::new();
+        sb_norm.append(b"hello\x1b]0;title\x1b");
+        assert_eq!(sb_norm.snapshot().bytes, b"hello\x1b]0;title\x1b");
+
+        let mut sb_inter = ScrollbackState::new();
+        sb_inter.append(b"abc\x1b(");
+        assert_eq!(sb_inter.snapshot().bytes, b"abc\x1b(");
     }
 }

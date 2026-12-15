@@ -3,6 +3,8 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   collectLeaves,
+  computeSplitLayout,
+  orderPanesStably,
   removeLeaf,
   setSplitRatio,
   splitLeaf,
@@ -66,6 +68,102 @@ describe("Recursive Terminal Split Tree", () => {
     const afterRemove = removeLeaf(s2, "p2");
     expect(afterRemove).not.toBeNull();
     expect(collectLeaves(afterRemove!).map((l) => l.id)).toEqual(["p1", "p3"]);
+  });
+
+  it("computes flat split rects and preserves stable DOM pane order across left-split and right-close", () => {
+    const p1: TermPaneLeaf = {
+      type: "leaf",
+      id: "p1",
+      deviceId: "dev-1",
+      sessionId: "s1",
+      title: "shell",
+    };
+    const p2: TermPaneLeaf = {
+      type: "leaf",
+      id: "p2",
+      deviceId: "dev-1",
+      sessionId: "s2",
+      title: "shell 2",
+    };
+    const p3: TermPaneLeaf = {
+      type: "leaf",
+      id: "p3",
+      deviceId: "dev-1",
+      sessionId: "s3",
+      title: "shell 3",
+    };
+
+    // Single leaf occupies full [0..1] stage
+    const single = computeSplitLayout(p1);
+    expect(single.splitters).toEqual([]);
+    expect(single.panes).toEqual([
+      { leaf: p1, rect: { left: 0, top: 0, width: 1, height: 1 } },
+    ]);
+    let order = orderPanesStably(single.panes, []).nextOrder;
+    expect(order).toEqual(["p1"]);
+
+    // Splitting p2 to the LEFT of p1 places p2 visually at left=0, but keeps p1 first in DOM order!
+    const leftSplit = splitLeaf(p1, "p1", "left", p2, "sp-1");
+    const leftLayout = computeSplitLayout(leftSplit, { "sp-1": 0.4 });
+    expect(leftLayout.splitters).toHaveLength(1);
+    expect(leftLayout.splitters[0]).toMatchObject({
+      splitId: "sp-1",
+      dir: "row",
+      ratio: 0.4,
+      left: 0.4,
+      top: 0,
+      height: 1,
+    });
+    const orderedAfterLeftSplit = orderPanesStably(leftLayout.panes, order);
+    order = orderedAfterLeftSplit.nextOrder;
+    expect(order).toEqual(["p1", "p2"]);
+    expect(orderedAfterLeftSplit.ordered[0].rect).toEqual({
+      left: 0.4,
+      top: 0,
+      width: 0.6,
+      height: 1,
+    });
+    expect(orderedAfterLeftSplit.ordered[1].rect).toEqual({
+      left: 0,
+      top: 0,
+      width: 0.4,
+      height: 1,
+    });
+
+    // Nested bottom split on p1 + closing p2 collapses cleanly back to p1/p3 without reordering p1
+    const nested = splitLeaf(leftSplit, "p1", "bottom", p3, "sp-2");
+    const nestedOrdered = orderPanesStably(computeSplitLayout(nested).panes, order);
+    order = nestedOrdered.nextOrder;
+    expect(order).toEqual(["p1", "p2", "p3"]);
+
+    const afterCloseRight = removeLeaf(nested, "p2")!;
+    const collapsed = computeSplitLayout(afterCloseRight);
+    const collapsedOrdered = orderPanesStably(collapsed.panes, order);
+    expect(collapsedOrdered.nextOrder).toEqual(["p1", "p3"]);
+    expect(collapsedOrdered.ordered[0].rect).toEqual({
+      left: 0,
+      top: 0,
+      width: 1,
+      height: 0.5,
+    });
+    expect(collapsedOrdered.ordered[1].rect).toEqual({
+      left: 0,
+      top: 0.5,
+      width: 1,
+      height: 0.5,
+    });
+
+    // Closing p3 leaves p1 alone at full stage width while keeping index 0
+    const backToSingle = removeLeaf(afterCloseRight, "p3")!;
+    const finalLayout = computeSplitLayout(backToSingle);
+    const finalOrdered = orderPanesStably(finalLayout.panes, collapsedOrdered.nextOrder);
+    expect(finalOrdered.nextOrder).toEqual(["p1"]);
+    expect(finalOrdered.ordered[0].rect).toEqual({
+      left: 0,
+      top: 0,
+      width: 1,
+      height: 1,
+    });
   });
 });
 

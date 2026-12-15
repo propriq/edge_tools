@@ -391,24 +391,19 @@ body.resizing .splitter { transition: none !important; }
   flex-shrink: 0;
 }
 
-/* Recursive split terminal stage */
+/* Flat-rect split terminal stage (keeps surviving XtermPane DOM/instances mounted across split/close/zoom) */
 .dock-stage { flex: 1; min-height: 0; display: flex; position: relative; overflow: clip; }
-.tsplit { flex: 1; min-width: 0; min-height: 0; display: flex; width: 100%; height: 100%; }
-.tsplit-row { flex-direction: row; }
-.tsplit-col { flex-direction: column; }
-.tsplit-a, .tsplit-b { min-width: 0; min-height: 0; display: flex; }
-.tsplit-row > .tsplit-a { flex: 0 0 var(--tratio, 50%); }
-.tsplit-row > .tsplit-b { flex: 1 1 0; }
-.tsplit-col > .tsplit-a { flex: 0 0 var(--tratio, 50%); }
-.tsplit-col > .tsplit-b { flex: 1 1 0; }
-.tsplitter { flex-shrink: 0; position: relative; background: var(--term-border); z-index: 3; transition: background 0.12s; }
-.tsplitter.row { width: 1px; cursor: col-resize; }
-.tsplitter.col { height: 1px; cursor: row-resize; }
+.tsplit-stage { flex: 1; min-width: 0; min-height: 0; position: relative; width: 100%; height: 100%; overflow: hidden; }
+.tsplitter { position: absolute; background: var(--term-border); z-index: 5; transition: background 0.12s; }
+.tsplitter.row { width: 1px; cursor: col-resize; transform: translateX(-0.5px); }
+.tsplitter.col { height: 1px; cursor: row-resize; transform: translateY(-0.5px); }
 .tsplitter.row::after { content: ""; position: absolute; inset: 0 -4px; }
 .tsplitter.col::after { content: ""; position: absolute; inset: -4px 0; }
 .tsplitter:hover { background: var(--accent); }
 
-.tpane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; background: var(--term-bg); }
+.tpane { position: absolute; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--term-bg); z-index: 1; overflow: hidden; }
+.tpane.is-zoomed { z-index: 4; }
+.tpane.is-hidden { visibility: hidden; pointer-events: none; z-index: 0; }
 .tpane.is-split.is-focus { box-shadow: inset 0 1.5px 0 var(--accent); }
 .tpane-bar {
   height: 24px; flex-shrink: 0; display: flex; align-items: center; gap: 6px; padding: 0 5px 0 9px;

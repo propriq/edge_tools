@@ -1,12 +1,15 @@
-import { memo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { describeRuntime } from "../../core/runtimeHelpers";
 import {
+  clampSplitRatio,
+  computeSplitLayout,
   detectDropQuadrant,
+  orderPanesStably,
   type DropQuadrant,
+  type SplitterLayoutEntry,
   type TermNode,
   type TermPaneLeaf,
-  type TermSplitNode,
 } from "../../core/splitTree";
 import { useWorkbenchStore } from "../../store/useWorkbenchStore";
 import { XtermPane } from "./XtermPane";
@@ -26,96 +29,6 @@ const QUADRANT_LABELS: Record<DropQuadrant, string> = {
   top: "上方分屏",
   bottom: "下方分屏",
 };
-
-interface SplitBranchProps {
-  ownerDeviceId: string;
-  tabId: string;
-  node: TermSplitNode;
-  focusPaneId: string;
-  zoomedPaneId: string | null;
-}
-
-const SplitBranch = memo(function SplitBranch({
-  ownerDeviceId,
-  tabId,
-  node,
-  focusPaneId,
-  zoomedPaneId,
-}: SplitBranchProps) {
-  const setTerminalSplitRatio = useWorkbenchStore((s) => s.setTerminalSplitRatio);
-  const splitContainerRef = useRef<HTMLDivElement>(null);
-
-  const handleSplitterMouseDown = (e: React.MouseEvent) => {
-    e.preventDefault();
-    const box = splitContainerRef.current;
-    if (!box) return;
-    document.body.classList.add("resizing", node.dir === "row" ? "col" : "row");
-    let latestRatio = node.ratio;
-    let rafId: number | null = null;
-    const rect = box.getBoundingClientRect();
-    const onMove = (ev: MouseEvent) => {
-      const raw =
-        node.dir === "row"
-          ? (ev.clientX - rect.left) / Math.max(1, rect.width)
-          : (ev.clientY - rect.top) / Math.max(1, rect.height);
-      latestRatio = Math.max(0.15, Math.min(0.85, raw));
-      if (rafId === null) {
-        rafId = requestAnimationFrame(() => {
-          rafId = null;
-          box.style.setProperty("--tratio", `${(latestRatio * 100).toFixed(2)}%`);
-        });
-      }
-    };
-    const onUp = () => {
-      if (rafId !== null) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-      }
-      document.body.classList.remove("resizing", "col", "row");
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-      setTerminalSplitRatio(ownerDeviceId, tabId, node.id, latestRatio);
-      window.dispatchEvent(new CustomEvent("et:layout-settled"));
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-  };
-
-  return (
-    <div
-      ref={splitContainerRef}
-      className={`tsplit tsplit-${node.dir}`}
-      style={{ ["--tratio" as string]: `${Math.round(node.ratio * 100)}%` }}
-    >
-      <div className="tsplit-a">
-        <SplitNodeView
-          ownerDeviceId={ownerDeviceId}
-          tabId={tabId}
-          node={node.a}
-          focusPaneId={focusPaneId}
-          zoomedPaneId={zoomedPaneId}
-          isSplitRoot={true}
-        />
-      </div>
-      <div
-        className={`tsplitter ${node.dir}`}
-        title="拖动调节分屏比例，双击平分"
-        onMouseDown={handleSplitterMouseDown}
-        onDoubleClick={() => setTerminalSplitRatio(ownerDeviceId, tabId, node.id, 0.5)}
-      />
-      <div className="tsplit-b">
-        <SplitNodeView
-          ownerDeviceId={ownerDeviceId}
-          tabId={tabId}
-          node={node.b}
-          focusPaneId={focusPaneId}
-          zoomedPaneId={zoomedPaneId}
-          isSplitRoot={true}
-        />
-      </div>
-    </div>
-  );
-});
 
 interface LeafPaneHeaderProps {
   ownerDeviceId: string;
@@ -193,8 +106,13 @@ interface LeafPaneViewProps {
   tabId: string;
   leaf: TermPaneLeaf;
   focusPaneId: string;
-  zoomedPaneId: string | null;
+  isZoomed: boolean;
+  isHidden: boolean;
   isSplitRoot: boolean;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
 }
 
 const LeafPaneView = memo(function LeafPaneView({
@@ -202,8 +120,13 @@ const LeafPaneView = memo(function LeafPaneView({
   tabId,
   leaf,
   focusPaneId,
-  zoomedPaneId,
+  isZoomed,
+  isHidden,
   isSplitRoot,
+  left,
+  top,
+  width,
+  height,
 }: LeafPaneViewProps) {
   const focusTerminalPane = useWorkbenchStore((s) => s.focusTerminalPane);
   const splitTerminalPane = useWorkbenchStore((s) => s.splitTerminalPane);
@@ -211,7 +134,6 @@ const LeafPaneView = memo(function LeafPaneView({
 
   const isFocus = focusPaneId === leaf.id;
   const isOther = leaf.deviceId !== ownerDeviceId;
-  const isZoomed = zoomedPaneId === leaf.id;
 
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
     const types = Array.from(e.dataTransfer.types);
@@ -262,8 +184,15 @@ const LeafPaneView = memo(function LeafPaneView({
       data-drop-term-tab={tabId}
       data-drop-term-owner={ownerDeviceId}
       className={`tpane ${isSplitRoot ? "is-split" : ""} ${isFocus ? "is-focus" : ""} ${
-        dropQuad ? `is-over q-${dropQuad}` : ""
-      }`}
+        isZoomed ? "is-zoomed" : ""
+      } ${isHidden ? "is-hidden" : ""} ${dropQuad ? `is-over q-${dropQuad}` : ""}`}
+      style={{
+        left: `${left * 100}%`,
+        top: `${top * 100}%`,
+        width: `${width * 100}%`,
+        height: `${height * 100}%`,
+      }}
+      aria-hidden={isHidden || undefined}
       onMouseDown={() => focusTerminalPane(ownerDeviceId, tabId, leaf.id)}
       onDragOver={handleDragOver}
       onDragLeave={() => setDropQuad(null)}
@@ -284,7 +213,8 @@ const LeafPaneView = memo(function LeafPaneView({
         ownerDeviceId={ownerDeviceId}
         tabId={tabId}
         leaf={leaf}
-        isFocused={isFocus}
+        isFocused={isFocus && !isHidden}
+        isHidden={isHidden}
       />
 
       {dropQuad && <div className="tpane-drop">{QUADRANT_LABELS[dropQuad]}</div>}
@@ -292,26 +222,151 @@ const LeafPaneView = memo(function LeafPaneView({
   );
 });
 
-export const SplitNodeView = memo(function SplitNodeView(props: SplitNodeViewProps) {
-  if (props.node.type === "split") {
-    return (
-      <SplitBranch
-        ownerDeviceId={props.ownerDeviceId}
-        tabId={props.tabId}
-        node={props.node}
-        focusPaneId={props.focusPaneId}
-        zoomedPaneId={props.zoomedPaneId}
-      />
-    );
-  }
+export const SplitNodeView = memo(function SplitNodeView({
+  ownerDeviceId,
+  tabId,
+  node,
+  focusPaneId,
+  zoomedPaneId,
+  isSplitRoot,
+}: SplitNodeViewProps) {
+  const setTerminalSplitRatio = useWorkbenchStore((s) => s.setTerminalSplitRatio);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const paneOrderRef = useRef<string[]>([]);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const [dragRatio, setDragRatio] = useState<{ splitId: string; ratio: number } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const layout = useMemo(
+    () =>
+      computeSplitLayout(
+        node,
+        dragRatio ? { [dragRatio.splitId]: dragRatio.ratio } : undefined,
+      ),
+    [node, dragRatio],
+  );
+
+  const { ordered: orderedPanes, nextOrder } = orderPanesStably(
+    layout.panes,
+    paneOrderRef.current,
+  );
+  paneOrderRef.current = nextOrder;
+
+  const hasValidZoom = Boolean(
+    zoomedPaneId && orderedPanes.some((entry) => entry.leaf.id === zoomedPaneId),
+  );
+
+  const handleSplitterMouseDown = useCallback(
+    (e: React.MouseEvent, sp: SplitterLayoutEntry) => {
+      e.preventDefault();
+      const stage = stageRef.current;
+      if (!stage) return;
+
+      dragCleanupRef.current?.();
+
+      const stageRect = stage.getBoundingClientRect();
+      const parentLeft = stageRect.left + sp.parentRect.left * stageRect.width;
+      const parentWidth = Math.max(1, sp.parentRect.width * stageRect.width);
+      const parentTop = stageRect.top + sp.parentRect.top * stageRect.height;
+      const parentHeight = Math.max(1, sp.parentRect.height * stageRect.height);
+
+      document.body.classList.add("resizing", sp.dir === "row" ? "col" : "row");
+      let latestRatio = sp.ratio;
+      let rafId: number | null = null;
+
+      const onMove = (ev: MouseEvent) => {
+        const raw =
+          sp.dir === "row"
+            ? (ev.clientX - parentLeft) / parentWidth
+            : (ev.clientY - parentTop) / parentHeight;
+        latestRatio = clampSplitRatio(raw);
+        if (rafId === null) {
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            setDragRatio({ splitId: sp.splitId, ratio: latestRatio });
+          });
+        }
+      };
+
+      const cleanup = () => {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        document.body.classList.remove("resizing", "col", "row");
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+        if (dragCleanupRef.current === cleanup) {
+          dragCleanupRef.current = null;
+        }
+      };
+
+      const onUp = () => {
+        cleanup();
+        setDragRatio(null);
+        setTerminalSplitRatio(ownerDeviceId, tabId, sp.splitId, latestRatio);
+        window.dispatchEvent(new CustomEvent("et:layout-settled"));
+      };
+
+      dragCleanupRef.current = cleanup;
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    },
+    [ownerDeviceId, tabId, setTerminalSplitRatio],
+  );
+
   return (
-    <LeafPaneView
-      ownerDeviceId={props.ownerDeviceId}
-      tabId={props.tabId}
-      leaf={props.node}
-      focusPaneId={props.focusPaneId}
-      zoomedPaneId={props.zoomedPaneId}
-      isSplitRoot={props.isSplitRoot}
-    />
+    <div ref={stageRef} className="tsplit-stage">
+      {orderedPanes.map(({ leaf, rect }) => {
+        const isZoomed = hasValidZoom && leaf.id === zoomedPaneId;
+        const isHidden = hasValidZoom && !isZoomed;
+        return (
+          <LeafPaneView
+            key={leaf.id}
+            ownerDeviceId={ownerDeviceId}
+            tabId={tabId}
+            leaf={leaf}
+            focusPaneId={focusPaneId}
+            isZoomed={isZoomed}
+            isHidden={isHidden}
+            isSplitRoot={isSplitRoot}
+            left={isZoomed ? 0 : rect.left}
+            top={isZoomed ? 0 : rect.top}
+            width={isZoomed ? 1 : rect.width}
+            height={isZoomed ? 1 : rect.height}
+          />
+        );
+      })}
+
+      {!hasValidZoom &&
+        layout.splitters.map((sp) => (
+          <div
+            key={sp.splitId}
+            className={`tsplitter ${sp.dir}`}
+            style={
+              sp.dir === "row"
+                ? {
+                    left: `${sp.left * 100}%`,
+                    top: `${sp.top * 100}%`,
+                    height: `${sp.height * 100}%`,
+                  }
+                : {
+                    left: `${sp.left * 100}%`,
+                    top: `${sp.top * 100}%`,
+                    width: `${sp.width * 100}%`,
+                  }
+            }
+            title="拖动调节分屏比例，双击平分"
+            onMouseDown={(e) => handleSplitterMouseDown(e, sp)}
+            onDoubleClick={() => setTerminalSplitRatio(ownerDeviceId, tabId, sp.splitId, 0.5)}
+          />
+        ))}
+    </div>
   );
 });
