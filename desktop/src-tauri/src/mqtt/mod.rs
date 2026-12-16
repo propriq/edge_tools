@@ -1,4 +1,10 @@
+pub mod periodic;
 pub mod transport;
+
+pub use periodic::{
+    render_publish_template, MqttPeriodicDeviceEvent, MqttPeriodicDeviceState,
+    MqttPeriodicStartInput, MqttPeriodicTaskSnapshot, MqttPeriodicTaskStats,
+};
 
 use crate::error::{AppError, AppResult};
 use crate::storage::{
@@ -8,7 +14,7 @@ use crate::storage::{
 use crate::tunnel::{ForwardPurpose, PortForwardService};
 use serde::{Deserialize, Serialize};
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -102,9 +108,15 @@ fn record_approx_bytes(rec: &MqttMessageRecord) -> usize {
     rec.payload.len() + rec.topic.len() + rec.subtopic.len() + 192
 }
 
+static NEXT_MQTT_CONN_GEN: AtomicU64 = AtomicU64::new(1);
+
 pub trait MqttEventSink: Send + Sync {
     fn emit_summary(&self, summary: MqttDeviceSummary);
     fn emit_active_devices(&self, _active_device_ids: Vec<String>) {}
+    fn emit_periodic_tasks(&self, _event: MqttPeriodicDeviceEvent) {}
+    fn accepts_mqtt_events(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -888,7 +900,8 @@ fn slice_deque_arcs(
     (out, latest_seq, total_count, buffered_count, more_available)
 }
 
-struct ActiveConnection {
+pub(super) struct ActiveConnection {
+    pub(super) conn_gen: u64,
     client: MqttClientHandle,
     cancel: CancellationToken,
     subscribed_filters: Mutex<HashMap<String, u8>>,
@@ -929,6 +942,8 @@ pub struct MqttService {
     sessions: Arc<Mutex<HashMap<String, Arc<DeviceMqttSession>>>>,
     policy: Arc<Mutex<MqttBufferPolicy>>,
     focused_device_id: Arc<Mutex<Option<String>>>,
+    periodic: Arc<Mutex<periodic::PeriodicRegistry>>,
+    single_publish_seq: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl MqttService {
@@ -944,6 +959,8 @@ impl MqttService {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             policy: Arc::new(Mutex::new(MqttBufferPolicy::default())),
             focused_device_id: Arc::new(Mutex::new(None)),
+            periodic: Arc::new(Mutex::new(periodic::PeriodicRegistry::default())),
+            single_publish_seq: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1347,6 +1364,7 @@ impl MqttService {
         let cancel = CancellationToken::new();
 
         let active = Arc::new(ActiveConnection {
+            conn_gen: NEXT_MQTT_CONN_GEN.fetch_add(1, Ordering::Relaxed),
             client: client.clone(),
             cancel: cancel.clone(),
             subscribed_filters: Mutex::new(HashMap::new()),
@@ -1511,6 +1529,10 @@ impl MqttService {
                                 bufs.connected_since_ms = None;
                             }
                             sink.emit_summary(sess.summary());
+                            svc_clone.stop_periodic_for_device(
+                                &dev_id,
+                                Some("Broker 连接中断，循环任务已自动停止"),
+                            );
                             if stop_now {
                                 svc_clone.notify_active_devices();
                                 break;
@@ -1547,6 +1569,10 @@ impl MqttService {
                     let summary = bufs.build_summary(&dev_id);
                     drop(bufs);
                     sink.emit_summary(summary);
+                    svc_clone.stop_periodic_for_device(
+                        &dev_id,
+                        Some("MQTT 连接已断开，循环任务已自动停止"),
+                    );
                     svc_clone.notify_active_devices();
                 }
                 if let Some(fid) = conn_ref.forward_id.as_deref() {
@@ -1560,10 +1586,12 @@ impl MqttService {
 
     async fn disconnect_socket_only(&self, device_id: &str) {
         let session = self.sessions.lock().unwrap().get(device_id).cloned();
-        let Some(sess) = session else {
-            return;
-        };
-        let active = sess.conn.lock().unwrap().take();
+        let active = session
+            .as_ref()
+            .and_then(|sess| sess.conn.lock().unwrap().take());
+        // Invalidate the active connection FIRST so no concurrent periodic task can bind to it,
+        // then cancel any periodic runners already bound to the old connection.
+        self.stop_periodic_for_device(device_id, Some("MQTT 连接已断开，循环任务已自动停止"));
         if let Some(conn) = active {
             conn.cancel.cancel();
             let _ = tokio::time::timeout(
@@ -1575,6 +1603,16 @@ impl MqttService {
                 self.tunnels.close_forward(fid).await;
             }
         }
+    }
+
+    /// Fully purge all in-memory MQTT state for a deleted device (connection, buffers,
+    /// periodic publish tasks, and single-publish sequence counters).
+    pub async fn purge_device(&self, device_id: &str) {
+        self.disconnect_socket_only(device_id).await;
+        self.sessions.lock().unwrap().remove(device_id);
+        self.periodic.lock().unwrap().purge_device(device_id);
+        self.single_publish_seq.lock().unwrap().remove(device_id);
+        self.notify_active_devices();
     }
 
     pub async fn disconnect(&self, device_id: &str) -> AppResult<MqttDeviceSummary> {
@@ -1648,6 +1686,7 @@ impl MqttService {
     }
 
     pub async fn disconnect_all(&self) {
+        self.stop_all_periodic_tasks(None);
         let device_ids: Vec<String> = self.sessions.lock().unwrap().keys().cloned().collect();
         let mut set = tokio::task::JoinSet::new();
         for did in device_ids {
@@ -1837,6 +1876,55 @@ impl MqttService {
         result
     }
 
+    pub(super) fn get_connected_handle(&self, device_id: &str) -> AppResult<Arc<ActiveConnection>> {
+        let session = self.sessions.lock().unwrap().get(device_id).cloned();
+        let Some(sess) = session else {
+            return Err(AppError::Offline("当前设备尚未连接 MQTT Broker".into()));
+        };
+        let conn = {
+            let bufs = sess.buffers.lock().unwrap();
+            if bufs.state != "connected" {
+                None
+            } else {
+                sess.conn.lock().unwrap().clone()
+            }
+        };
+        conn.ok_or_else(|| AppError::Offline("当前设备尚未连接 MQTT Broker".into()))
+    }
+
+    pub(super) fn is_conn_gen_live(&self, device_id: &str, expected_conn_gen: u64) -> bool {
+        self.get_connected_handle(device_id)
+            .is_ok_and(|c| c.conn_gen == expected_conn_gen)
+    }
+
+    pub(super) fn get_bound_connected_handle(
+        &self,
+        device_id: &str,
+        expected_conn_gen: u64,
+    ) -> AppResult<Arc<ActiveConnection>> {
+        let conn = self.get_connected_handle(device_id)?;
+        if conn.conn_gen != expected_conn_gen {
+            return Err(AppError::Offline(
+                "MQTT 连接已切换或重连，旧循环任务已自动停止".into(),
+            ));
+        }
+        Ok(conn)
+    }
+
+    pub(super) async fn publish_on_conn(
+        conn: &ActiveConnection,
+        clean_topic: &str,
+        rendered_payload: &str,
+        qos: u8,
+        retain: bool,
+    ) -> AppResult<()> {
+        conn.client
+            .publish(clean_topic, qos.min(2), retain, rendered_payload.as_bytes())
+            .await
+            .map_err(|e| AppError::Io(format!("发布 MQTT 消息失败: {e}")))?;
+        Ok(())
+    }
+
     pub async fn publish(
         &self,
         device_id: &str,
@@ -1845,25 +1933,16 @@ impl MqttService {
         qos: u8,
         retain: bool,
     ) -> AppResult<()> {
-        let clean_topic = topic.trim();
-        if clean_topic.is_empty() {
-            return Err(AppError::InvalidInput("发布 Topic 不能为空".into()));
-        }
-        if clean_topic.contains('#') || clean_topic.contains('+') {
-            return Err(AppError::InvalidInput("发布 Topic 不能包含通配符 # 或 +".into()));
-        }
-        let session = self.get_or_create_session(device_id)?;
-        let conn = session
-            .conn
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| AppError::Offline("当前设备尚未连接 MQTT Broker".into()))?;
-        conn.client
-            .publish(clean_topic, qos, retain, payload.as_bytes())
-            .await
-            .map_err(|e| AppError::Io(format!("发布 MQTT 消息失败: {e}")))?;
-        Ok(())
+        let clean_topic = periodic::validate_publish_topic(topic)?;
+        let conn = self.get_connected_handle(device_id)?;
+        let next_seq = {
+            let mut map = self.single_publish_seq.lock().unwrap();
+            let entry = map.entry(device_id.to_string()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        let rendered = render_publish_template(payload, next_seq);
+        Self::publish_on_conn(&conn, clean_topic, &rendered, qos, retain).await
     }
 
     pub fn format_broker_label(broker: &MqttBrokerRecord) -> String {

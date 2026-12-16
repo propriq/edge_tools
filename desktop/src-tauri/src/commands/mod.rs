@@ -26,7 +26,9 @@ pub use updater::*;
 use crate::error::{AppError, AppResult};
 use crate::files::{FileService, TransferEventSink, TransferJob, TransferManager};
 use crate::logs::{LogChunkEvent, LogEventSink, LogService, LogStreamStatusEvent};
-use crate::mqtt::{MqttDeviceSummary, MqttEventSink, MqttService};
+use crate::mqtt::{
+    MqttDeviceSummary, MqttEventSink, MqttPeriodicDeviceEvent, MqttService,
+};
 use crate::runtime::{DeviceRuntimeManager, DeviceRuntimeSnapshot, RuntimeEventSink};
 use crate::storage::{LegacyImportReport, Storage};
 use crate::terminal::{TerminalDataEvent, TerminalEventSink, TerminalExitEvent, TerminalService};
@@ -210,6 +212,22 @@ impl MqttEventSink for TauriEventBridge {
         let _ = self
             .app
             .emit_to("main", "mqtt:active-devices", active_device_ids);
+    }
+
+    fn accepts_mqtt_events(&self) -> bool {
+        if self.shutdown.is_cancelled() {
+            return false;
+        }
+        tauri::Manager::get_webview_window(&self.app, "mqtt")
+            .and_then(|win| win.is_visible().ok())
+            .unwrap_or(false)
+    }
+
+    fn emit_periodic_tasks(&self, event: MqttPeriodicDeviceEvent) {
+        if !self.accepts_mqtt_events() {
+            return;
+        }
+        let _ = self.app.emit_to("mqtt", "mqtt:periodic-tasks", event);
     }
 }
 

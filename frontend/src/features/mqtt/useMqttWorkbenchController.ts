@@ -16,9 +16,13 @@ import type {
   MqttDeviceSummary,
   MqttDirection,
   MqttMessageRecord,
+  MqttPeriodicDeviceEvent,
+  MqttPeriodicDeviceState,
+  MqttPeriodicTaskSnapshot,
   MqttSubscriptionRecord,
 } from "../../core/types";
 import type { PinnedSubtopicItem } from "./MqttLogPane";
+import type { MqttPublishTab } from "./MqttPeekPublish";
 import {
   DEFAULT_DEVICE_UI,
   buildCompositeMutedKeys,
@@ -63,6 +67,14 @@ export function useMqttWorkbenchController() {
   const [profilesByDev, setProfilesByDev] = useState<Record<string, DeviceMqttProfile>>({});
   const [subsByDev, setSubsByDev] = useState<Record<string, MqttSubscriptionRecord[]>>({});
   const [summaryByDev, setSummaryByDev] = useState<Record<string, MqttDeviceSummary>>({});
+  const [periodicByDev, setPeriodicByDev] = useState<Record<string, MqttPeriodicTaskSnapshot[]>>(
+    {},
+  );
+  const periodicByDevRef = useRef<Record<string, MqttPeriodicTaskSnapshot[]>>({});
+  periodicByDevRef.current = periodicByDev;
+  const periodicRevByDevRef = useRef<Record<string, number>>({});
+  const [busyPeriodicIds, setBusyPeriodicIds] = useState<Set<string>>(new Set());
+  const [publishTab, setPublishTab] = useState<MqttPublishTab>("compose");
 
   const [deviceUiMap, setDeviceUiMap] = useState<Record<string, MqttDeviceUiState>>(loadAllDeviceUiState);
   const [globalUi, setGlobalUi] = useState<MqttGlobalUiState>(loadGlobalUiState);
@@ -136,6 +148,63 @@ export function useMqttWorkbenchController() {
     });
   }, []);
 
+  const applyPeriodicState = useCallback((st: MqttPeriodicDeviceState) => {
+    const curRev = periodicRevByDevRef.current[st.deviceId] ?? 0;
+    if (st.revision < curRev) return;
+    periodicRevByDevRef.current[st.deviceId] = st.revision;
+    setPeriodicByDev((prev) => ({ ...prev, [st.deviceId]: st.tasks }));
+  }, []);
+
+  const applyPeriodicEvent = useCallback(
+    (ev: MqttPeriodicDeviceEvent) => {
+      const curRev = periodicRevByDevRef.current[ev.deviceId] ?? 0;
+      if (ev.revision < curRev) return;
+      periodicRevByDevRef.current[ev.deviceId] = ev.revision;
+
+      if (ev.kind === "full") {
+        setPeriodicByDev((prev) => ({ ...prev, [ev.deviceId]: ev.tasks }));
+        return;
+      }
+
+      const currentList = periodicByDevRef.current[ev.deviceId];
+      const byId = new Map(ev.stats.map((s) => [s.id, s]));
+      const hasAllTasks =
+        Boolean(currentList) &&
+        currentList.length === ev.stats.length &&
+        currentList.every((t) => byId.has(t.id));
+
+      if (!hasAllTasks) {
+        void api
+          .mqttPeriodicList(ev.deviceId)
+          .then((full) => {
+            if (isMountedRef.current) applyPeriodicState(full);
+          })
+          .catch(() => {});
+        return;
+      }
+
+      setPeriodicByDev((prev) => {
+        const existing = prev[ev.deviceId];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [ev.deviceId]: existing.map((t) => {
+            const st = byId.get(t.id);
+            if (!st) return t;
+            return {
+              ...t,
+              sentCount: st.sentCount,
+              running: st.running,
+              lastSentMs: st.lastSentMs,
+              lastError: st.lastError,
+            };
+          }),
+        };
+      });
+    },
+    [applyPeriodicState],
+  );
+
   const loadDeviceState = useCallback(
     async (devId: string, options?: { autoConnect?: boolean; brokersList?: MqttBrokerRecord[] }) => {
       if (!devId) return;
@@ -145,6 +214,9 @@ export function useMqttWorkbenchController() {
         setProfilesByDev((prev) => ({ ...prev, [devId]: st.profile }));
         setSubsByDev((prev) => ({ ...prev, [devId]: st.subscriptions }));
         setSummaryByDev((prev) => ({ ...prev, [devId]: st.summary }));
+        if (st.periodicState) {
+          applyPeriodicState(st.periodicState);
+        }
         syncConnectedSet(devId, st.summary.state);
 
         const shouldAuto = options?.autoConnect !== false && autoConnectRef.current;
@@ -182,7 +254,7 @@ export function useMqttWorkbenchController() {
         }
       }
     },
-    [syncConnectedSet, toast],
+    [applyPeriodicState, syncConnectedSet, toast],
   );
 
   // Bootstrap + Tauri events
@@ -269,6 +341,10 @@ export function useMqttWorkbenchController() {
           setSummaryByDev((prev) => ({ ...prev, [summary.deviceId]: summary }));
           syncConnectedSet(summary.deviceId, summary.state);
         },
+        onPeriodicTasks: (ev) => {
+          if (disposed) return;
+          applyPeriodicEvent(ev);
+        },
         onFocusDevice: (ev) => {
           if (disposed) return;
           const shouldSwitch = Boolean(
@@ -308,6 +384,19 @@ export function useMqttWorkbenchController() {
               if (disposed) return;
               setDevices(boot.devices);
               setDeviceGroups(boot.groups);
+              const validIds = new Set(boot.devices.map((d) => d.id));
+              for (const devId of Object.keys(periodicRevByDevRef.current)) {
+                if (!validIds.has(devId)) delete periodicRevByDevRef.current[devId];
+              }
+              setPeriodicByDev((prev) => {
+                let pruned = false;
+                const next: Record<string, MqttPeriodicTaskSnapshot[]> = {};
+                for (const [k, v] of Object.entries(prev)) {
+                  if (validIds.has(k)) next[k] = v;
+                  else pruned = true;
+                }
+                return pruned ? next : prev;
+              });
               setBrokers(boot.brokers);
             })
             .catch(() => {});
@@ -635,6 +724,9 @@ export function useMqttWorkbenchController() {
     setProfilesByDev,
     setSubsByDev,
     setSummaryByDev,
+    applyPeriodicState,
+    setBusyPeriodicIds,
+    setPublishTab,
     setBrokerModalOpen,
     setConnecting,
     setPublishing,
@@ -643,6 +735,33 @@ export function useMqttWorkbenchController() {
     loadDeviceState,
     toast,
   });
+
+  const activePeriodicTasks = useMemo(
+    () => (activeDeviceId ? periodicByDev[activeDeviceId] ?? [] : []),
+    [activeDeviceId, periodicByDev],
+  );
+  const runningPeriodicCount = useMemo(
+    () => activePeriodicTasks.filter((t) => t.running).length,
+    [activePeriodicTasks],
+  );
+
+  // Re-sync periodic task counters whenever the standalone MQTT window returns from background hidden state
+  useEffect(() => {
+    const syncNow = () => {
+      if (document.visibilityState !== "visible") return;
+      const devId = activeDeviceIdRef.current;
+      if (!devId) return;
+      void api
+        .mqttPeriodicList(devId)
+        .then((st) => {
+          if (!isMountedRef.current) return;
+          applyPeriodicState(st);
+        })
+        .catch(() => {});
+    };
+    document.addEventListener("visibilitychange", syncNow);
+    return () => document.removeEventListener("visibilitychange", syncNow);
+  }, [applyPeriodicState]);
 
   return {
     devices,
@@ -653,6 +772,11 @@ export function useMqttWorkbenchController() {
     activeProfile,
     activeSubs,
     activeSummary,
+    activePeriodicTasks,
+    runningPeriodicCount,
+    busyPeriodicIds,
+    publishTab,
+    setPublishTab,
     summaryByDev,
     connectedDeviceIds,
     effectiveBrokerId,

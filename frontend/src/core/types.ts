@@ -787,10 +787,67 @@ export interface MqttBootstrapPayload {
   softwareRenderer?: boolean;
 }
 
+export interface MqttPeriodicStartInput {
+  deviceId: string;
+  name?: string | null;
+  topic: string;
+  payload: string;
+  qos?: number;
+  retain?: boolean;
+  intervalMs: number;
+  maxCount?: number | null;
+}
+
+export interface MqttPeriodicTaskSnapshot {
+  id: string;
+  deviceId: string;
+  name: string;
+  topic: string;
+  payload: string;
+  qos: number;
+  retain: boolean;
+  intervalMs: number;
+  maxCount: number | null;
+  sentCount: number;
+  running: boolean;
+  lastSentMs: number | null;
+  lastError: string | null;
+  createdAtMs: number;
+}
+
+export interface MqttPeriodicDeviceState {
+  deviceId: string;
+  revision: number;
+  tasks: MqttPeriodicTaskSnapshot[];
+}
+
+export interface MqttPeriodicTaskStats {
+  id: string;
+  sentCount: number;
+  running: boolean;
+  lastSentMs: number | null;
+  lastError: string | null;
+}
+
+export type MqttPeriodicDeviceEvent =
+  | {
+      kind: "full";
+      deviceId: string;
+      revision: number;
+      tasks: MqttPeriodicTaskSnapshot[];
+    }
+  | {
+      kind: "stats";
+      deviceId: string;
+      revision: number;
+      stats: MqttPeriodicTaskStats[];
+    };
+
 export interface MqttDeviceStatePayload {
   profile: DeviceMqttProfile;
   subscriptions: MqttSubscriptionRecord[];
   summary: MqttDeviceSummary;
+  periodicState?: MqttPeriodicDeviceState;
 }
 
 export interface MqttFocusEvent {

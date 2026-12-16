@@ -140,6 +140,7 @@ export function MqttWorkbench() {
         jsonFoldMode={c.globalUi.jsonFoldMode}
         diffEnabled={c.globalUi.diffEnabled}
         publishOpen={c.ui.publishOpen}
+        runningPeriodicCount={c.runningPeriodicCount}
         connecting={c.connecting}
         msgFontSize={c.typography.msgFontSize}
         railFontSize={c.typography.railFontSize}
@@ -191,6 +192,16 @@ export function MqttWorkbench() {
           }
           c.patchDeviceUi(c.activeDeviceId, patch);
         }}
+        onOpenPeriodicTasks={() => {
+          if (!c.activeDeviceId) return;
+          if (c.ui.publishOpen && c.publishTab === "loops") {
+            c.patchDeviceUi(c.activeDeviceId, { publishOpen: false });
+          } else {
+            c.setPublishTab("loops");
+            c.patchDeviceUi(c.activeDeviceId, { publishOpen: true });
+          }
+        }}
+        onStopAllPeriodic={() => void c.handleStopAllPeriodic()}
         onCopy={c.handleCopy}
       />
 
@@ -491,8 +502,17 @@ export function MqttWorkbench() {
 
           <MqttPeekPublish
             open={c.ui.publishOpen}
+            modalOpen={
+              c.brokerModalOpen ||
+              c.cloneModalOpen ||
+              c.historyModalOpen ||
+              c.subModal.open ||
+              Boolean(c.inspectingMsg)
+            }
+            activeTab={c.publishTab}
             connected={c.activeSummary?.state === "connected"}
             publishing={c.publishing}
+            deviceId={c.activeDeviceId}
             topic={c.ui.publishTopic}
             payload={c.ui.publishPayload}
             qos={c.ui.publishQos}
@@ -500,12 +520,19 @@ export function MqttWorkbench() {
             editorHeight={c.globalUi.publishHeight}
             subscriptions={c.activeSubs}
             history={c.ui.publishHistory}
+            periodicTasks={c.activePeriodicTasks}
+            busyPeriodicIds={c.busyPeriodicIds}
+            onChangeTab={c.setPublishTab}
             onChangeTopic={(v) => c.patchDeviceUi(c.activeDeviceId, { publishTopic: v })}
             onChangePayload={(v) => c.patchDeviceUi(c.activeDeviceId, { publishPayload: v })}
             onChangeQos={(v) => c.patchDeviceUi(c.activeDeviceId, { publishQos: v })}
             onChangeRetain={(v) => c.patchDeviceUi(c.activeDeviceId, { publishRetain: v })}
             onChangeEditorHeight={(h) => c.patchGlobalUi({ publishHeight: h })}
             onPublish={() => void c.handlePublish()}
+            onStartPeriodic={c.handleStartPeriodic}
+            onTogglePeriodic={(id, running) => void c.handleTogglePeriodic(id, running)}
+            onDeletePeriodic={(id) => void c.handleDeletePeriodic(id)}
+            onStopAllPeriodic={() => void c.handleStopAllPeriodic()}
             onClose={() => c.patchDeviceUi(c.activeDeviceId, { publishOpen: false })}
             onToast={c.toast}
           />

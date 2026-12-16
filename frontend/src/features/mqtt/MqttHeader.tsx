@@ -57,6 +57,7 @@ interface MqttHeaderProps {
   jsonFoldMode: MqttJsonFoldMode;
   diffEnabled: boolean;
   publishOpen: boolean;
+  runningPeriodicCount: number;
   connecting: boolean;
   msgFontSize: number;
   railFontSize: number;
@@ -85,6 +86,8 @@ interface MqttHeaderProps {
   onTogglePaused: () => void;
   onToggleDiff: () => void;
   onTogglePublish: () => void;
+  onOpenPeriodicTasks: () => void;
+  onStopAllPeriodic: () => void;
   onCopy: (text: string, label: string) => void;
 }
 
@@ -108,6 +111,7 @@ export function MqttHeader({
   jsonFoldMode,
   diffEnabled,
   publishOpen,
+  runningPeriodicCount,
   connecting,
   msgFontSize,
   railFontSize,
@@ -136,6 +140,8 @@ export function MqttHeader({
   onTogglePaused,
   onToggleDiff,
   onTogglePublish,
+  onOpenPeriodicTasks,
+  onStopAllPeriodic,
   onCopy,
 }: MqttHeaderProps) {
   const [devPickerOpen, setDevPickerOpen] = useState(false);
@@ -667,15 +673,37 @@ export function MqttHeader({
           onReset={onResetTypography}
         />
 
-        <button
-          type="button"
-          className={`mq-hbtn ${publishOpen ? "is-on" : ""}`}
-          onClick={onTogglePublish}
-          title="打开或收起底部消息发送面板"
-        >
-          <Send className="ic xs" />
-          <span>发送</span>
-        </button>
+        {runningPeriodicCount > 0 ? (
+          <div className={`mq-loop-hpill ${publishOpen ? "is-on" : ""}`}>
+            <button
+              type="button"
+              className="mq-loop-hpill-main"
+              onClick={onOpenPeriodicTasks}
+              title={`当前有 ${runningPeriodicCount} 路后台循环发送运行中（点击管理循环任务）`}
+            >
+              <span className="mq-loop-dot is-run" aria-hidden="true" />
+              <span>循环中 · {runningPeriodicCount} 路</span>
+            </button>
+            <button
+              type="button"
+              className="mq-loop-hpill-stop"
+              onClick={onStopAllPeriodic}
+              title="一键停止当前设备全部循环任务"
+            >
+              全停
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className={`mq-hbtn ${publishOpen ? "is-on" : ""}`}
+            onClick={onTogglePublish}
+            title="打开或收起底部消息发送面板"
+          >
+            <Send className="ic xs" />
+            <span>发送</span>
+          </button>
+        )}
       </div>
     </header>
   );

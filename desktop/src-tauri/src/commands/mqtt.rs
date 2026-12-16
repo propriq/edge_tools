@@ -2,7 +2,8 @@ use super::{is_software_renderer, require_trusted_window, AppCoreState};
 use crate::error::{AppError, AppResult};
 use crate::mqtt::transport::{MqttBrokerTestInput, MqttBrokerTestResult};
 use crate::mqtt::{
-    MqttBufferPolicy, MqttDeviceSummary, MqttExportResult, MqttMessagesPage, MqttSubtopicTarget,
+    MqttBufferPolicy, MqttDeviceSummary, MqttExportResult, MqttMessagesPage,
+    MqttPeriodicDeviceState, MqttPeriodicStartInput, MqttSubtopicTarget,
 };
 use crate::storage::{
     AppPreferences, DeviceGroup, DeviceMqttProfile, DeviceRecord, MqttBrokerRecord,
@@ -30,6 +31,7 @@ pub struct MqttDeviceStatePayload {
     pub profile: DeviceMqttProfile,
     pub subscriptions: Vec<MqttSubscriptionRecord>,
     pub summary: MqttDeviceSummary,
+    pub periodic_state: MqttPeriodicDeviceState,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -162,10 +164,12 @@ pub async fn mqtt_device_state(
     let profile = state.storage.get_device_mqtt_profile(&device_id)?;
     let subscriptions = state.storage.list_device_mqtt_subscriptions(&device_id)?;
     let summary = state.mqtt.get_summary(&device_id)?;
+    let periodic_state = state.mqtt.list_periodic_tasks(&device_id);
     Ok(MqttDeviceStatePayload {
         profile,
         subscriptions,
         summary,
+        periodic_state,
     })
 }
 
@@ -428,4 +432,57 @@ pub async fn mqtt_publish(
             retain.unwrap_or(false),
         )
         .await
+}
+
+#[tauri::command]
+pub async fn mqtt_periodic_list(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    device_id: String,
+) -> AppResult<MqttPeriodicDeviceState> {
+    require_trusted_window(&caller)?;
+    Ok(state.mqtt.list_periodic_tasks(&device_id))
+}
+
+#[tauri::command]
+pub async fn mqtt_periodic_start(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    input: MqttPeriodicStartInput,
+) -> AppResult<MqttPeriodicDeviceState> {
+    require_trusted_window(&caller)?;
+    state.mqtt.start_periodic_task(input)
+}
+
+#[tauri::command]
+pub async fn mqtt_periodic_toggle(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    device_id: String,
+    task_id: String,
+    running: bool,
+) -> AppResult<MqttPeriodicDeviceState> {
+    require_trusted_window(&caller)?;
+    state.mqtt.toggle_periodic_task(&device_id, &task_id, running)
+}
+
+#[tauri::command]
+pub async fn mqtt_periodic_delete(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    device_id: String,
+    task_id: String,
+) -> AppResult<MqttPeriodicDeviceState> {
+    require_trusted_window(&caller)?;
+    state.mqtt.delete_periodic_task(&device_id, &task_id)
+}
+
+#[tauri::command]
+pub async fn mqtt_periodic_stop_all(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    device_id: String,
+) -> AppResult<MqttPeriodicDeviceState> {
+    require_trusted_window(&caller)?;
+    Ok(state.mqtt.stop_periodic_for_device(&device_id, None))
 }

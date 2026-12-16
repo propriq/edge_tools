@@ -7,11 +7,13 @@ import {
 } from "../logScrollFollow";
 import type { MqttBrokerRecord, MqttMessageRecord } from "../types";
 import {
+  analyzePublishPayload,
   buildBrokerCloneName,
   buildCompositeMutedKeys,
   buildTopicPrefixSuggestions,
   computeChangedLineIndices,
   computeMqttTypographyMetrics,
+  countTemplateVars,
   defaultPortForTransport,
   exportMessagesToText,
   extractCorrelationId,
@@ -21,6 +23,8 @@ import {
   formatBrokerEndpoint,
   formatMqttDateTime,
   formatMqttTime,
+  formatPeriodicInterval,
+  formatPublishJson,
   generateRandomClientId,
   getFormattedPayloadCached,
   getLaneLabel,
@@ -419,5 +423,51 @@ describe("MQTT Topic Selection, JSON Diff & Bidirectional Correlation Helpers", 
     // Deleting the default broker falls back to promoting the first remaining broker
     const afterDeleteDefault = removeBrokerFromList(afterPromote, "b3");
     expect(afterDeleteDefault.filter((x) => x.isDefault).map((x) => x.id)).toEqual(["b1"]);
+  });
+
+  it("validates, formats, minifies, and counts dynamic template variables in MQTT publish payloads", () => {
+    expect(formatPeriodicInterval(100)).toBe("100ms");
+    expect(formatPeriodicInterval(1000)).toBe("1s");
+    expect(formatPeriodicInterval(1500)).toBe("1.5s");
+    expect(formatPeriodicInterval(60_000)).toBe("1m");
+
+    const tpl = '{"type":"hb","seq":{{seq}},"ts":{{ts_ms}},"reqId":"{{uuid}}","at":"{{iso}}"}';
+    expect(countTemplateVars(tpl)).toBe(4);
+    expect(countTemplateVars('{"lit":"{{","seq":{{seq}}}')).toBe(1);
+    expect(countTemplateVars('{"keep":"{{unknown}}"}')).toBe(0);
+
+    const analysis = analyzePublishPayload(tpl);
+    expect(analysis.kind).toBe("ok");
+    expect(analysis.varCount).toBe(4);
+    expect(analysis.bytes).toBeGreaterThan(50);
+
+    // Unquoted string tokens ({{uuid}} / {{iso}}), numeric tokens in key position,
+    // or partial numbers like 0.{{seq}} must fail JSON validation
+    expect(analyzePublishPayload('{"reqId": {{uuid}}}').kind).toBe("err");
+    expect(analyzePublishPayload('{{{seq}}: 1}').kind).toBe("err");
+    expect(analyzePublishPayload('{"temp": 0.{{seq}}}').kind).toBe("err");
+    expect(analyzePublishPayload('{"seq": "{{seq}}"}').kind).toBe("ok");
+
+    // Scientific notation near MAX_SAFE_INTEGER and large arrays of bare {{seq}} never collide or hang
+    const sci = '{"v":9.0071992547401e15,"s":{{seq}}}';
+    const sciMin = formatPublishJson(sci, true);
+    expect(sciMin.valid).toBe(true);
+    expect(sciMin.formatted).toBe(sci);
+
+    const manySeq = `[9007199254740992,${Array.from({ length: 1000 }, () => "{{seq}}").join(",")}]`;
+    expect(analyzePublishPayload(manySeq).kind).toBe("ok");
+    const manyMin = formatPublishJson(manySeq, true);
+    expect(manyMin.valid).toBe(true);
+    expect(manyMin.formatted).toBe(manySeq);
+
+    const pretty = formatPublishJson(tpl, false);
+    expect(pretty.valid).toBe(true);
+    expect(pretty.formatted).toContain('"seq": {{seq}}');
+    expect(pretty.formatted).toContain('"ts": {{ts_ms}}');
+    expect(pretty.formatted).toContain('"reqId": "{{uuid}}"');
+
+    const minified = formatPublishJson(pretty.formatted, true);
+    expect(minified.valid).toBe(true);
+    expect(minified.formatted).toBe(tpl);
   });
 });

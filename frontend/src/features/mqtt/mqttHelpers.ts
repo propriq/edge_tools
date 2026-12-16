@@ -805,6 +805,338 @@ export function validateMqttTopicFilter(raw: string): string | null {
   return null;
 }
 
+export interface MqttTemplateVarDef {
+  token: string;
+  label: string;
+  desc: string;
+}
+
+export const MQTT_TEMPLATE_VARS: readonly MqttTemplateVarDef[] = [
+  { token: "{{ts_ms}}", label: "毫秒", desc: "当前 Unix 毫秒时间戳" },
+  { token: "{{ts}}", label: "秒", desc: "当前 Unix 秒级时间戳" },
+  { token: "{{seq}}", label: "序号", desc: "自动递增的发送序号 (1, 2, 3…)" },
+  { token: "{{uuid}}", label: "随机ID", desc: "随机 UUID v4（JSON 内请加双引号）" },
+  { token: "{{iso}}", label: "ISO时间", desc: "UTC ISO-8601 时间字符串（JSON 内请加双引号）" },
+];
+
+export const MQTT_PERIODIC_PRESETS_MS = [100, 500, 1000, 5000] as const;
+
+const KNOWN_TEMPLATE_KEYS = new Set(["ts_ms", "ts", "seq", "uuid", "iso"]);
+const NUMERIC_TEMPLATE_KEYS = new Set(["ts_ms", "ts", "seq"]);
+
+export function formatPeriodicInterval(ms: number): string {
+  const safe = Math.max(0, Math.round(ms));
+  if (safe >= 60_000 && safe % 60_000 === 0) return `${safe / 60_000}m`;
+  if (safe >= 1000 && safe % 1000 === 0) return `${safe / 1000}s`;
+  if (safe >= 1000 && safe % 100 === 0) return `${(safe / 1000).toFixed(1)}s`;
+  return `${safe}ms`;
+}
+
+export function utf8ByteLength(text: string): number {
+  if (!text) return 0;
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(text).length;
+  }
+  return text.length;
+}
+
+/**
+ * Count known `{{...}}` placeholders in a publish template, matching Rust's scanner
+ * (stray literal `{{` before a real token does not swallow the real token).
+ */
+export function countTemplateVars(template: string): number {
+  if (!template.includes("{{")) return 0;
+  let count = 0;
+  let idx = 0;
+  while (idx < template.length) {
+    const start = template.indexOf("{{", idx);
+    if (start < 0) break;
+    const end = template.indexOf("}}", start + 2);
+    if (end < 0) break;
+    const inner = template.slice(start + 2, end);
+    const innerOpen = inner.indexOf("{{");
+    if (innerOpen >= 0) {
+      idx = start + 2 + innerOpen;
+      continue;
+    }
+    if (KNOWN_TEMPLATE_KEYS.has(inner.trim())) {
+      count += 1;
+    }
+    idx = end + 2;
+  }
+  return count;
+}
+
+type TemplateJsonNode =
+  | { kind: "object"; entries: Array<{ keyRaw: string; value: TemplateJsonNode }> }
+  | { kind: "array"; items: TemplateJsonNode[] }
+  | { kind: "raw"; raw: string };
+
+const MAX_TEMPLATE_JSON_DEPTH = 128;
+
+/**
+ * Exact O(N) recursive-descent RFC 8259 JSON parser that natively accepts standalone numeric
+ * placeholders (`{{ts_ms}}`, `{{ts}}`, `{{seq}}`) in value position without sentinel tricks,
+ * float precision loss, or collision bugs. Rejects unquoted string placeholders (`{{uuid}}`),
+ * numeric tokens inside numbers (`0.{{seq}}`), or numeric tokens in object key position.
+ */
+function parseTemplateJson(input: string): TemplateJsonNode | null {
+  const len = input.length;
+  let pos = 0;
+
+  const skipWs = () => {
+    while (pos < len) {
+      const c = input.charCodeAt(pos);
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) pos += 1;
+      else break;
+    }
+  };
+
+  const readStringRaw = (): string | null => {
+    if (input.charCodeAt(pos) !== 0x22) return null; // '"'
+    const start = pos;
+    pos += 1;
+    while (pos < len) {
+      const c = input.charCodeAt(pos);
+      if (c === 0x22) {
+        pos += 1;
+        return input.slice(start, pos);
+      }
+      if (c < 0x20) return null; // unescaped control char
+      if (c === 0x5c) {
+        // '\'
+        pos += 1;
+        if (pos >= len) return null;
+        const esc = input[pos];
+        if (
+          esc === '"' ||
+          esc === "\\" ||
+          esc === "/" ||
+          esc === "b" ||
+          esc === "f" ||
+          esc === "n" ||
+          esc === "r" ||
+          esc === "t"
+        ) {
+          pos += 1;
+        } else if (esc === "u") {
+          if (pos + 4 >= len) return null;
+          for (let k = 1; k <= 4; k += 1) {
+            const h = input.charCodeAt(pos + k);
+            const isHex =
+              (h >= 0x30 && h <= 0x39) ||
+              (h >= 0x41 && h <= 0x46) ||
+              (h >= 0x61 && h <= 0x66);
+            if (!isHex) return null;
+          }
+          pos += 5;
+        } else {
+          return null;
+        }
+      } else {
+        pos += 1;
+      }
+    }
+    return null;
+  };
+
+  const readNumberRaw = (): string | null => {
+    const start = pos;
+    if (input[pos] === "-") pos += 1;
+    if (pos >= len) return null;
+    if (input[pos] === "0") {
+      pos += 1;
+    } else if (input[pos] >= "1" && input[pos] <= "9") {
+      pos += 1;
+      while (pos < len && input[pos] >= "0" && input[pos] <= "9") pos += 1;
+    } else {
+      return null;
+    }
+    if (pos < len && input[pos] === ".") {
+      pos += 1;
+      if (pos >= len || input[pos] < "0" || input[pos] > "9") return null;
+      while (pos < len && input[pos] >= "0" && input[pos] <= "9") pos += 1;
+    }
+    if (pos < len && (input[pos] === "e" || input[pos] === "E")) {
+      pos += 1;
+      if (pos < len && (input[pos] === "+" || input[pos] === "-")) pos += 1;
+      if (pos >= len || input[pos] < "0" || input[pos] > "9") return null;
+      while (pos < len && input[pos] >= "0" && input[pos] <= "9") pos += 1;
+    }
+    return input.slice(start, pos);
+  };
+
+  const readNumericTemplateRaw = (): string | null => {
+    if (input[pos] !== "{" || input[pos + 1] !== "{") return null;
+    const end = input.indexOf("}}", pos + 2);
+    if (end < 0) return null;
+    const inner = input.slice(pos + 2, end);
+    if (inner.includes("{{") || !NUMERIC_TEMPLATE_KEYS.has(inner.trim())) return null;
+    const raw = input.slice(pos, end + 2);
+    pos = end + 2;
+    return raw;
+  };
+
+  const parseValue = (depth: number): TemplateJsonNode | null => {
+    if (depth > MAX_TEMPLATE_JSON_DEPTH) return null;
+    skipWs();
+    if (pos >= len) return null;
+    const ch = input[pos];
+
+    if (ch === "{") {
+      const tpl = readNumericTemplateRaw();
+      if (tpl !== null) return { kind: "raw", raw: tpl };
+
+      pos += 1;
+      skipWs();
+      const entries: Array<{ keyRaw: string; value: TemplateJsonNode }> = [];
+      if (pos < len && input[pos] === "}") {
+        pos += 1;
+        return { kind: "object", entries };
+      }
+      while (pos < len) {
+        skipWs();
+        const keyRaw = readStringRaw();
+        if (keyRaw === null) return null;
+        skipWs();
+        if (input[pos] !== ":") return null;
+        pos += 1;
+        const value = parseValue(depth + 1);
+        if (!value) return null;
+        entries.push({ keyRaw, value });
+        skipWs();
+        if (input[pos] === ",") {
+          pos += 1;
+          continue;
+        }
+        if (input[pos] === "}") {
+          pos += 1;
+          return { kind: "object", entries };
+        }
+        return null;
+      }
+      return null;
+    }
+
+    if (ch === "[") {
+      pos += 1;
+      skipWs();
+      const items: TemplateJsonNode[] = [];
+      if (pos < len && input[pos] === "]") {
+        pos += 1;
+        return { kind: "array", items };
+      }
+      while (pos < len) {
+        const item = parseValue(depth + 1);
+        if (!item) return null;
+        items.push(item);
+        skipWs();
+        if (input[pos] === ",") {
+          pos += 1;
+          continue;
+        }
+        if (input[pos] === "]") {
+          pos += 1;
+          return { kind: "array", items };
+        }
+        return null;
+      }
+      return null;
+    }
+
+    if (ch === '"') {
+      const raw = readStringRaw();
+      return raw === null ? null : { kind: "raw", raw };
+    }
+
+    if (ch === "-" || (ch >= "0" && ch <= "9")) {
+      const raw = readNumberRaw();
+      return raw === null ? null : { kind: "raw", raw };
+    }
+
+    if (input.startsWith("true", pos)) {
+      pos += 4;
+      return { kind: "raw", raw: "true" };
+    }
+    if (input.startsWith("false", pos)) {
+      pos += 5;
+      return { kind: "raw", raw: "false" };
+    }
+    if (input.startsWith("null", pos)) {
+      pos += 4;
+      return { kind: "raw", raw: "null" };
+    }
+
+    return null;
+  };
+
+  const root = parseValue(0);
+  if (!root) return null;
+  skipWs();
+  return pos === len ? root : null;
+}
+
+function stringifyTemplateJson(node: TemplateJsonNode, minify: boolean, indent = 0): string {
+  if (node.kind === "raw") return node.raw;
+  if (node.kind === "array") {
+    if (node.items.length === 0) return "[]";
+    if (minify) {
+      return `[${node.items.map((it) => stringifyTemplateJson(it, true)).join(",")}]`;
+    }
+    const childPad = " ".repeat(indent + 2);
+    const closePad = " ".repeat(indent);
+    const lines = node.items.map(
+      (it) => `${childPad}${stringifyTemplateJson(it, false, indent + 2)}`,
+    );
+    return `[\n${lines.join(",\n")}\n${closePad}]`;
+  }
+  if (node.entries.length === 0) return "{}";
+  if (minify) {
+    return `{${node.entries
+      .map((e) => `${e.keyRaw}:${stringifyTemplateJson(e.value, true)}`)
+      .join(",")}}`;
+  }
+  const childPad = " ".repeat(indent + 2);
+  const closePad = " ".repeat(indent);
+  const lines = node.entries.map(
+    (e) => `${childPad}${e.keyRaw}: ${stringifyTemplateJson(e.value, false, indent + 2)}`,
+  );
+  return `{\n${lines.join(",\n")}\n${closePad}}`;
+}
+
+export interface PublishPayloadAnalysis {
+  kind: "empty" | "ok" | "err" | "text";
+  label: string;
+  bytes: number;
+  varCount: number;
+}
+
+export function analyzePublishPayload(payload: string): PublishPayloadAnalysis {
+  const bytes = utf8ByteLength(payload);
+  const varCount = countTemplateVars(payload);
+  const trimmed = payload.trim();
+  if (!trimmed) {
+    return { kind: "empty", label: "", bytes, varCount };
+  }
+  if (trimmed[0] !== "{" && trimmed[0] !== "[") {
+    return { kind: "text", label: "纯文本", bytes, varCount };
+  }
+  return parseTemplateJson(trimmed)
+    ? { kind: "ok", label: "JSON 有效", bytes, varCount }
+    : { kind: "err", label: "JSON 语法错误", bytes, varCount };
+}
+
+export function formatPublishJson(
+  payload: string,
+  minify = false,
+): { formatted: string; valid: boolean } {
+  const trimmed = payload.trim();
+  if (!trimmed) return { formatted: payload, valid: false };
+  const ast = parseTemplateJson(trimmed);
+  if (!ast) return { formatted: payload, valid: false };
+  return { formatted: stringifyTemplateJson(ast, minify, 0), valid: true };
+}
+
 export function exportMessagesToText(
   messages: readonly MqttMessageRecord[],
   format: "jsonl" | "log",

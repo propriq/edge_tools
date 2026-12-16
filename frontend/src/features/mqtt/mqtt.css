@@ -1534,6 +1534,7 @@
 }
 .mq-peek-resize {
   position: relative;
+  z-index: 2;
   height: 10px;
   flex-shrink: 0;
   display: flex;
@@ -1562,53 +1563,451 @@
   background: var(--accent);
 }
 .mq-peek-head {
-  height: 30px;
-  padding: 0 8px 2px 11px;
+  height: 34px;
+  padding: 0 8px 2px 10px;
   background: var(--bg-side);
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
   flex-shrink: 0;
   user-select: none;
 }
-.mq-peek-title {
-  font-size: 11.5px;
-  font-weight: 630;
-  color: var(--fg);
-  white-space: nowrap;
+.mq-peek-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-muted);
+  border: 1px solid var(--line);
 }
-.mq-peek-prefixes {
+.mq-peek-tab {
+  height: 22px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+.mq-peek-tab:hover {
+  color: var(--fg);
+}
+.mq-peek-tab.is-on {
+  background: var(--bg-surface);
+  color: var(--fg);
+  font-weight: 600;
+  box-shadow: var(--shadow-1);
+}
+.mq-peek-run-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  min-width: 0;
-  overflow: hidden;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 650;
 }
-.mq-peek-chip {
-  height: 20px;
-  padding: 0 7px;
-  border: 0;
-  border-radius: 5px;
+.mq-peek-cnt-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
   background: var(--bg-hover);
-  color: var(--fg-2);
-  font-size: 10.5px;
-  cursor: pointer;
-  white-space: nowrap;
-  max-width: 124px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.mq-peek-chip:hover {
-  background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--fg-3);
+  font-family: var(--font-mono);
+  font-size: 10px;
 }
 .mq-peek-head-ops {
   margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
+}
+.mq-peek-prefix-btn {
+  height: 27px;
+  padding: 0 7px 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-side);
+  color: var(--fg-2);
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.mq-peek-prefix-btn:hover,
+.mq-peek-prefix-btn.is-on {
+  border-color: var(--accent);
+  color: var(--fg);
+}
+.mq-prefix-pop {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.mq-prefix-item {
+  justify-content: space-between;
+  gap: 10px;
+}
+.mq-prefix-lbl {
+  font-size: 11.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.mq-prefix-path {
+  font-size: 10.5px;
+  color: var(--fg-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Header running periodic pill (reuses existing Send button slot cleanly) */
+.mq-loop-hpill {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  border-radius: 7px;
+  background: var(--ok-soft);
+  border: 1px solid color-mix(in srgb, var(--ok) 36%, var(--line));
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.mq-loop-hpill.is-on {
+  border-color: var(--ok);
+}
+.mq-loop-hpill-main {
+  height: 100%;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 11.5px;
+  font-weight: 560;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.mq-loop-hpill-main:hover {
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+}
+.mq-loop-hpill-stop {
+  height: 100%;
+  padding: 0 7px;
+  border: 0;
+  border-left: 1px solid color-mix(in srgb, var(--ok) 28%, var(--line));
+  background: transparent;
+  color: var(--fg-2);
+  font-size: 10.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.mq-loop-hpill-stop:hover {
+  background: color-mix(in srgb, var(--err) 14%, transparent);
+  color: var(--err);
+}
+
+/* Shared status dot for periodic tasks */
+.mq-loop-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.mq-loop-dot.is-run {
+  background: var(--ok);
+  box-shadow: 0 0 0 2.5px var(--ok-soft);
+}
+.mq-loop-dot.is-err {
+  background: var(--err);
+}
+.mq-loop-dot.is-idle {
+  background: var(--fg-3);
+  opacity: 0.5;
+}
+
+/* Template variable bar & inline loop creator */
+.mq-var-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--bg-side);
+  border: 1px solid var(--line);
+}
+.mq-var-label {
+  font-size: 10.5px;
+  color: var(--fg-3);
+  white-space: nowrap;
+}
+.mq-var-chip {
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg-surface);
+  color: var(--accent);
+  font-size: 10.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+.mq-var-chip em {
+  font-style: normal;
+  font-family: var(--font-sans);
+  font-size: 10px;
+  color: var(--fg-3);
+}
+.mq-var-chip:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.mq-loop-creator {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: var(--bg-side);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+}
+.mq-lc-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.mq-lc-lbl {
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.mq-lc-preset {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--bg-surface);
+  color: var(--fg-2);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.mq-lc-preset:hover {
+  border-color: var(--accent);
+  color: var(--fg);
+}
+.mq-lc-preset.is-on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.mq-lc-num {
+  width: 68px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-surface);
+  color: var(--fg);
+  font-size: 11px;
+  text-align: right;
+  outline: 0;
+}
+.mq-lc-num:focus {
+  border-color: var(--accent);
+}
+.mq-lc-max {
+  width: 58px;
+}
+
+/* Footer bar in compose mode */
+.mq-peek-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 1px;
+}
+.mq-peek-foot-l,
+.mq-peek-foot-r {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.mq-payload-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--fg-3);
+  margin-right: 2px;
+}
+.mq-var-cnt {
+  color: var(--accent);
+}
+
+/* Multi-channel periodic tasks view (higher specificity than `.mq-peek-body` so `flex-basis: auto` honors dragged inline height) */
+.mq-peek-body.mq-loops-body {
+  flex: 0 1 auto;
+  min-height: 148px;
+  overflow: hidden;
+}
+.mq-loops-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.mq-loops-summary {
+  font-size: 11px;
+  color: var(--fg-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mq-loops-bar-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.mq-hbtn.is-danger:hover {
+  color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 45%, var(--line));
+}
+.mq-loops-empty {
+  flex: 1;
+  min-height: 104px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--fg-3);
+  font-size: 11.5px;
+}
+.mq-loops-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mq-loop-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line);
+}
+.mq-loop-row.is-running {
+  border-color: color-mix(in srgb, var(--ok) 34%, var(--line));
+}
+.mq-loop-row.is-err {
+  border-color: color-mix(in srgb, var(--err) 34%, var(--line));
+}
+.mq-loop-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.mq-loop-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.mq-loop-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg);
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.mq-loop-topic {
+  font-size: 11px;
+  color: var(--accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mq-loop-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--fg-3);
+  min-width: 0;
+}
+.mq-loop-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-muted);
+  border: 1px solid var(--line);
+  color: var(--fg-2);
+  font-size: 10px;
+  flex-shrink: 0;
+}
+.mq-loop-state {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mq-loop-state.is-err {
+  color: var(--err);
+}
+.mq-loop-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.mq-loop-del:hover {
+  color: var(--err);
 }
 .mq-qos-seg {
   display: inline-flex;

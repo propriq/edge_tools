@@ -32,6 +32,9 @@ import type {
   MqttExportResult,
   MqttFocusEvent,
   MqttMessagesPage,
+  MqttPeriodicDeviceEvent,
+  MqttPeriodicDeviceState,
+  MqttPeriodicStartInput,
   MqttSubtopicTarget,
   MqttSubUpsertResult,
   RuntimePoolStats,
@@ -400,6 +403,16 @@ export const api = {
     qos = 0,
     retain = false,
   ) => call<void>("mqtt_publish", { deviceId, topic, payload, qos, retain }),
+  mqttPeriodicList: (deviceId: string) =>
+    call<MqttPeriodicDeviceState>("mqtt_periodic_list", { deviceId }),
+  mqttPeriodicStart: (input: MqttPeriodicStartInput) =>
+    call<MqttPeriodicDeviceState>("mqtt_periodic_start", { input }),
+  mqttPeriodicToggle: (deviceId: string, taskId: string, running: boolean) =>
+    call<MqttPeriodicDeviceState>("mqtt_periodic_toggle", { deviceId, taskId, running }),
+  mqttPeriodicDelete: (deviceId: string, taskId: string) =>
+    call<MqttPeriodicDeviceState>("mqtt_periodic_delete", { deviceId, taskId }),
+  mqttPeriodicStopAll: (deviceId: string) =>
+    call<MqttPeriodicDeviceState>("mqtt_periodic_stop_all", { deviceId }),
 
   // Settings
   savePreferences: (prefs: AppPreferences) =>
@@ -512,6 +525,7 @@ export async function subscribeDevWebBarEvents(handlers: {
 
 export async function subscribeMqttEvents(handlers: {
   onSummary: (summary: MqttDeviceSummary) => void;
+  onPeriodicTasks?: (ev: MqttPeriodicDeviceEvent) => void;
   onFocusDevice: (ev: MqttFocusEvent) => void;
   onMainDeviceChanged?: (deviceId: string) => void;
   onDevicesUpdated?: () => void;
@@ -522,6 +536,9 @@ export async function subscribeMqttEvents(handlers: {
   }
   const unlisteners: UnlistenFn[] = await Promise.all([
     listen<MqttDeviceSummary>("mqtt:summary", (e) => handlers.onSummary(e.payload)),
+    listen<MqttPeriodicDeviceEvent>("mqtt:periodic-tasks", (e) =>
+      handlers.onPeriodicTasks?.(e.payload),
+    ),
     listen<MqttFocusEvent>("mqtt:focus-device", (e) => handlers.onFocusDevice(e.payload)),
     listen<string>("mqtt:main-device-changed", (e) => handlers.onMainDeviceChanged?.(e.payload)),
     listen<void>("mqtt:devices-updated", () => handlers.onDevicesUpdated?.()),

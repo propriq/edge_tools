@@ -152,7 +152,7 @@ pub async fn device_delete(
     require_main(&caller)?;
     let downstream = collect_downstream_device_ids(&state, &id);
     state.logs.stop_streams_for_device(&id);
-    let _ = state.mqtt.disconnect(&id).await;
+    state.mqtt.purge_device(&id).await;
     state.runtime.disconnect_device(&id).await;
     for dep_id in downstream {
         state.runtime.disconnect_device(&dep_id).await;

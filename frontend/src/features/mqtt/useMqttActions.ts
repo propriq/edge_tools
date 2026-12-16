@@ -10,10 +10,13 @@ import type {
   MqttDeviceSummary,
   MqttDirection,
   MqttMessageRecord,
+  MqttPeriodicDeviceState,
+  MqttPeriodicStartInput,
   MqttSubtopicTarget,
   MqttSubscriptionRecord,
   MqttSubUpsertResult,
 } from "../../core/types";
+import type { MqttPublishTab } from "./MqttPeekPublish";
 import {
   exportMessagesToText,
   makeSubtopicKey,
@@ -54,6 +57,9 @@ interface UseMqttActionsParams {
   setProfilesByDev: Dispatch<SetStateAction<Record<string, DeviceMqttProfile>>>;
   setSubsByDev: Dispatch<SetStateAction<Record<string, MqttSubscriptionRecord[]>>>;
   setSummaryByDev: Dispatch<SetStateAction<Record<string, MqttDeviceSummary>>>;
+  applyPeriodicState: (state: MqttPeriodicDeviceState) => void;
+  setBusyPeriodicIds: Dispatch<SetStateAction<Set<string>>>;
+  setPublishTab: Dispatch<SetStateAction<MqttPublishTab>>;
   setBrokerModalOpen: Dispatch<SetStateAction<boolean>>;
   setConnecting: Dispatch<SetStateAction<boolean>>;
   setPublishing: Dispatch<SetStateAction<boolean>>;
@@ -88,6 +94,9 @@ export function useMqttActions({
   setProfilesByDev,
   setSubsByDev,
   setSummaryByDev,
+  applyPeriodicState,
+  setBusyPeriodicIds,
+  setPublishTab,
   setBrokerModalOpen,
   setConnecting,
   setPublishing,
@@ -627,6 +636,7 @@ export function useMqttActions({
       const applyPayload = (raw: string) => {
         const pretty =
           !msg.isBinary && raw.length <= 128 * 1024 ? tryPrettyJson(raw).formatted : raw;
+        setPublishTab("compose");
         patchDeviceUi(activeDeviceId, {
           publishOpen: true,
           publishTopic: msg.topic,
@@ -644,7 +654,7 @@ export function useMqttActions({
       }
       applyPayload(msg.payload);
     },
-    [activeDeviceId, patchDeviceUi],
+    [activeDeviceId, patchDeviceUi, setPublishTab],
   );
 
   const handlePublish = async () => {
@@ -670,6 +680,74 @@ export function useMqttActions({
       toast("发布失败", extractErrorMessage(err), "warn");
     } finally {
       setPublishing(false);
+    }
+  };
+
+  const handleStartPeriodic = async (
+    input: Omit<MqttPeriodicStartInput, "deviceId">,
+  ): Promise<boolean> => {
+    const devId = activeDeviceId;
+    if (!devId) return false;
+    try {
+      const state = await api.mqttPeriodicStart({
+        ...input,
+        deviceId: devId,
+      });
+      applyPeriodicState(state);
+      toast("已启动循环发送", input.topic, "ok");
+      return true;
+    } catch (err) {
+      toast("启动循环发送失败", extractErrorMessage(err), "warn");
+      return false;
+    }
+  };
+
+  const handleTogglePeriodic = async (taskId: string, running: boolean) => {
+    const devId = activeDeviceId;
+    if (!devId) return;
+    setBusyPeriodicIds((prev) => new Set(prev).add(taskId));
+    try {
+      const state = await api.mqttPeriodicToggle(devId, taskId, running);
+      applyPeriodicState(state);
+    } catch (err) {
+      toast(running ? "继续循环任务失败" : "暂停循环任务失败", extractErrorMessage(err), "warn");
+    } finally {
+      setBusyPeriodicIds((prev) => {
+        const next = new Set(prev);
+        next.delete(taskId);
+        return next;
+      });
+    }
+  };
+
+  const handleDeletePeriodic = async (taskId: string) => {
+    const devId = activeDeviceId;
+    if (!devId) return;
+    setBusyPeriodicIds((prev) => new Set(prev).add(taskId));
+    try {
+      const state = await api.mqttPeriodicDelete(devId, taskId);
+      applyPeriodicState(state);
+    } catch (err) {
+      toast("删除循环任务失败", extractErrorMessage(err), "warn");
+    } finally {
+      setBusyPeriodicIds((prev) => {
+        const next = new Set(prev);
+        next.delete(taskId);
+        return next;
+      });
+    }
+  };
+
+  const handleStopAllPeriodic = async () => {
+    const devId = activeDeviceId;
+    if (!devId) return;
+    const devName = activeDevice?.name;
+    try {
+      const state = await api.mqttPeriodicStopAll(devId);
+      applyPeriodicState(state);
+      toast("已停止当前设备全部循环任务", devName, "info");
+    } catch (err) {
+      toast("停止循环任务失败", extractErrorMessage(err), "warn");
     }
   };
 
@@ -734,6 +812,10 @@ export function useMqttActions({
     handleCopyMessage,
     handleResendFromMsg,
     handlePublish,
+    handleStartPeriodic,
+    handleTogglePeriodic,
+    handleDeletePeriodic,
+    handleStopAllPeriodic,
     handleBrokerSaved,
     handleSetDefaultBroker,
     handleBrokerDeleted,
