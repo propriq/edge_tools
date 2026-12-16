@@ -1371,7 +1371,6 @@ export function FileStudio() {
           onUpsertBookmark={upsertBookmark}
           onDeleteBookmark={deleteBookmark}
           onOpenEditor={handleOpenEditor}
-          onExtractArchive={handleExtractArchive}
           onOpenTerminalAtDir={openTerminalAtDir}
           revealRequest={revealRequest?.side === "left" ? revealRequest : null}
           onRevealConsumed={(seq) =>
@@ -1412,7 +1411,6 @@ export function FileStudio() {
           onUpsertBookmark={upsertBookmark}
           onDeleteBookmark={deleteBookmark}
           onOpenEditor={handleOpenEditor}
-          onExtractArchive={handleExtractArchive}
           onOpenTerminalAtDir={openTerminalAtDir}
           revealRequest={revealRequest?.side === "right" ? revealRequest : null}
           onRevealConsumed={(seq) =>

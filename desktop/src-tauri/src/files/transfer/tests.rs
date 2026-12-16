@@ -472,6 +472,11 @@ fn extract_progress_protocol_and_format_detection() {
     assert_eq!(ArchiveFormat::detect("a.bin"), None);
 
     assert_eq!(
+        parse_extract_progress_line("PID 43210"),
+        Some(ExtractProgressMsg::Pid(43_210))
+    );
+    assert_eq!(parse_extract_progress_line("PID 0"), None);
+    assert_eq!(
         parse_extract_progress_line("TOTAL 104857600"),
         Some(ExtractProgressMsg::Total(104_857_600))
     );
@@ -577,6 +582,139 @@ async fn local_extract_zip_and_targz_emit_job_progress_and_unpack_safely() {
         std::fs::read_to_string(tgz_out.join("dir/data.txt")).unwrap(),
         "tar gz payload data"
     );
+    // Staging directories must be completely removed after successful extraction
+    for out_dir in [&zip_out, &tgz_out] {
+        for entry in std::fs::read_dir(out_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".edge-extract-tmp-"),
+                "leftover staging dir found: {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn merge_staged_dir_preserves_existing_siblings_and_replaces_matching_files() {
+    use super::extract::merge_staged_dir_local;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dst = tmp.path().join("dst");
+    let stage = dst.join(".edge-extract-tmp-test");
+
+    std::fs::create_dir_all(dst.join("config")).unwrap();
+    std::fs::write(dst.join("config/keep.yaml"), "original").unwrap();
+    std::fs::write(dst.join("config/app.yaml"), "old-app").unwrap();
+
+    std::fs::create_dir_all(stage.join("config")).unwrap();
+    std::fs::create_dir_all(stage.join("fresh")).unwrap();
+    std::fs::write(stage.join("config/app.yaml"), "new-app").unwrap();
+    std::fs::write(stage.join("config/added.yaml"), "added").unwrap();
+    std::fs::write(stage.join("fresh/a.txt"), "fresh-file").unwrap();
+
+    merge_staged_dir_local(&stage, &dst).unwrap();
+    let _ = std::fs::remove_dir_all(&stage);
+
+    assert_eq!(
+        std::fs::read_to_string(dst.join("config/keep.yaml")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dst.join("config/app.yaml")).unwrap(),
+        "new-app"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dst.join("config/added.yaml")).unwrap(),
+        "added"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dst.join("fresh/a.txt")).unwrap(),
+        "fresh-file"
+    );
+    assert!(!stage.exists());
+}
+
+#[tokio::test]
+async fn local_extract_cancel_cleans_staging_dir_and_leaves_target_untouched() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = Storage::open(&tmp.path().join("data")).unwrap();
+    let runtime = DeviceRuntimeManager::new(storage, Arc::new(DummyRuntimeSink));
+    let mgr = TransferManager::new(runtime, Arc::new(NoopTransferSink));
+
+    // Create a large stored zip (~24 MB across 24 files) so cancellation reliably hits mid-extract
+    let zip_path = tmp.path().join("big.zip");
+    {
+        let f = std::fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let chunk = vec![b'X'; 1024 * 1024];
+        for i in 0..24 {
+            zw.start_file(format!("pkg/part_{i:02}.bin"), opts).unwrap();
+            zw.write_all(&chunk).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    let out_dir = tmp.path().join("target");
+    std::fs::create_dir_all(out_dir.join("pkg")).unwrap();
+    std::fs::write(out_dir.join("pkg/keep.txt"), "must-stay").unwrap();
+
+    let job = mgr
+        .start_extract(
+            FileEndpoint::Local,
+            zip_path.to_string_lossy().into_owned(),
+            Some(out_dir.to_string_lossy().into_owned()),
+            "本机".into(),
+        )
+        .unwrap();
+
+    // Wait until extraction actually starts writing into staging dir, then cancel mid-extract
+    for _ in 0..50 {
+        if let Some(j) = mgr.list_jobs().into_iter().find(|x| x.id == job.id) {
+            if j.state == TransferState::Running {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(mgr.cancel_job(&job.id));
+
+    let mut final_state = TransferState::Queued;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if let Some(j) = mgr.list_jobs().into_iter().find(|x| x.id == job.id) {
+            if matches!(
+                j.state,
+                TransferState::Cancelled | TransferState::Done | TransferState::Failed
+            ) {
+                final_state = j.state;
+                break;
+            }
+        }
+    }
+    assert_eq!(final_state, TransferState::Cancelled);
+
+    // Wait briefly for any detached cleanup task and assert ZERO staging dirs & ZERO partial files
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("pkg/keep.txt")).unwrap(),
+        "must-stay"
+    );
+    let pkg_entries: Vec<String> = std::fs::read_dir(out_dir.join("pkg"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(pkg_entries, vec!["keep.txt".to_string()]);
+    for entry in std::fs::read_dir(&out_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".edge-extract-tmp-"),
+            "staging dir leaked after cancel: {name}"
+        );
+    }
 }
 
 #[tokio::test]

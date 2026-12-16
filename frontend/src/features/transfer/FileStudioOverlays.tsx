@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   Archive,
+  PackageOpen,
   ArrowLeft,
   ArrowRight,
   CheckSquare,
@@ -316,7 +317,7 @@ export function FileStudioOverlays({
                           void onExtractArchive(epKey, target);
                         }}
                       >
-                        <Archive className="ic xs" />
+                        <PackageOpen className="ic xs" />
                         <span>就地解压</span>
                       </button>
                     ) : (

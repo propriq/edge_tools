@@ -20,6 +20,11 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+const STAGING_DIR_PREFIX: &str = ".edge-extract-tmp-";
+const LOCAL_CLEANUP_WAIT: Duration = Duration::from_millis(450);
+const REMOTE_CLEANUP_WAIT: Duration = Duration::from_millis(450);
+const REMOTE_CLEANUP_EXEC_TIMEOUT: Duration = Duration::from_secs(6);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ArchiveFormat {
     Zip,
@@ -60,6 +65,7 @@ impl ArchiveFormat {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ExtractProgressMsg {
+    Pid(u32),
     Total(u64),
     Progress(u64),
     Done(u64),
@@ -67,6 +73,14 @@ pub(super) enum ExtractProgressMsg {
 
 pub(super) fn parse_extract_progress_line(line: &str) -> Option<ExtractProgressMsg> {
     let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("PID ") {
+        return rest
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&p| p > 0)
+            .map(ExtractProgressMsg::Pid);
+    }
     if let Some(rest) = trimmed.strip_prefix("TOTAL ") {
         return rest.trim().parse::<u64>().ok().map(ExtractProgressMsg::Total);
     }
@@ -83,26 +97,85 @@ pub(super) fn parse_extract_progress_line(line: &str) -> Option<ExtractProgressM
     None
 }
 
+pub(super) fn staging_dir_name(job_id: &str) -> String {
+    let safe: String = job_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let suffix = if safe.is_empty() {
+        Uuid::new_v4().simple().to_string()
+    } else {
+        safe
+    };
+    format!("{STAGING_DIR_PREFIX}{suffix}")
+}
+
+fn remote_stage_dir(resolved_dst: &str, job_id: &str) -> String {
+    let name = staging_dir_name(job_id);
+    let trimmed = resolved_dst.trim_end_matches('/');
+    if trimmed.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("{trimmed}/{name}")
+    }
+}
+
 /// Inline Python3 helper for remote `.tar*` extraction with real byte-level progress (`PROG <read_bytes>`).
-/// Streams the archive file in 256 KB chunks into `tar <flag> - -C <dst>` so no `pv` binary is required.
+/// Extracts into a hidden same-filesystem staging directory and merges into `dst_dir` only on success;
+/// cancellation or any error terminates `tar` and wipes the staging directory with zero leftovers.
 const REMOTE_EXTRACT_TAR_PY: &str = r#"
-import os, subprocess, sys, time
+import os, shutil, signal, subprocess, sys, time
 
 archive_path = sys.argv[1]
 dst_dir = sys.argv[2]
-tar_flag = sys.argv[3]
+stage_dir = sys.argv[3]
+tar_flag = sys.argv[4]
 
+def on_signal(signum, frame):
+    raise SystemExit(128 + signum)
+
+for sig_name in ("SIGTERM", "SIGINT", "SIGHUP"):
+    sig = getattr(signal, sig_name, None)
+    if sig is not None:
+        try:
+            signal.signal(sig, on_signal)
+        except Exception:
+            pass
+
+def merge_dir(src_root, dst_root):
+    os.makedirs(dst_root, exist_ok=True)
+    for name in os.listdir(src_root):
+        s = os.path.join(src_root, name)
+        d = os.path.join(dst_root, name)
+        if not os.path.lexists(d):
+            os.rename(s, d)
+        elif os.path.isdir(s) and not os.path.islink(s) and os.path.isdir(d) and not os.path.islink(d):
+            merge_dir(s, d)
+            try:
+                os.rmdir(s)
+            except OSError:
+                pass
+        else:
+            if os.path.isdir(d) and not os.path.islink(d):
+                shutil.rmtree(d)
+            else:
+                os.unlink(d)
+            os.rename(s, d)
+
+print(f"PID {os.getpid()}", flush=True)
 os.makedirs(dst_dir, exist_ok=True)
+os.makedirs(stage_dir, exist_ok=True)
 total = os.path.getsize(archive_path)
 print(f"TOTAL {total}", flush=True)
 
 proc = subprocess.Popen(
-    ["tar", tar_flag, "-", "-C", dst_dir],
+    ["tar", tar_flag, "-", "-C", stage_dir],
     stdin=subprocess.PIPE,
     stderr=subprocess.PIPE,
 )
 done = 0
 last_emit = time.monotonic()
+succeeded = False
 try:
     with open(archive_path, "rb") as f:
         while True:
@@ -122,76 +195,244 @@ try:
         msg = err.decode("utf-8", "replace").strip()
         sys.stderr.write(msg or f"tar exited with {rc}\n")
         sys.exit(rc)
+    merge_dir(stage_dir, dst_dir)
+    succeeded = True
     print(f"DONE {done}", flush=True)
 except BrokenPipeError:
-    err = proc.stderr.read() if proc.stderr else b""
-    rc = proc.wait()
-    msg = err.decode("utf-8", "replace").strip()
-    sys.stderr.write(msg or "tar pipe broken\n")
-    sys.exit(rc if rc != 0 else 1)
+    sys.exit(141)
 finally:
     if proc.poll() is None:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
         try:
             proc.terminate()
             proc.wait(timeout=2)
         except Exception:
             try:
                 proc.kill()
+                proc.wait(timeout=1)
             except Exception:
                 pass
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    if not succeeded:
+        pass
 "#;
 
-/// Inline Python3 helper for remote `.zip` extraction with exact uncompressed byte progress and ZipSlip guard.
+/// Inline Python3 helper for remote `.zip` extraction with exact uncompressed byte progress,
+/// ZipSlip guard, and atomic staging-dir merge (zero leftovers on cancel or error).
 const REMOTE_EXTRACT_ZIP_PY: &str = r#"
-import os, sys, time, zipfile
+import os, shutil, signal, sys, time, zipfile
 
 archive_path = sys.argv[1]
 dst_dir = sys.argv[2]
+stage_dir = sys.argv[3]
 
-os.makedirs(dst_dir, exist_ok=True)
-dst_real = os.path.realpath(dst_dir)
+def on_signal(signum, frame):
+    raise SystemExit(128 + signum)
 
-with zipfile.ZipFile(archive_path, "r") as zf:
-    infos = zf.infolist()
-    total = sum(max(0, info.file_size) for info in infos if not info.is_dir())
-    if total <= 0:
-        total = os.path.getsize(archive_path)
-    print(f"TOTAL {total}", flush=True)
+for sig_name in ("SIGTERM", "SIGINT", "SIGHUP"):
+    sig = getattr(signal, sig_name, None)
+    if sig is not None:
+        try:
+            signal.signal(sig, on_signal)
+        except Exception:
+            pass
 
-    done = 0
-    last_emit = time.monotonic()
-    for info in infos:
-        rel = info.filename.replace("\\", "/")
-        if not rel or rel.startswith("/") or ".." in rel.split("/"):
-            continue
-        target = os.path.realpath(os.path.join(dst_real, rel))
-        if target != dst_real and not target.startswith(dst_real + os.sep):
-            continue
-        if info.is_dir():
-            os.makedirs(target, exist_ok=True)
-            continue
-        parent = os.path.dirname(target)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with zf.open(info, "r") as src, open(target, "wb") as out:
-            while True:
-                buf = src.read(256 * 1024)
-                if not buf:
-                    break
-                out.write(buf)
-                done += len(buf)
-                now = time.monotonic()
-                if now - last_emit >= 0.12:
-                    print(f"PROG {done}", flush=True)
-                    last_emit = now
-        perm = (info.external_attr >> 16) & 0o777
-        if perm:
+def merge_dir(src_root, dst_root):
+    os.makedirs(dst_root, exist_ok=True)
+    for name in os.listdir(src_root):
+        s = os.path.join(src_root, name)
+        d = os.path.join(dst_root, name)
+        if not os.path.lexists(d):
+            os.rename(s, d)
+        elif os.path.isdir(s) and not os.path.islink(s) and os.path.isdir(d) and not os.path.islink(d):
+            merge_dir(s, d)
             try:
-                os.chmod(target, perm)
+                os.rmdir(s)
             except OSError:
                 pass
+        else:
+            if os.path.isdir(d) and not os.path.islink(d):
+                shutil.rmtree(d)
+            else:
+                os.unlink(d)
+            os.rename(s, d)
+
+print(f"PID {os.getpid()}", flush=True)
+os.makedirs(dst_dir, exist_ok=True)
+os.makedirs(stage_dir, exist_ok=True)
+stage_real = os.path.realpath(stage_dir)
+
+try:
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        infos = zf.infolist()
+        total = sum(max(0, info.file_size) for info in infos if not info.is_dir())
+        if total <= 0:
+            total = os.path.getsize(archive_path)
+        print(f"TOTAL {total}", flush=True)
+
+        done = 0
+        last_emit = time.monotonic()
+        for info in infos:
+            rel = info.filename.replace("\\", "/")
+            if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                continue
+            target = os.path.realpath(os.path.join(stage_real, rel))
+            if target != stage_real and not target.startswith(stage_real + os.sep):
+                continue
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            parent = os.path.dirname(target)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with zf.open(info, "r") as src, open(target, "wb") as out:
+                while True:
+                    buf = src.read(256 * 1024)
+                    if not buf:
+                        break
+                    out.write(buf)
+                    done += len(buf)
+                    now = time.monotonic()
+                    if now - last_emit >= 0.12:
+                        print(f"PROG {done}", flush=True)
+                        last_emit = now
+            perm = (info.external_attr >> 16) & 0o777
+            if perm:
+                try:
+                    os.chmod(target, perm)
+                except OSError:
+                    pass
+    merge_dir(stage_dir, dst_dir)
     print(f"DONE {done}", flush=True)
+except BrokenPipeError:
+    sys.exit(141)
+finally:
+    shutil.rmtree(stage_dir, ignore_errors=True)
 "#;
+
+fn build_remote_shell_extract_cmd(
+    format: ArchiveFormat,
+    resolved_src: &str,
+    resolved_dst: &str,
+    stage_dir: &str,
+) -> String {
+    let s = shell_quote(resolved_src);
+    let d = shell_quote(resolved_dst);
+    let st = shell_quote(stage_dir);
+    let unpack = match format {
+        ArchiveFormat::Zip => format!("unzip -o -q -- {s} -d {st}"),
+        _ => format!("tar {} {s} -C {st}", format.tar_extract_flag()),
+    };
+    format!(
+        "merge_dir() {{ \
+            for _s in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do \
+                [ -e \"$_s\" ] || [ -L \"$_s\" ] || continue; \
+                _n=$(basename -- \"$_s\"); \
+                _d=\"$2/$_n\"; \
+                if [ ! -e \"$_d\" ] && [ ! -L \"$_d\" ]; then \
+                    mv -- \"$_s\" \"$_d\" || return 1; \
+                elif [ -d \"$_s\" ] && [ ! -L \"$_s\" ] && [ -d \"$_d\" ] && [ ! -L \"$_d\" ]; then \
+                    merge_dir \"$_s\" \"$_d\" || return 1; \
+                    rmdir -- \"$_s\" 2>/dev/null || true; \
+                else \
+                    rm -rf -- \"$_d\" || return 1; \
+                    mv -- \"$_s\" \"$_d\" || return 1; \
+                fi; \
+            done; \
+        }}; \
+        mkdir -p -- {d} {st} || exit 1; \
+        ( {unpack} ) & \
+        _pid=$!; \
+        printf 'PID %s\\n' \"$_pid\"; \
+        if wait \"$_pid\"; then \
+            merge_dir {st} {d} && rm -rf -- {st}; \
+        else \
+            _rc=$?; \
+            rm -rf -- {st}; \
+            exit \"$_rc\"; \
+        fi"
+    )
+}
+
+fn spawn_local_stage_cleanup(stage_dir: PathBuf) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            for attempt in 0..3 {
+                match std::fs::remove_dir_all(&stage_dir) {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    Err(_) if attempt < 2 => {
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
+    })
+}
+
+fn spawn_remote_extract_cleanup(
+    conn: Arc<SshConnection>,
+    remote_pid: Option<u32>,
+    stage_dir: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if conn.is_closed() {
+            return;
+        }
+        let st = shell_quote(&stage_dir);
+        let cmd = match remote_pid {
+            Some(pid) => format!(
+                "kill -TERM {pid} 2>/dev/null || true; \
+                 sleep 0.15; \
+                 kill -KILL {pid} 2>/dev/null || true; \
+                 rm -rf -- {st}"
+            ),
+            None => format!("rm -rf -- {st}"),
+        };
+        let _ = conn.exec(&cmd, REMOTE_CLEANUP_EXEC_TIMEOUT).await;
+    })
+}
+
+/// Recursively merges all entries from `src_dir` into `dst_dir` using same-filesystem `rename`
+/// when possible and preserving unrelated sibling files in pre-existing subdirectories.
+pub(super) fn merge_staged_dir_local(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dst_dir)?;
+    for entry in std::fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(entry.file_name());
+        let src_meta = std::fs::symlink_metadata(&src_path)?;
+
+        match std::fs::symlink_metadata(&dst_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::rename(&src_path, &dst_path)?;
+            }
+            Ok(dst_meta) => {
+                let src_is_real_dir = src_meta.is_dir() && !src_meta.file_type().is_symlink();
+                let dst_is_real_dir = dst_meta.is_dir() && !dst_meta.file_type().is_symlink();
+                if src_is_real_dir && dst_is_real_dir {
+                    merge_staged_dir_local(&src_path, &dst_path)?;
+                    let _ = std::fs::remove_dir(&src_path);
+                } else {
+                    if dst_is_real_dir {
+                        std::fs::remove_dir_all(&dst_path)?;
+                    } else {
+                        std::fs::remove_file(&dst_path)?;
+                    }
+                    std::fs::rename(&src_path, &dst_path)?;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
 
 struct ProgressReader<R: Read, F: FnMut(u64)> {
     inner: R,
@@ -435,13 +676,18 @@ impl TransferManager {
             j.bytes_total = archive_size;
         });
 
-        match format {
+        let stage_dir = dst.join(staging_dir_name(job_id));
+        tokio::fs::create_dir_all(&stage_dir).await?;
+
+        let unpack_res: AppResult<u64> = match format {
             ArchiveFormat::Zip => {
                 let mgr = self.clone();
                 let jid = job_id.to_string();
                 let cancel_tok = cancel.clone();
+                let stage = stage_dir.clone();
+                let src_path = src.clone();
                 tokio::task::spawn_blocking(move || -> AppResult<u64> {
-                    extract_local_zip(&src, &dst, &cancel_tok, &mgr, &jid)
+                    extract_local_zip(&src_path, &stage, &cancel_tok, &mgr, &jid)
                 })
                 .await
                 .map_err(|e| AppError::Internal(format!("解压线程异常: {e}")))?
@@ -451,8 +697,10 @@ impl TransferManager {
                 let jid = job_id.to_string();
                 let cancel_tok = cancel.clone();
                 let is_gz = format == ArchiveFormat::TarGz;
+                let stage = stage_dir.clone();
+                let src_path = src.clone();
                 tokio::task::spawn_blocking(move || -> AppResult<u64> {
-                    let file = std::fs::File::open(&src)?;
+                    let file = std::fs::File::open(&src_path)?;
                     let mut speed = SpeedTracker::new();
                     let progress_reader = ProgressReader::new(file, cancel_tok.clone(), |done| {
                         let bps = speed.sample(done);
@@ -460,9 +708,9 @@ impl TransferManager {
                     });
                     if is_gz {
                         let gz = GzDecoder::new(progress_reader);
-                        unpack_tar_safely(gz, &dst, &cancel_tok)?;
+                        unpack_tar_safely(gz, &stage, &cancel_tok)?;
                     } else {
-                        unpack_tar_safely(progress_reader, &dst, &cancel_tok)?;
+                        unpack_tar_safely(progress_reader, &stage, &cancel_tok)?;
                     }
                     Ok(archive_size)
                 })
@@ -475,25 +723,60 @@ impl TransferManager {
                         format.tar_extract_flag(),
                         &src.to_string_lossy(),
                         "-C",
-                        &dst.to_string_lossy(),
+                        &stage_dir.to_string_lossy(),
                     ])
                     .kill_on_drop(true)
                     .spawn()
                     .map_err(|e| AppError::Io(format!("启动本机 tar 失败: {e}")))?;
 
-                let status = tokio::select! {
+                let status_res = tokio::select! {
                     _ = cancel.cancelled() => {
                         let _ = child.kill().await;
-                        return Err(AppError::Cancelled("解压已取消".into()));
+                        let _ = child.wait().await;
+                        Err(AppError::Cancelled("解压已取消".into()))
                     }
-                    res = child.wait() => res?,
+                    res = child.wait() => res.map_err(AppError::from),
                 };
-                if !status.success() {
-                    return Err(AppError::Io("本机解压命令返回失败状态".into()));
+                match status_res {
+                    Ok(status) if status.success() => Ok(archive_size),
+                    Ok(_) => Err(AppError::Io("本机解压命令返回失败状态".into())),
+                    Err(e) => Err(e),
                 }
-                Ok(archive_size)
             }
+        };
+
+        if cancel.is_cancelled() {
+            let cleanup = spawn_local_stage_cleanup(stage_dir);
+            let _ = tokio::time::timeout(LOCAL_CLEANUP_WAIT, cleanup).await;
+            return Err(AppError::Cancelled("解压已取消".into()));
         }
+
+        let done = match unpack_res {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let cleanup = spawn_local_stage_cleanup(stage_dir);
+                let _ = tokio::time::timeout(LOCAL_CLEANUP_WAIT, cleanup).await;
+                return Err(err);
+            }
+        };
+
+        let stage_for_merge = stage_dir.clone();
+        let dst_for_merge = dst.clone();
+        let merge_res = tokio::task::spawn_blocking(move || -> io::Result<()> {
+            let res = merge_staged_dir_local(&stage_for_merge, &dst_for_merge);
+            let _ = std::fs::remove_dir_all(&stage_for_merge);
+            res
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("合并解压目录异常: {e}")))?;
+
+        if let Err(err) = merge_res {
+            let cleanup = spawn_local_stage_cleanup(stage_dir);
+            let _ = tokio::time::timeout(LOCAL_CLEANUP_WAIT, cleanup).await;
+            return Err(AppError::Io(format!("移入解压结果失败: {err}")));
+        }
+
+        Ok(done)
     }
 
     async fn extract_remote(
@@ -514,6 +797,7 @@ impl TransferManager {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "/tmp".into()),
         };
+        let stage_dir = remote_stage_dir(&resolved_dst, job_id);
 
         let archive_size = sftp
             .metadata(&resolved_src)
@@ -531,36 +815,26 @@ impl TransferManager {
         let inner_cmd = if has_python3 {
             match format {
                 ArchiveFormat::Zip => format!(
-                    "python3 -u -c {} {} {}",
+                    "python3 -u -c {} {} {} {}",
                     shell_quote(REMOTE_EXTRACT_ZIP_PY),
                     shell_quote(&resolved_src),
                     shell_quote(&resolved_dst),
+                    shell_quote(&stage_dir),
                 ),
                 ArchiveFormat::Tar
                 | ArchiveFormat::TarGz
                 | ArchiveFormat::TarXz
                 | ArchiveFormat::TarBz2 => format!(
-                    "python3 -u -c {} {} {} {}",
+                    "python3 -u -c {} {} {} {} {}",
                     shell_quote(REMOTE_EXTRACT_TAR_PY),
                     shell_quote(&resolved_src),
                     shell_quote(&resolved_dst),
+                    shell_quote(&stage_dir),
                     shell_quote(format.tar_extract_flag()),
                 ),
             }
         } else {
-            match format {
-                ArchiveFormat::Zip => format!(
-                    "mkdir -p -- {d} && unzip -o -- {s} -d {d}",
-                    s = shell_quote(&resolved_src),
-                    d = shell_quote(&resolved_dst),
-                ),
-                _ => format!(
-                    "mkdir -p -- {d} && tar {f} {s} -C {d}",
-                    f = format.tar_extract_flag(),
-                    s = shell_quote(&resolved_src),
-                    d = shell_quote(&resolved_dst),
-                ),
-            }
+            build_remote_shell_extract_cmd(format, &resolved_src, &resolved_dst, &stage_dir)
         };
 
         let cmd = wrap_low_priority_cmd(&inner_cmd);
@@ -569,12 +843,19 @@ impl TransferManager {
         let mut stderr = Vec::new();
         let mut exit_code = 0i32;
         let mut last_done = 0u64;
+        let mut remote_pid: Option<u32> = None;
         let mut speed = SpeedTracker::new();
 
         loop {
             let msg = tokio::select! {
                 _ = cancel.cancelled() => {
                     let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, channel.close()).await;
+                    let cleanup = spawn_remote_extract_cleanup(
+                        Arc::clone(conn),
+                        remote_pid,
+                        stage_dir.clone(),
+                    );
+                    let _ = tokio::time::timeout(REMOTE_CLEANUP_WAIT, cleanup).await;
                     return Err(AppError::Cancelled("解压已取消".into()));
                 }
                 _ = conn.wait_closed() => {
@@ -587,27 +868,28 @@ impl TransferManager {
             };
             match msg {
                 ChannelMsg::Data { data } => {
-                    if has_python3 {
-                        stdout_buf.push_str(&String::from_utf8_lossy(&data));
-                        while let Some(nl) = stdout_buf.find('\n') {
-                            let line = stdout_buf[..nl].to_string();
-                            stdout_buf.drain(..=nl);
-                            match parse_extract_progress_line(&line) {
-                                Some(ExtractProgressMsg::Total(total)) => {
-                                    if total > 0 {
-                                        self.update_job(job_id, |j| j.bytes_total = total);
-                                    }
-                                }
-                                Some(ExtractProgressMsg::Progress(bytes)) => {
-                                    last_done = bytes;
-                                    self.emit_progress(job_id, bytes, speed.sample(bytes));
-                                }
-                                Some(ExtractProgressMsg::Done(bytes)) => {
-                                    last_done = bytes;
-                                    self.emit_progress(job_id, bytes, speed.sample(bytes));
-                                }
-                                None => {}
+                    stdout_buf.push_str(&String::from_utf8_lossy(&data));
+                    while let Some(nl) = stdout_buf.find('\n') {
+                        let line = stdout_buf[..nl].to_string();
+                        stdout_buf.drain(..=nl);
+                        match parse_extract_progress_line(&line) {
+                            Some(ExtractProgressMsg::Pid(pid)) => {
+                                remote_pid = Some(pid);
                             }
+                            Some(ExtractProgressMsg::Total(total)) if has_python3 => {
+                                if total > 0 {
+                                    self.update_job(job_id, |j| j.bytes_total = total);
+                                }
+                            }
+                            Some(ExtractProgressMsg::Progress(bytes)) if has_python3 => {
+                                last_done = bytes;
+                                self.emit_progress(job_id, bytes, speed.sample(bytes));
+                            }
+                            Some(ExtractProgressMsg::Done(bytes)) if has_python3 => {
+                                last_done = bytes;
+                                self.emit_progress(job_id, bytes, speed.sample(bytes));
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -623,7 +905,16 @@ impl TransferManager {
         }
         let _ = channel.close().await;
 
+        if cancel.is_cancelled() {
+            let cleanup =
+                spawn_remote_extract_cleanup(Arc::clone(conn), remote_pid, stage_dir.clone());
+            let _ = tokio::time::timeout(REMOTE_CLEANUP_WAIT, cleanup).await;
+            return Err(AppError::Cancelled("解压已取消".into()));
+        }
+
         if exit_code != 0 {
+            let cleanup = spawn_remote_extract_cleanup(Arc::clone(conn), None, stage_dir);
+            let _ = tokio::time::timeout(REMOTE_CLEANUP_WAIT, cleanup).await;
             let msg = String::from_utf8_lossy(&stderr).trim().to_string();
             return Err(AppError::Io(if msg.is_empty() {
                 format!("远端解压失败 (exit {exit_code})")

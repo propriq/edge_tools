@@ -94,7 +94,6 @@ export interface FileStudioPaneProps {
   ) => Promise<boolean>;
   onDeleteBookmark: (id: string) => Promise<void>;
   onOpenEditor: (endpoint: FileEndpoint, deviceName: string, path: string) => void;
-  onExtractArchive: (endpointKey: string, archivePath: string) => Promise<void>;
   onOpenTerminalAtDir: (deviceId: string, cwd?: string) => void;
   revealRequest?: { path: string; seq: number } | null;
   onRevealConsumed?: (seq: number) => void;
@@ -133,7 +132,6 @@ export function FileStudioPane({
   onUpsertBookmark,
   onDeleteBookmark,
   onOpenEditor,
-  onExtractArchive,
   onOpenTerminalAtDir,
   revealRequest,
   onRevealConsumed,
@@ -754,15 +752,6 @@ export function FileStudioPane({
                       }
                     >
                       <Pencil className="ic xs" />
-                    </button>
-                  )}
-                  {!entry.isDir && isArchiveName(entry.name) && (
-                    <button
-                      className="mini"
-                      title="就地解压"
-                      onClick={() => void onExtractArchive(pane.endpointKey, entry.path)}
-                    >
-                      <Archive className="ic xs" />
                     </button>
                   )}
                   <button
