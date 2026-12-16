@@ -208,6 +208,13 @@ pub struct ExecOutput {
     pub stderr: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ExecRawOutput {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
 type OnDisconnectSlot = Arc<Mutex<Option<Box<dyn FnOnce(String) + Send>>>>;
 
 struct ClientHandler {
@@ -555,6 +562,30 @@ impl SshConnection {
 
     /// Run a short command on a new multiplexed SSH exec channel.
     pub async fn exec(&self, command: &str, timeout: Duration) -> AppResult<ExecOutput> {
+        let raw = self
+            .exec_with_stdin(command, None, usize::MAX, usize::MAX, timeout)
+            .await?;
+        Ok(ExecOutput {
+            exit_code: raw.exit_code,
+            stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
+            stderr: raw.stderr,
+        })
+    }
+
+    /// Run a command on a multiplexed SSH exec channel with optional stdin payload (e.g. `sudo -S`),
+    /// returning raw stdout bytes, bounded stderr text, and the accurate exit status.
+    ///
+    /// Per RFC 4254 / OpenSSH `sshd`, `ChannelMsg::Eof` is normally emitted *before*
+    /// `ChannelMsg::ExitStatus` and `ChannelMsg::Close`. We must NOT break on `Eof`,
+    /// otherwise failed commands would silently report `exit_code == 0`.
+    pub async fn exec_with_stdin(
+        &self,
+        command: &str,
+        stdin_bytes: Option<&[u8]>,
+        max_stdout: usize,
+        max_stderr: usize,
+        timeout: Duration,
+    ) -> AppResult<ExecRawOutput> {
         if self.is_closed() {
             return Err(AppError::Offline("SSH 连接已断开".into()));
         }
@@ -565,26 +596,58 @@ impl SshConnection {
                 .await
                 .map_err(|e| AppError::Connection(format!("执行命令失败: {e}")))?;
 
+            if let Some(bytes) = stdin_bytes {
+                if !bytes.is_empty() {
+                    let _ = channel.data(bytes).await;
+                }
+            }
+            let _ = channel.eof().await;
+
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut exit_code: i32 = 0;
+            let mut saw_exit_status = false;
 
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
-                    ChannelMsg::ExtendedData { data, ext: 1 } => {
-                        stderr.extend_from_slice(&data)
+            loop {
+                let msg = if saw_exit_status {
+                    // Once exit-status arrives, OpenSSH sends ChannelMsg::Close immediately after.
+                    // Bound the wait so non-standard servers waiting on client Close never hang.
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => break,
+                        m = channel.wait() => m,
                     }
-                    ChannelMsg::ExitStatus { exit_status } => exit_code = exit_status as i32,
-                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                } else {
+                    channel.wait().await
+                };
+                let Some(msg) = msg else {
+                    break;
+                };
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        if stdout.len() < max_stdout {
+                            let take = (max_stdout - stdout.len()).min(data.len());
+                            stdout.extend_from_slice(&data[..take]);
+                        }
+                    }
+                    ChannelMsg::ExtendedData { data, ext: 1 } => {
+                        if stderr.len() < max_stderr {
+                            let take = (max_stderr - stderr.len()).min(data.len());
+                            stderr.extend_from_slice(&data[..take]);
+                        }
+                    }
+                    ChannelMsg::ExitStatus { exit_status } => {
+                        exit_code = exit_status as i32;
+                        saw_exit_status = true;
+                    }
+                    ChannelMsg::Close => break,
                     _ => {}
                 }
             }
             let _ = channel.close().await;
 
-            Ok::<ExecOutput, AppError>(ExecOutput {
+            Ok::<ExecRawOutput, AppError>(ExecRawOutput {
                 exit_code,
-                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stdout,
                 stderr: String::from_utf8_lossy(&stderr).into_owned(),
             })
         };

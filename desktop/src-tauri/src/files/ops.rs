@@ -3,6 +3,7 @@ use crate::files::service::{
     build_duplicate_name, copy_local_entry, exec_remote_sudo_cmd, is_permission_error,
     resolve_local, resolve_remote, FileEndpoint, FileService,
 };
+use crate::files::sudo_read::{clean_permission_msg, stat_remote_entry_sudo};
 use crate::runtime::DeviceTransport;
 use crate::ssh::shell_quote;
 use flate2::write::GzEncoder;
@@ -62,10 +63,21 @@ impl FileService {
                     DeviceTransport::Ssh(conn) => {
                         let sftp = conn.sftp().await?;
                         let resolved = resolve_remote(&sftp, trimmed).await?;
-                        let lmeta = sftp
-                            .symlink_metadata(&resolved)
-                            .await
-                            .map_err(|e| AppError::Io(format!("读取远端属性失败: {e}")))?;
+                        let lmeta = match sftp.symlink_metadata(&resolved).await {
+                            Ok(m) => m,
+                            Err(e) => {
+                                let msg = e.to_string();
+                                if is_permission_error(&msg) {
+                                    let pw = self.runtime.device_password(device_id);
+                                    return stat_remote_entry_sudo(&conn, pw.as_deref(), &resolved)
+                                        .await;
+                                }
+                                return Err(AppError::Io(format!(
+                                    "读取远端属性失败: {}",
+                                    clean_permission_msg(&msg)
+                                )));
+                            }
+                        };
                         let is_symlink = lmeta.is_symlink();
                         let symlink_target = if is_symlink {
                             sftp.read_link(&resolved).await.ok()

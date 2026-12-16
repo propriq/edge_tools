@@ -1,4 +1,9 @@
 use crate::error::{AppError, AppResult};
+use crate::files::service::is_permission_error;
+use crate::files::sudo_read::{
+    clean_permission_msg, list_remote_dir_sudo, read_remote_range_sudo, read_remote_tail_sudo,
+    stat_remote_file_sudo,
+};
 use crate::runtime::{DataFreshness, DeviceRuntimeManager, DeviceTransport};
 use crate::ssh::SshConnection;
 use crate::storage::Storage;
@@ -193,7 +198,8 @@ impl LogService {
         let (resolved_root, dates, subdirs) = match transport {
             DeviceTransport::Local => list_local_log_dates(root_raw)?,
             DeviceTransport::Ssh(conn) => {
-                match list_remote_log_dates(&conn, root_raw, fallback_username).await {
+                let device_pw = self.runtime.device_password(device_id);
+                match list_remote_log_dates(&conn, root_raw, fallback_username, device_pw).await {
                     Ok(res) => res,
                     Err(err) => {
                         conn.maybe_reset_sftp_on_error(&err).await;
@@ -240,7 +246,8 @@ impl LogService {
         let (raw, total_bytes, raw_start) = match transport {
             DeviceTransport::Local => read_local_tail(Path::new(path), max_bytes, is_gz)?,
             DeviceTransport::Ssh(conn) => {
-                match read_remote_tail(&conn, path, max_bytes, is_gz).await {
+                let device_pw = self.runtime.device_password(device_id);
+                match read_remote_tail(&conn, path, max_bytes, is_gz, device_pw.as_deref()).await {
                     Ok(res) => res,
                     Err(err) => {
                         conn.maybe_reset_sftp_on_error(&err).await;
@@ -341,7 +348,8 @@ impl LogService {
         let raw = match transport {
             DeviceTransport::Local => read_local_range(Path::new(path), raw_start, read_len)?,
             DeviceTransport::Ssh(conn) => {
-                match read_remote_range(&conn, path, raw_start, read_len).await {
+                let device_pw = self.runtime.device_password(device_id);
+                match read_remote_range(&conn, path, raw_start, read_len, device_pw.as_deref()).await {
                     Ok(res) => res,
                     Err(err) => {
                         conn.maybe_reset_sftp_on_error(&err).await;
@@ -772,67 +780,134 @@ async fn resolve_remote_path(sftp: &SftpSession, raw: &str) -> AppResult<String>
 }
 
 async fn list_remote_log_dates(
-    conn: &SshConnection,
+    conn: &Arc<SshConnection>,
     root_raw: &str,
     fallback_username: Option<&str>,
+    device_pw: Option<String>,
 ) -> AppResult<(String, Vec<LogDateGroup>, Vec<LogSubdirItem>)> {
     let sftp = conn.sftp().await?;
     let mut root = resolve_remote_path(&sftp, root_raw).await?;
-    let entries = match sftp.read_dir(&root).await {
-        Ok(e) => e,
-        Err(_) => {
-            // Backwards-compatible fallback when a companion board (e.g. Unitree) previously
-            // inherited its host's `/home/<other_user>/...` log root.
-            let adapted = fallback_username
-                .and_then(|u| crate::storage::devices_repo::adapt_home_path_for_username(&root, u));
-            if let Some(alt_root) = adapted {
-                if let Ok(e) = sftp.read_dir(&alt_root).await {
-                    root = alt_root;
-                    e
-                } else {
-                    return Ok((root, Vec::new(), Vec::new()));
-                }
-            } else {
-                return Ok((root, Vec::new(), Vec::new()));
-            }
-        }
-    };
-
     let mut grouped: BTreeMap<String, Vec<LogFileItem>> = BTreeMap::new();
     let mut date_dirs: Vec<(String, String)> = Vec::new();
     let mut subdirs: Vec<LogSubdirItem> = Vec::new();
 
-    for entry in entries {
-        let name = entry.file_name();
-        if name.starts_with('.') {
-            continue;
-        }
-        let meta = entry.metadata();
-        let full_path = if root == "/" {
-            format!("/{name}")
-        } else {
-            format!("{}/{}", root.trim_end_matches('/'), name)
-        };
-        if meta.is_dir() {
-            if let Some(date_key) = parse_date_dirname(&name) {
-                date_dirs.push((date_key, full_path));
-            } else {
-                subdirs.push(LogSubdirItem {
-                    name,
-                    path: full_path,
-                });
+    match sftp.read_dir(&root).await {
+        Ok(entries) => {
+            for entry in entries {
+                let name = entry.file_name();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let meta = entry.metadata();
+                let full_path = if root == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{}/{}", root.trim_end_matches('/'), name)
+                };
+                if meta.is_dir() {
+                    if let Some(date_key) = parse_date_dirname(&name) {
+                        date_dirs.push((date_key, full_path));
+                    } else {
+                        subdirs.push(LogSubdirItem {
+                            name,
+                            path: full_path,
+                        });
+                    }
+                } else if meta.is_regular() {
+                    let mtime = meta.mtime.map(i64::from).unwrap_or(0);
+                    let date_key = date_from_unix(mtime);
+                    grouped.entry(date_key).or_default().push(LogFileItem {
+                        is_gz: name.to_ascii_lowercase().ends_with(".gz"),
+                        name,
+                        path: full_path,
+                        size: meta.size.unwrap_or(0),
+                        mtime,
+                        active: false,
+                    });
+                }
             }
-        } else if meta.is_regular() {
-            let mtime = meta.mtime.map(i64::from).unwrap_or(0);
-            let date_key = date_from_unix(mtime);
-            grouped.entry(date_key).or_default().push(LogFileItem {
-                is_gz: name.to_ascii_lowercase().ends_with(".gz"),
-                name,
-                path: full_path,
-                size: meta.size.unwrap_or(0),
-                mtime,
-                active: false,
-            });
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if is_permission_error(&msg) {
+                if let Ok(listing) = list_remote_dir_sudo(conn, device_pw.as_deref(), &root).await {
+                    root = listing.resolved_path;
+                    for entry in listing.entries {
+                        if entry.name.starts_with('.') {
+                            continue;
+                        }
+                        if entry.is_dir {
+                            if let Some(date_key) = parse_date_dirname(&entry.name) {
+                                date_dirs.push((date_key, entry.path));
+                            } else {
+                                subdirs.push(LogSubdirItem {
+                                    name: entry.name,
+                                    path: entry.path,
+                                });
+                            }
+                        } else {
+                            let date_key = date_from_unix(entry.mtime);
+                            grouped.entry(date_key).or_default().push(LogFileItem {
+                                is_gz: entry.name.to_ascii_lowercase().ends_with(".gz"),
+                                name: entry.name,
+                                path: entry.path,
+                                size: entry.size,
+                                mtime: entry.mtime,
+                                active: false,
+                            });
+                        }
+                    }
+                } else {
+                    return Ok((root, Vec::new(), Vec::new()));
+                }
+            } else {
+                // Backwards-compatible fallback when a companion board (e.g. Unitree) previously
+                // inherited its host's `/home/<other_user>/...` log root.
+                let adapted = fallback_username
+                    .and_then(|u| crate::storage::devices_repo::adapt_home_path_for_username(&root, u));
+                if let Some(alt_root) = adapted {
+                    if let Ok(entries) = sftp.read_dir(&alt_root).await {
+                        root = alt_root;
+                        for entry in entries {
+                            let name = entry.file_name();
+                            if name.starts_with('.') {
+                                continue;
+                            }
+                            let meta = entry.metadata();
+                            let full_path = if root == "/" {
+                                format!("/{name}")
+                            } else {
+                                format!("{}/{}", root.trim_end_matches('/'), name)
+                            };
+                            if meta.is_dir() {
+                                if let Some(date_key) = parse_date_dirname(&name) {
+                                    date_dirs.push((date_key, full_path));
+                                } else {
+                                    subdirs.push(LogSubdirItem {
+                                        name,
+                                        path: full_path,
+                                    });
+                                }
+                            } else if meta.is_regular() {
+                                let mtime = meta.mtime.map(i64::from).unwrap_or(0);
+                                let date_key = date_from_unix(mtime);
+                                grouped.entry(date_key).or_default().push(LogFileItem {
+                                    is_gz: name.to_ascii_lowercase().ends_with(".gz"),
+                                    name,
+                                    path: full_path,
+                                    size: meta.size.unwrap_or(0),
+                                    mtime,
+                                    active: false,
+                                });
+                            }
+                        }
+                    } else {
+                        return Ok((root, Vec::new(), Vec::new()));
+                    }
+                } else {
+                    return Ok((root, Vec::new(), Vec::new()));
+                }
+            }
         }
     }
 
@@ -844,28 +919,52 @@ async fn list_remote_log_dates(
 
     let spawn_one = |set: &mut tokio::task::JoinSet<(String, Vec<LogFileItem>)>,
                      sftp_arc: Arc<SftpSession>,
+                     conn_arc: Arc<SshConnection>,
+                     pw_opt: Option<String>,
                      date_key: String,
                      dir_path: String| {
         set.spawn(async move {
             let mut items = Vec::new();
-            if let Ok(sub_entries) = sftp_arc.read_dir(&dir_path).await {
-                for sub in sub_entries {
-                    let fname = sub.file_name();
-                    if fname.starts_with('.') {
-                        continue;
-                    }
-                    let sm = sub.metadata();
-                    if sm.is_regular() {
-                        items.push(LogFileItem {
-                            is_gz: fname.to_ascii_lowercase().ends_with(".gz"),
-                            path: format!("{}/{}", dir_path.trim_end_matches('/'), fname),
-                            name: fname,
-                            size: sm.size.unwrap_or(0),
-                            mtime: sm.mtime.map(i64::from).unwrap_or(0),
-                            active: false,
-                        });
+            match sftp_arc.read_dir(&dir_path).await {
+                Ok(sub_entries) => {
+                    for sub in sub_entries {
+                        let fname = sub.file_name();
+                        if fname.starts_with('.') {
+                            continue;
+                        }
+                        let sm = sub.metadata();
+                        if sm.is_regular() {
+                            items.push(LogFileItem {
+                                is_gz: fname.to_ascii_lowercase().ends_with(".gz"),
+                                path: format!("{}/{}", dir_path.trim_end_matches('/'), fname),
+                                name: fname,
+                                size: sm.size.unwrap_or(0),
+                                mtime: sm.mtime.map(i64::from).unwrap_or(0),
+                                active: false,
+                            });
+                        }
                     }
                 }
+                Err(e) if is_permission_error(&e.to_string()) => {
+                    if let Ok(listing) =
+                        list_remote_dir_sudo(&conn_arc, pw_opt.as_deref(), &dir_path).await
+                    {
+                        for entry in listing.entries {
+                            if entry.name.starts_with('.') || entry.is_dir {
+                                continue;
+                            }
+                            items.push(LogFileItem {
+                                is_gz: entry.name.to_ascii_lowercase().ends_with(".gz"),
+                                path: entry.path,
+                                name: entry.name,
+                                size: entry.size,
+                                mtime: entry.mtime,
+                                active: false,
+                            });
+                        }
+                    }
+                }
+                Err(_) => {}
             }
             (date_key, items)
         });
@@ -873,7 +972,14 @@ async fn list_remote_log_dates(
 
     for _ in 0..max_conc {
         if let Some((date_key, dir_path)) = pending.next() {
-            spawn_one(&mut join_set, Arc::clone(&sftp), date_key, dir_path);
+            spawn_one(
+                &mut join_set,
+                Arc::clone(&sftp),
+                Arc::clone(conn),
+                device_pw.clone(),
+                date_key,
+                dir_path,
+            );
         }
     }
     while let Some(res) = join_set.join_next().await {
@@ -881,7 +987,14 @@ async fn list_remote_log_dates(
             grouped.entry(date_key).or_default().extend(items);
         }
         if let Some((date_key, dir_path)) = pending.next() {
-            spawn_one(&mut join_set, Arc::clone(&sftp), date_key, dir_path);
+            spawn_one(
+                &mut join_set,
+                Arc::clone(&sftp),
+                Arc::clone(conn),
+                device_pw.clone(),
+                date_key,
+                dir_path,
+            );
         }
     }
 
@@ -964,19 +1077,38 @@ async fn read_remote_tail(
     path: &str,
     max_bytes: u64,
     is_gz: bool,
+    device_pw: Option<&str>,
 ) -> AppResult<(Vec<u8>, u64, u64)> {
     let sftp = conn.sftp().await?;
     let resolved = resolve_remote_path(&sftp, path).await?;
-    let meta = sftp
-        .metadata(&resolved)
-        .await
-        .map_err(|e| AppError::Io(format!("读取日志属性失败: {e}")))?;
+    let meta = match sftp.metadata(&resolved).await {
+        Ok(m) => m,
+        Err(e) => {
+            let msg = e.to_string();
+            if is_permission_error(&msg) {
+                return read_remote_tail_sudo(conn, device_pw, &resolved, max_bytes, is_gz).await;
+            }
+            return Err(AppError::Io(format!(
+                "读取日志属性失败: {}",
+                clean_permission_msg(&msg)
+            )));
+        }
+    };
     let total = meta.size.unwrap_or(0);
 
-    let mut file = sftp
-        .open_with_flags(&resolved, OpenFlags::READ)
-        .await
-        .map_err(|e| AppError::Io(format!("打开日志文件失败: {e}")))?;
+    let mut file = match sftp.open_with_flags(&resolved, OpenFlags::READ).await {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = e.to_string();
+            if is_permission_error(&msg) {
+                return read_remote_tail_sudo(conn, device_pw, &resolved, max_bytes, is_gz).await;
+            }
+            return Err(AppError::Io(format!(
+                "打开日志文件失败: {}",
+                clean_permission_msg(&msg)
+            )));
+        }
+    };
 
     if is_gz {
         let mut buf = Vec::new();
@@ -999,13 +1131,23 @@ async fn read_remote_range(
     path: &str,
     start: u64,
     len: u64,
+    device_pw: Option<&str>,
 ) -> AppResult<Vec<u8>> {
     let sftp = conn.sftp().await?;
     let resolved = resolve_remote_path(&sftp, path).await?;
-    let mut file = sftp
-        .open_with_flags(&resolved, OpenFlags::READ)
-        .await
-        .map_err(|e| AppError::Io(format!("打开日志文件失败: {e}")))?;
+    let mut file = match sftp.open_with_flags(&resolved, OpenFlags::READ).await {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = e.to_string();
+            if is_permission_error(&msg) {
+                return read_remote_range_sudo(conn, device_pw, &resolved, start, len).await;
+            }
+            return Err(AppError::Io(format!(
+                "打开日志文件失败: {}",
+                clean_permission_msg(&msg)
+            )));
+        }
+    };
     if start > 0 {
         file.seek(SeekFrom::Start(start)).await?;
     }
@@ -1028,17 +1170,26 @@ pub(super) async fn read_remote_delta(
     path: &str,
     cached_resolved: Option<&str>,
     last_offset: u64,
+    device_pw: Option<&str>,
 ) -> AppResult<(Vec<u8>, u64, bool, u64, bool, String)> {
     let sftp = conn.sftp().await?;
     let resolved = match cached_resolved {
         Some(p) => p.to_string(),
         None => resolve_remote_path(&sftp, path).await?,
     };
-    let meta = sftp
-        .metadata(&resolved)
-        .await
-        .map_err(|e| AppError::Io(format!("读取日志状态失败: {e}")))?;
-    let size = meta.size.unwrap_or(0);
+    let (size, use_sudo) = match sftp.metadata(&resolved).await {
+        Ok(meta) => (meta.size.unwrap_or(0), false),
+        Err(e) if is_permission_error(&e.to_string()) => {
+            let (sz, _) = stat_remote_file_sudo(conn, device_pw, &resolved).await?;
+            (sz, true)
+        }
+        Err(e) => {
+            return Err(AppError::Io(format!(
+                "读取日志状态失败: {}",
+                clean_permission_msg(&e.to_string())
+            )));
+        }
+    };
     let (start, reset, skipped) = if size < last_offset {
         let s = size.saturating_sub(DEFAULT_TAIL_BYTES);
         (s, true, 0)
@@ -1051,12 +1202,30 @@ pub(super) async fn read_remote_delta(
         (last_offset, false, 0)
     };
 
-    let mut file = sftp
-        .open_with_flags(&resolved, OpenFlags::READ)
-        .await
-        .map_err(|e| AppError::Io(format!("打开日志失败: {e}")))?;
+    let to_read_u64 = (size - start).min(STREAM_CHUNK_MAX as u64);
+    if use_sudo {
+        let buf = read_remote_range_sudo(conn, device_pw, &resolved, start, to_read_u64).await?;
+        let new_offset = start + buf.len() as u64;
+        return Ok((buf, new_offset, reset, skipped, new_offset < size, resolved));
+    }
+
+    let mut file = match sftp.open_with_flags(&resolved, OpenFlags::READ).await {
+        Ok(f) => f,
+        Err(e) if is_permission_error(&e.to_string()) => {
+            let buf =
+                read_remote_range_sudo(conn, device_pw, &resolved, start, to_read_u64).await?;
+            let new_offset = start + buf.len() as u64;
+            return Ok((buf, new_offset, reset, skipped, new_offset < size, resolved));
+        }
+        Err(e) => {
+            return Err(AppError::Io(format!(
+                "打开日志失败: {}",
+                clean_permission_msg(&e.to_string())
+            )));
+        }
+    };
     file.seek(SeekFrom::Start(start)).await?;
-    let to_read = (size - start).min(STREAM_CHUNK_MAX as u64) as usize;
+    let to_read = to_read_u64 as usize;
     let mut buf = vec![0u8; to_read];
     let mut read_total = 0usize;
     while read_total < to_read {

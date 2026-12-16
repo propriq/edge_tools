@@ -1,4 +1,7 @@
 use crate::error::{AppError, AppResult};
+use crate::files::sudo_read::{
+    clean_permission_msg, list_remote_dir_sudo, read_remote_text_sudo,
+};
 use crate::runtime::{DeviceRuntimeManager, DeviceTransport};
 use crate::ssh::{shell_quote, SshConnection};
 use russh_sftp::client::SftpSession;
@@ -67,7 +70,8 @@ impl FileService {
                 match transport {
                     DeviceTransport::Local => list_local_dir(path),
                     DeviceTransport::Ssh(conn) => {
-                        match list_remote_dir(&conn, path).await {
+                        let device_pw = self.runtime.device_password(device_id);
+                        match list_remote_dir(&conn, path, device_pw.as_deref()).await {
                             Ok(res) => {
                                 self.runtime.mark_synced(device_id, epoch);
                                 Ok(res)
@@ -106,7 +110,8 @@ impl FileService {
                 match transport {
                     DeviceTransport::Local => read_local_text(path),
                     DeviceTransport::Ssh(conn) => {
-                        match read_remote_text(&conn, path).await {
+                        let device_pw = self.runtime.device_password(device_id);
+                        match read_remote_text(&conn, path, device_pw.as_deref()).await {
                             Ok(res) => {
                                 self.runtime.mark_synced(device_id, epoch);
                                 Ok(res)
@@ -700,13 +705,26 @@ fn list_local_dir(path: &str) -> AppResult<DirListing> {
     })
 }
 
-async fn list_remote_dir(conn: &SshConnection, path: &str) -> AppResult<DirListing> {
+async fn list_remote_dir(
+    conn: &SshConnection,
+    path: &str,
+    device_pw: Option<&str>,
+) -> AppResult<DirListing> {
     let sftp = conn.sftp().await?;
     let resolved = resolve_remote(&sftp, path).await?;
-    let raw_entries = sftp
-        .read_dir(&resolved)
-        .await
-        .map_err(|e| AppError::Io(format!("读取远端目录 {resolved} 失败: {e}")))?;
+    let raw_entries = match sftp.read_dir(&resolved).await {
+        Ok(entries) => entries,
+        Err(e) => {
+            let msg = e.to_string();
+            if is_permission_error(&msg) {
+                return list_remote_dir_sudo(conn, device_pw, &resolved).await;
+            }
+            return Err(AppError::Io(format!(
+                "读取远端目录 {resolved} 失败: {}",
+                clean_permission_msg(&msg)
+            )));
+        }
+    };
 
     let mut entries = Vec::new();
     for entry in raw_entries {
@@ -791,21 +809,43 @@ fn save_local_text(path: &str, content: &str) -> AppResult<TextFileContent> {
     })
 }
 
-async fn read_remote_text(conn: &SshConnection, path: &str) -> AppResult<TextFileContent> {
+async fn read_remote_text(
+    conn: &SshConnection,
+    path: &str,
+    device_pw: Option<&str>,
+) -> AppResult<TextFileContent> {
     let sftp = conn.sftp().await?;
     let resolved = resolve_remote(&sftp, path).await?;
-    let meta = sftp
-        .metadata(&resolved)
-        .await
-        .map_err(|e| AppError::Io(format!("获取远端文件信息失败: {e}")))?;
+    let meta = match sftp.metadata(&resolved).await {
+        Ok(m) => m,
+        Err(e) => {
+            let msg = e.to_string();
+            if is_permission_error(&msg) {
+                return read_remote_text_sudo(conn, device_pw, &resolved, MAX_EDITOR_BYTES).await;
+            }
+            return Err(AppError::Io(format!(
+                "获取远端文件信息失败: {}",
+                clean_permission_msg(&msg)
+            )));
+        }
+    };
     let size = meta.size.unwrap_or(0);
     if size > MAX_EDITOR_BYTES {
         return Err(AppError::InvalidInput("文件超过 4 MB，暂不支持直接在线编辑".into()));
     }
-    let mut file = sftp
-        .open_with_flags(&resolved, OpenFlags::READ)
-        .await
-        .map_err(|e| AppError::Io(format!("打开远端文件失败: {e}")))?;
+    let mut file = match sftp.open_with_flags(&resolved, OpenFlags::READ).await {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = e.to_string();
+            if is_permission_error(&msg) {
+                return read_remote_text_sudo(conn, device_pw, &resolved, MAX_EDITOR_BYTES).await;
+            }
+            return Err(AppError::Io(format!(
+                "打开远端文件失败: {}",
+                clean_permission_msg(&msg)
+            )));
+        }
+    };
     let mut bytes = Vec::with_capacity(size as usize);
     file.read_to_end(&mut bytes).await?;
     if bytes.iter().take(4096).any(|&b| b == 0) {
@@ -899,38 +939,46 @@ async fn save_remote_text_sudo(
         f.shutdown().await?;
     }
 
-    // 2. Move into destination with `sudo -S -p ''` reading password only on stdin
+    // 2. Move into destination with `sudo` reading password only on stdin
+    let pw = sudo_password.filter(|p| !p.is_empty());
+    let prefix = if pw.is_some() {
+        "sudo -S -p ''"
+    } else {
+        "sudo -n"
+    };
     let cmd = format!(
-        "sudo -S -p '' sh -c 'cat \"$1\" > \"$2\" && rm -f \"$1\"' _ {} {}",
+        "{prefix} sh -c 'cat \"$1\" > \"$2\" && rm -f \"$1\"' _ {} {}",
         shell_quote(&tmp),
         shell_quote(&resolved)
     );
-    let mut channel = conn.open_exec_channel(&cmd).await?;
-    if let Some(pw) = sudo_password {
-        let line = format!("{pw}\n");
-        let _ = channel.data(line.as_bytes()).await;
-    }
-    let _ = channel.eof().await;
-
-    let mut stderr = Vec::new();
-    let mut exit_code = 0i32;
-    while let Some(msg) = channel.wait().await {
-        match msg {
-            russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
-                stderr.extend_from_slice(&data)
-            }
-            russh::ChannelMsg::ExitStatus { exit_status } => exit_code = exit_status as i32,
-            russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
-            _ => {}
+    let stdin_line = pw.map(|p| format!("{p}\n"));
+    let out = conn
+        .exec_with_stdin(
+            &cmd,
+            stdin_line.as_deref().map(str::as_bytes),
+            0,
+            8192,
+            Duration::from_secs(30),
+        )
+        .await;
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = sftp.remove_file(&tmp).await;
+            return Err(e);
         }
-    }
-    let _ = channel.close().await;
+    };
 
-    if exit_code != 0 {
+    if out.exit_code != 0 {
         let _ = sftp.remove_file(&tmp).await;
+        let err_text = out.stderr.trim();
         return Err(AppError::PermissionDenied(format!(
             "sudo 保存失败: {}",
-            String::from_utf8_lossy(&stderr).trim()
+            if err_text.is_empty() {
+                format!("exit {}", out.exit_code)
+            } else {
+                err_text.to_string()
+            }
         )));
     }
 
@@ -942,7 +990,7 @@ async fn save_remote_text_sudo(
     })
 }
 
-pub(super) fn is_permission_error(msg: &str) -> bool {
+pub(crate) fn is_permission_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("permission")
         || lower.contains("operation not permitted")
@@ -1087,55 +1135,41 @@ pub(super) async fn exec_remote_sudo_cmd(
 ) -> AppResult<()> {
     let pw = device_pw.filter(|p| !p.is_empty());
     let cmd = build_sudo_shell_cmd(args, pw.is_some());
+    let stdin_line = pw.map(|password| format!("{password}\n"));
 
-    let fut = async {
-        let mut channel = conn.open_exec_channel(&cmd).await?;
-        if let Some(password) = pw {
-            let line = format!("{password}\n");
-            let _ = channel.data(line.as_bytes()).await;
-        }
-        let _ = channel.eof().await;
+    let out = conn
+        .exec_with_stdin(
+            &cmd,
+            stdin_line.as_deref().map(str::as_bytes),
+            0,
+            8192,
+            timeout,
+        )
+        .await
+        .map_err(|e| match e {
+            AppError::Timeout(_) => AppError::Timeout(format!("sudo 提权{action_label}超时")),
+            other => other,
+        })?;
 
-        let mut stderr = Vec::new();
-        let mut exit_code = 0i32;
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
-                    if stderr.len() < 8192 {
-                        stderr.extend_from_slice(&data);
-                    }
-                }
-                russh::ChannelMsg::ExitStatus { exit_status } => exit_code = exit_status as i32,
-                russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
-                _ => {}
-            }
-        }
-        let _ = channel.close().await;
-
-        if exit_code != 0 {
-            let err_text = String::from_utf8_lossy(&stderr).trim().to_string();
-            let err_lower = err_text.to_ascii_lowercase();
-            if pw.is_none() && (err_lower.contains("password") || err_lower.contains("sudo")) {
-                return Err(AppError::PermissionDenied(format!(
-                    "无权{action_label}，当前设备未保存密码（请填写设备密码或配置免密 sudo）"
-                )));
-            }
+    if out.exit_code != 0 {
+        let err_text = out.stderr.trim().to_string();
+        let err_lower = err_text.to_ascii_lowercase();
+        if pw.is_none() && (err_lower.contains("password") || err_lower.contains("sudo")) {
             return Err(AppError::PermissionDenied(format!(
-                "sudo 提权{action_label}失败: {}",
-                if err_text.is_empty() {
-                    format!("exit {exit_code}")
-                } else {
-                    err_text
-                }
+                "无权{action_label}，当前设备未保存密码（请填写设备密码或配置免密 sudo）"
             )));
         }
+        return Err(AppError::PermissionDenied(format!(
+            "sudo 提权{action_label}失败: {}",
+            if err_text.is_empty() {
+                format!("exit {}", out.exit_code)
+            } else {
+                err_text
+            }
+        )));
+    }
 
-        Ok(())
-    };
-
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| AppError::Timeout(format!("sudo 提权{action_label}超时")))?
+    Ok(())
 }
 
 #[cfg(test)]

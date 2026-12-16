@@ -492,7 +492,7 @@ impl TransferManager {
                     }
                 }
                 ChannelMsg::ExitStatus { exit_status } => dst_exit = Some(exit_status as i32),
-                ChannelMsg::Eof | ChannelMsg::Close => break,
+                ChannelMsg::Close => break,
                 _ => {}
             }
         }
@@ -605,7 +605,7 @@ impl TransferManager {
                     }
                 }
                 ChannelMsg::ExitStatus { exit_status } => dst_exit = Some(exit_status as i32),
-                ChannelMsg::Eof | ChannelMsg::Close => break,
+                ChannelMsg::Close => break,
                 _ => {}
             }
         }

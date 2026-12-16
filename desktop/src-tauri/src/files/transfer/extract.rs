@@ -844,24 +844,45 @@ impl TransferManager {
         let mut exit_code = 0i32;
         let mut last_done = 0u64;
         let mut remote_pid: Option<u32> = None;
+        let mut saw_exit_status = false;
         let mut speed = SpeedTracker::new();
 
         loop {
-            let msg = tokio::select! {
-                _ = cancel.cancelled() => {
-                    let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, channel.close()).await;
-                    let cleanup = spawn_remote_extract_cleanup(
-                        Arc::clone(conn),
-                        remote_pid,
-                        stage_dir.clone(),
-                    );
-                    let _ = tokio::time::timeout(REMOTE_CLEANUP_WAIT, cleanup).await;
-                    return Err(AppError::Cancelled("解压已取消".into()));
+            let msg = if saw_exit_status {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, channel.close()).await;
+                        let cleanup = spawn_remote_extract_cleanup(
+                            Arc::clone(conn),
+                            remote_pid,
+                            stage_dir.clone(),
+                        );
+                        let _ = tokio::time::timeout(REMOTE_CLEANUP_WAIT, cleanup).await;
+                        return Err(AppError::Cancelled("解压已取消".into()));
+                    }
+                    _ = conn.wait_closed() => {
+                        return Err(AppError::Offline("SSH 连接已断开".into()));
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => break,
+                    m = channel.wait() => m,
                 }
-                _ = conn.wait_closed() => {
-                    return Err(AppError::Offline("SSH 连接已断开".into()));
+            } else {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, channel.close()).await;
+                        let cleanup = spawn_remote_extract_cleanup(
+                            Arc::clone(conn),
+                            remote_pid,
+                            stage_dir.clone(),
+                        );
+                        let _ = tokio::time::timeout(REMOTE_CLEANUP_WAIT, cleanup).await;
+                        return Err(AppError::Cancelled("解压已取消".into()));
+                    }
+                    _ = conn.wait_closed() => {
+                        return Err(AppError::Offline("SSH 连接已断开".into()));
+                    }
+                    m = channel.wait() => m,
                 }
-                m = channel.wait() => m,
             };
             let Some(msg) = msg else {
                 break;
@@ -898,8 +919,11 @@ impl TransferManager {
                         stderr.extend_from_slice(&data);
                     }
                 }
-                ChannelMsg::ExitStatus { exit_status } => exit_code = exit_status as i32,
-                ChannelMsg::Eof | ChannelMsg::Close => break,
+                ChannelMsg::ExitStatus { exit_status } => {
+                    exit_code = exit_status as i32;
+                    saw_exit_status = true;
+                }
+                ChannelMsg::Close => break,
                 _ => {}
             }
         }

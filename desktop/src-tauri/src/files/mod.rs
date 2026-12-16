@@ -1,6 +1,7 @@
 pub mod fingerprint;
 pub mod ops;
 pub mod service;
+pub(crate) mod sudo_read;
 pub mod transfer;
 
 pub use fingerprint::FileFingerprint;

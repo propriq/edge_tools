@@ -51,6 +51,8 @@ pub(super) fn build_remote_tail_cmd(path: &str, offset: u64) -> String {
     format!(
         "trap 'exit 0' HUP TERM PIPE; \
          p={p_expr}; \
+         parent=$(dirname -- \"$p\"); \
+         if [ ! -e \"$p\" ] && [ ! -x \"$parent\" ]; then printf '{ERR_PREFIX}无权限访问日志目录\\n' >&2; exit 42; fi; \
          if [ ! -f \"$p\" ] && [ ! -p \"$p\" ]; then printf '{ERR_PREFIX}日志文件不存在或已被移除\\n' >&2; exit 41; fi; \
          if [ ! -r \"$p\" ]; then printf '{ERR_PREFIX}无权限读取日志文件\\n' >&2; exit 42; fi; \
          sz=$(stat -L -c %s -- \"$p\" 2>/dev/null || stat -L -f %z -- \"$p\" 2>/dev/null || wc -c < \"$p\" 2>/dev/null); \
@@ -142,6 +144,7 @@ enum PushExit {
     Cancelled,
     LifecycleChanged,
     TransportClosed(String),
+    PermissionDenied,
     FileError(String),
     FallbackToPoll,
 }
@@ -225,8 +228,24 @@ async fn run_ssh_push_stream(
     offset: &mut u64,
     was_paused_or_offline: &mut bool,
     partial_carry: &mut String,
+    use_sudo: bool,
 ) -> PushExit {
-    let cmd = build_remote_tail_cmd(path, *offset);
+    let raw_script = build_remote_tail_cmd(path, *offset);
+    let device_pw = if use_sudo {
+        runtime.device_password(device_id).filter(|p| !p.is_empty())
+    } else {
+        None
+    };
+    let cmd = if use_sudo {
+        let prefix = if device_pw.is_some() {
+            "sudo -S -p '' --"
+        } else {
+            "sudo -n --"
+        };
+        format!("{prefix} sh -c {}", shell_quote(&raw_script))
+    } else {
+        raw_script
+    };
     let mut channel = match tokio::select! {
         _ = cancel.cancelled() => return PushExit::Cancelled,
         _ = conn.wait_closed() => return PushExit::TransportClosed("SSH 连接已断开".into()),
@@ -240,6 +259,13 @@ async fn run_ssh_push_stream(
             return PushExit::FallbackToPoll;
         }
     };
+    if use_sudo {
+        if let Some(pw) = device_pw {
+            let line = format!("{pw}\n");
+            let _ = channel.data(line.as_bytes()).await;
+        }
+        let _ = channel.eof().await;
+    }
 
     let mut header_parsed = false;
     let mut header_buf = Vec::<u8>::new();
@@ -516,6 +542,8 @@ async fn run_ssh_push_stream(
             ChannelMsg::Close => {
                 break if conn.is_closed() {
                     PushExit::TransportClosed("SSH 连接已断开".into())
+                } else if exit_code == Some(42) && !use_sudo {
+                    PushExit::PermissionDenied
                 } else if let Some(err) = explicit_err.take() {
                     PushExit::FileError(err)
                 } else if matches!(exit_code, Some(41) | Some(42)) {
@@ -588,6 +616,7 @@ impl LogService {
             let mut partial_carry = String::new();
             let mut cached_resolved_path: Option<(u64, String)> = None;
             let mut push_unsupported_epoch: Option<u64> = None;
+            let mut push_sudo_epoch: Option<u64> = None;
             let mut last_data_at: Option<Instant> = None;
             let mut status =
                 StatusEmitter::new(Arc::clone(&sink), stream_id.clone(), device_id.clone(), path.clone());
@@ -624,6 +653,7 @@ impl LogService {
                 // Fast path: real-time SSH exec `tail -F` push streaming (0 RTT per line!)
                 if let DeviceTransport::Ssh(ref conn) = transport {
                     if push_unsupported_epoch != Some(epoch) {
+                        let use_sudo = push_sudo_epoch == Some(epoch);
                         status.emit(epoch, LogStreamState::Syncing, Some(LogStreamMode::Push), None);
                         match run_ssh_push_stream(
                             &runtime,
@@ -639,6 +669,7 @@ impl LogService {
                             &mut offset,
                             &mut was_paused_or_offline,
                             &mut partial_carry,
+                            use_sudo,
                         )
                         .await
                         {
@@ -646,6 +677,10 @@ impl LogService {
                             PushExit::LifecycleChanged => continue,
                             PushExit::TransportClosed(reason) => {
                                 runtime.report_transport_drop(&device_id, epoch, reason);
+                                continue;
+                            }
+                            PushExit::PermissionDenied => {
+                                push_sudo_epoch = Some(epoch);
                                 continue;
                             }
                             PushExit::FileError(err_msg) => {
@@ -683,7 +718,16 @@ impl LogService {
                             .as_ref()
                             .filter(|(ep, _)| *ep == epoch)
                             .map(|(_, p)| p.as_str());
-                        match read_remote_delta(&conn, &path, resolved_hint, offset).await {
+                        let device_pw = runtime.device_password(&device_id);
+                        match read_remote_delta(
+                            &conn,
+                            &path,
+                            resolved_hint,
+                            offset,
+                            device_pw.as_deref(),
+                        )
+                        .await
+                        {
                             Ok((bytes, new_offset, reset, skipped, has_more, resolved)) => {
                                 if cached_resolved_path.as_ref().is_none_or(|(ep, _)| *ep != epoch) {
                                     cached_resolved_path = Some((epoch, resolved));

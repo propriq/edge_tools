@@ -306,56 +306,36 @@ async fn exec_remote_sudo_script(
         quoted_args.join(" ")
     );
 
-    let fut = async {
-        let mut channel = conn.open_exec_channel(&cmd).await?;
-        if let Some(pw) = device_pw {
-            let line = format!("{pw}\n");
-            let _ = channel.data(line.as_bytes()).await;
-        }
-        let _ = channel.eof().await;
-
-        let mut stderr = Vec::new();
-        let mut exit_code = 0i32;
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::ExtendedData { data, ext: 1 } => {
-                    if stderr.len() < 8192 {
-                        stderr.extend_from_slice(&data);
-                    }
-                }
-                ChannelMsg::ExitStatus { exit_status } => exit_code = exit_status as i32,
-                ChannelMsg::Eof | ChannelMsg::Close => break,
-                _ => {}
-            }
-        }
-        let _ = channel.close().await;
-
-        if exit_code != 0 {
-            let err_text = String::from_utf8_lossy(&stderr).trim().to_string();
-            if device_pw.is_none()
-                && (err_text.to_ascii_lowercase().contains("password")
-                    || err_text.to_ascii_lowercase().contains("sudo"))
-            {
-                return Err(AppError::PermissionDenied(
-                    "目标目录需要 sudo 权限，当前设备未保存密码（请填写设备密码或配置免密 sudo）"
-                        .into(),
-                ));
-            }
-            return Err(AppError::PermissionDenied(format!(
-                "sudo 提权落盘失败: {}",
-                if err_text.is_empty() {
-                    format!("exit {exit_code}")
-                } else {
-                    err_text
-                }
-            )));
-        }
-        Ok(())
-    };
-
-    tokio::time::timeout(timeout, fut)
+    let stdin_line = device_pw.filter(|p| !p.is_empty()).map(|pw| format!("{pw}\n"));
+    let out = conn
+        .exec_with_stdin(&cmd, stdin_line.as_deref().map(str::as_bytes), 0, 8192, timeout)
         .await
-        .map_err(|_| AppError::Timeout("sudo 落盘超时".into()))?
+        .map_err(|e| match e {
+            AppError::Timeout(_) => AppError::Timeout("sudo 落盘超时".into()),
+            other => other,
+        })?;
+
+    if out.exit_code != 0 {
+        let err_text = out.stderr.trim().to_string();
+        if device_pw.filter(|p| !p.is_empty()).is_none()
+            && (err_text.to_ascii_lowercase().contains("password")
+                || err_text.to_ascii_lowercase().contains("sudo"))
+        {
+            return Err(AppError::PermissionDenied(
+                "目标目录需要 sudo 权限，当前设备未保存密码（请填写设备密码或配置免密 sudo）"
+                    .into(),
+            ));
+        }
+        return Err(AppError::PermissionDenied(format!(
+            "sudo 提权落盘失败: {}",
+            if err_text.is_empty() {
+                format!("exit {}", out.exit_code)
+            } else {
+                err_text
+            }
+        )));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
