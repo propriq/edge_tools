@@ -418,6 +418,60 @@ export function buildBreadcrumbs(rawPath: string): CrumbSeg[] {
   return segs;
 }
 
+export interface CollapsedCrumbsPlan {
+  head: CrumbSeg[];
+  hidden: CrumbSeg[];
+  tail: CrumbSeg[];
+}
+
+/**
+ * Dynamically collapses intermediate breadcrumb segments into an ellipsis menu
+ * when the full path exceeds the available toolbar width, always keeping the
+ * root anchor and prioritizing the trailing (current) directory segments.
+ */
+export function computeCollapsedCrumbs(
+  crumbs: CrumbSeg[],
+  segWidths: number[],
+  containerWidth: number,
+  sepWidth = 14,
+  ellipsisWidth = 26,
+): CollapsedCrumbsPlan {
+  const n = crumbs.length;
+  if (n <= 2 || containerWidth <= 0 || segWidths.length !== n) {
+    return { head: crumbs, hidden: [], tail: [] };
+  }
+
+  const fullWidth =
+    segWidths.reduce((sum, w) => sum + w, 0) + Math.max(0, n - 1) * sepWidth;
+  if (fullWidth <= containerWidth) {
+    return { head: crumbs, hidden: [], tail: [] };
+  }
+
+  const headWidth = segWidths[0];
+  let tailStart = n - 1;
+  let used = headWidth + sepWidth + ellipsisWidth + sepWidth + segWidths[n - 1];
+
+  for (let i = n - 2; i >= 1; i--) {
+    const nextUsed = used + sepWidth + segWidths[i];
+    if (nextUsed <= containerWidth) {
+      used = nextUsed;
+      tailStart = i;
+    } else {
+      break;
+    }
+  }
+
+  if (tailStart <= 1) {
+    return { head: crumbs, hidden: [], tail: [] };
+  }
+
+  return {
+    head: [crumbs[0]],
+    hidden: crumbs.slice(1, tailStart),
+    tail: crumbs.slice(tailStart),
+  };
+}
+
 export function filterPaneEntries(
   entries: FileEntry[],
   showHidden: boolean,

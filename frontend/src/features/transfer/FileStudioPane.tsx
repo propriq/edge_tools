@@ -28,8 +28,8 @@ import { api, extractErrorMessage } from "../../core/ipc";
 import { formatBytes } from "../../core/runtimeHelpers";
 import type { Bookmark, DeviceRecord, FileEndpoint, FileEntry } from "../../core/types";
 import { DeviceSelect } from "../devices/DeviceSelect";
+import { BreadcrumbBar } from "./BreadcrumbBar";
 import {
-  buildBreadcrumbs,
   canGoParentDir,
   filterPaneEntries,
   formatFullMtime,
@@ -160,7 +160,6 @@ export function FileStudioPane({
   const scope = pane.endpointKey === "local" ? "local" : "remote";
   const scopedBms = bookmarks.filter((b) => b.scope === scope);
   const matchedBm = scopedBms.find((b) => b.path === pane.path);
-  const crumbs = buildBreadcrumbs(pane.path);
   const visibleEntries = sortPaneEntries(
     filterPaneEntries(pane.entries, showHidden, pane.filter),
     sort,
@@ -385,34 +384,13 @@ export function FileStudioPane({
             }}
           />
         ) : (
-          <div
-            className="crumbs"
-            onClick={() => setPane((p) => ({ ...p, editingPath: true, pathDraft: p.path }))}
-            title="点击路径层级直接跳转 · 点击空白处可手动输入路径"
-          >
-            {crumbs.map((c, idx) => (
-              <span
-                key={c.path}
-                style={{ display: "inline-flex", alignItems: "center", flexShrink: 0 }}
-              >
-                {idx > 0 && <ChevronRight className="ic xs crumb-sep" />}
-                <button
-                  type="button"
-                  className="crumb"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (c.path !== pane.path) {
-                      void onLoadPane(side, pane.endpointKey, c.path);
-                    } else {
-                      setPane((p) => ({ ...p, editingPath: true, pathDraft: p.path }));
-                    }
-                  }}
-                >
-                  {c.label}
-                </button>
-              </span>
-            ))}
-          </div>
+          <BreadcrumbBar
+            path={pane.path}
+            onNavigate={(targetPath) => void onLoadPane(side, pane.endpointKey, targetPath)}
+            onStartEdit={() =>
+              setPane((p) => ({ ...p, editingPath: true, pathDraft: p.path }))
+            }
+          />
         )}
 
         <button
@@ -432,7 +410,7 @@ export function FileStudioPane({
           <Star className={`ic xs ${matchedBm ? "fill" : ""}`} />
         </button>
 
-        <div className="fs-filter">
+        <div className={`fs-filter ${pane.filter ? "has-value" : ""}`}>
           <input
             ref={filterInputRef}
             placeholder="筛选…"

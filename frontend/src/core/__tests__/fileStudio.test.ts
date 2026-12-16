@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import { sortExplorerEntries } from "../fileKind";
 import type { FileEntry } from "../types";
 import {
+  buildBreadcrumbs,
   canGoParentDir,
+  computeCollapsedCrumbs,
   formatModeOctal,
   formatModeSymbolic,
   parentDirPath,
@@ -210,5 +212,41 @@ describe("FileStudio sorting, navigation history and parent paths", () => {
     expect(resolveFileStudioTargetSide("dev-1", "dev-2", "dev-2")).toBe("right");
     // Both local fallback
     expect(resolveFileStudioTargetSide("local", "local", "dev-1")).toBe("right");
+  });
+
+  it("collapses intermediate breadcrumbs while keeping root and trailing dirs visible", () => {
+    const crumbs = buildBreadcrumbs("/home/robot/workspace/camera_node/stream/logs");
+    const widths = [18, 38, 60, 74, 82, 38, 38];
+
+    // Plenty of space -> no collapsing
+    const full = computeCollapsedCrumbs(crumbs, widths, 600, 14, 26);
+    expect(full.hidden).toEqual([]);
+    expect(full.head.map((c) => c.label)).toEqual([
+      "/",
+      "home",
+      "robot",
+      "workspace",
+      "camera_node",
+      "stream",
+      "logs",
+    ]);
+
+    // Medium space -> keeps `/` + `···` + `camera_node > stream > logs`
+    const medium = computeCollapsedCrumbs(crumbs, widths, 270, 14, 26);
+    expect(medium.head.map((c) => c.label)).toEqual(["/"]);
+    expect(medium.hidden.map((c) => c.label)).toEqual(["home", "robot", "workspace"]);
+    expect(medium.tail.map((c) => c.label)).toEqual(["camera_node", "stream", "logs"]);
+
+    // Tight space -> keeps `/` + `···` + `logs`
+    const tight = computeCollapsedCrumbs(crumbs, widths, 120, 14, 26);
+    expect(tight.head.map((c) => c.label)).toEqual(["/"]);
+    expect(tight.hidden.map((c) => c.label)).toEqual([
+      "home",
+      "robot",
+      "workspace",
+      "camera_node",
+      "stream",
+    ]);
+    expect(tight.tail.map((c) => c.label)).toEqual(["logs"]);
   });
 });
