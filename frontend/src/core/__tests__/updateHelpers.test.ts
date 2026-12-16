@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  AUTO_UPDATE_ONLINE_RETRY_GAP_MS,
+  AUTO_UPDATE_POLL_INTERVAL_MS,
+  AUTO_UPDATE_RETRY_GAP_MS,
+  AUTO_UPDATE_WAKE_MIN_GAP_MS,
   buildDebInstallCommand,
   buildDiagnosticsSummary,
   extractReleaseSummaryLines,
@@ -8,6 +12,7 @@ import {
   formatUpdateBytes,
   formatUpdateSourceLabel,
   shouldAutoOpenUpdatePrompt,
+  shouldRunAutoUpdateCheck,
 } from "../updateHelpers";
 
 describe("Update Helpers", () => {
@@ -117,5 +122,98 @@ describe("Update Helpers", () => {
         settingsAboutOpen: false,
       }),
     ).toBe(false);
+  });
+
+  it("throttles automatic update checks by wall-clock interval, wake cooldown, and failure retry", () => {
+    const t0 = 1_700_000_000_000;
+    const base = {
+      enabled: true,
+      checking: false,
+      downloading: false,
+      readyToRestart: false,
+      lastAttemptAt: null as number | null,
+      lastSuccessAt: null as number | null,
+      lastFailedAt: null as number | null,
+    };
+
+    // Never checked -> runs immediately unless disabled or busy
+    expect(shouldRunAutoUpdateCheck({ ...base, reason: "poll", nowMs: t0 })).toBe(true);
+    expect(shouldRunAutoUpdateCheck({ ...base, enabled: false, reason: "poll", nowMs: t0 })).toBe(
+      false,
+    );
+    expect(shouldRunAutoUpdateCheck({ ...base, checking: true, reason: "wake", nowMs: t0 })).toBe(
+      false,
+    );
+    expect(
+      shouldRunAutoUpdateCheck({ ...base, downloading: true, reason: "online", nowMs: t0 }),
+    ).toBe(false);
+    expect(
+      shouldRunAutoUpdateCheck({ ...base, readyToRestart: true, reason: "poll", nowMs: t0 }),
+    ).toBe(false);
+
+    // After a successful check: poll waits 1h, wake/online wait 30m
+    const afterOk = { ...base, lastAttemptAt: t0, lastSuccessAt: t0 + 500 };
+    expect(
+      shouldRunAutoUpdateCheck({
+        ...afterOk,
+        reason: "wake",
+        nowMs: t0 + 500 + AUTO_UPDATE_WAKE_MIN_GAP_MS - 1,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRunAutoUpdateCheck({
+        ...afterOk,
+        reason: "wake",
+        nowMs: t0 + 500 + AUTO_UPDATE_WAKE_MIN_GAP_MS,
+      }),
+    ).toBe(true);
+    expect(
+      shouldRunAutoUpdateCheck({
+        ...afterOk,
+        reason: "poll",
+        nowMs: t0 + 500 + AUTO_UPDATE_WAKE_MIN_GAP_MS,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRunAutoUpdateCheck({
+        ...afterOk,
+        reason: "poll",
+        nowMs: t0 + 500 + AUTO_UPDATE_POLL_INTERVAL_MS,
+      }),
+    ).toBe(true);
+
+    // After a failed check: wake/poll retry after 10m, online retries after 1m
+    const afterFail = { ...base, lastAttemptAt: t0, lastFailedAt: t0 + 200 };
+    expect(
+      shouldRunAutoUpdateCheck({
+        ...afterFail,
+        reason: "online",
+        nowMs: t0 + AUTO_UPDATE_ONLINE_RETRY_GAP_MS - 1,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRunAutoUpdateCheck({
+        ...afterFail,
+        reason: "online",
+        nowMs: t0 + AUTO_UPDATE_ONLINE_RETRY_GAP_MS,
+      }),
+    ).toBe(true);
+    expect(
+      shouldRunAutoUpdateCheck({
+        ...afterFail,
+        reason: "wake",
+        nowMs: t0 + AUTO_UPDATE_RETRY_GAP_MS - 1,
+      }),
+    ).toBe(false);
+    expect(
+      shouldRunAutoUpdateCheck({
+        ...afterFail,
+        reason: "wake",
+        nowMs: t0 + AUTO_UPDATE_RETRY_GAP_MS,
+      }),
+    ).toBe(true);
+
+    // Backward system clock jump should not deadlock future checks
+    expect(shouldRunAutoUpdateCheck({ ...afterOk, reason: "poll", nowMs: t0 - 60_000 })).toBe(true);
   });
 });

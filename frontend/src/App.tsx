@@ -141,12 +141,16 @@ export function App() {
     };
   }, [init]);
 
-  // Auto-check for newer log dates when returning to the window (e.g. next day or after sleep)
+  // Auto-check for newer log dates & throttled update refresh when returning to the window (e.g. next day or after sleep)
   useEffect(() => {
     let lastCheckedDate = todayIso();
     let lastCheckedAt = Date.now();
     const onWake = () => {
       if (document.visibilityState === "hidden") return;
+      const state = useWorkbenchStore.getState();
+      if (state.booted) {
+        void state.maybeAutoCheckForUpdates("wake");
+      }
       const now = Date.now();
       const today = todayIso();
       const dayChanged = today !== lastCheckedDate;
@@ -154,17 +158,24 @@ export function App() {
       lastCheckedDate = today;
       lastCheckedAt = now;
 
-      const state = useWorkbenchStore.getState();
       const devId = state.activeDeviceId;
       if (!devId) return;
       if (state.runtimes[devId]?.phase.phase !== "active") return;
       void state.refreshLogTree(devId);
     };
+    const onOnline = () => {
+      const state = useWorkbenchStore.getState();
+      if (state.booted) {
+        void state.maybeAutoCheckForUpdates("online");
+      }
+    };
     window.addEventListener("focus", onWake);
     document.addEventListener("visibilitychange", onWake);
+    window.addEventListener("online", onOnline);
     return () => {
       window.removeEventListener("focus", onWake);
       document.removeEventListener("visibilitychange", onWake);
+      window.removeEventListener("online", onOnline);
     };
   }, []);
 

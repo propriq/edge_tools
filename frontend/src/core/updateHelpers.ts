@@ -104,6 +104,19 @@ export function extractReleaseSummaryLines(notes: string, maxLines = 4): string[
   return out;
 }
 
+export type AutoUpdateCheckReason = "poll" | "wake" | "online";
+
+/** Background periodic check cadence based on wall-clock time (1 hour). */
+export const AUTO_UPDATE_POLL_INTERVAL_MS = 60 * 60 * 1000;
+/** Minimum gap before re-checking on window focus/wake or network reconnect after a successful check (30 min). */
+export const AUTO_UPDATE_WAKE_MIN_GAP_MS = 30 * 60 * 1000;
+/** Retry gap after a failed silent check on poll/wake (10 min). */
+export const AUTO_UPDATE_RETRY_GAP_MS = 10 * 60 * 1000;
+/** Fast retry gap when OS reports network connectivity restored after a failed check (1 min). */
+export const AUTO_UPDATE_ONLINE_RETRY_GAP_MS = 60 * 1000;
+/** Lightweight wall-clock heartbeat tick so sleep/App Nap never causes multi-hour drift (5 min). */
+export const AUTO_UPDATE_HEARTBEAT_TICK_MS = 5 * 60 * 1000;
+
 export function shouldAutoOpenUpdatePrompt(params: {
   hasUpdate: boolean;
   latestVersion: string;
@@ -114,4 +127,39 @@ export function shouldAutoOpenUpdatePrompt(params: {
   const latest = params.latestVersion.trim();
   if (!latest) return false;
   return params.dismissedVersion !== latest;
+}
+
+export function shouldRunAutoUpdateCheck(params: {
+  enabled: boolean;
+  checking: boolean;
+  downloading: boolean;
+  readyToRestart: boolean;
+  reason: AutoUpdateCheckReason;
+  nowMs: number;
+  lastAttemptAt: number | null;
+  lastSuccessAt: number | null;
+  lastFailedAt: number | null;
+}): boolean {
+  if (!params.enabled || params.checking || params.downloading || params.readyToRestart) {
+    return false;
+  }
+  if (params.lastAttemptAt === null) {
+    return true;
+  }
+  const lastAttemptFailed =
+    params.lastFailedAt !== null &&
+    (params.lastSuccessAt === null || params.lastFailedAt >= params.lastSuccessAt);
+  if (lastAttemptFailed) {
+    const elapsed = params.nowMs - params.lastAttemptAt;
+    if (elapsed < 0) return true;
+    const minGap =
+      params.reason === "online" ? AUTO_UPDATE_ONLINE_RETRY_GAP_MS : AUTO_UPDATE_RETRY_GAP_MS;
+    return elapsed >= minGap;
+  }
+  const refTs = params.lastSuccessAt ?? params.lastAttemptAt;
+  const elapsed = params.nowMs - refTs;
+  if (elapsed < 0) return true;
+  const minGap =
+    params.reason === "poll" ? AUTO_UPDATE_POLL_INTERVAL_MS : AUTO_UPDATE_WAKE_MIN_GAP_MS;
+  return elapsed >= minGap;
 }

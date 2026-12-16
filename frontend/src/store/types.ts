@@ -199,6 +199,9 @@ export interface AppUpdateState {
   sha256Verified: boolean;
   promptOpen: boolean;
   dismissedVersion: string | null;
+  lastAttemptAt: number | null;
+  lastSuccessAt: number | null;
+  lastFailedAt: number | null;
   result: import("../core/types").UpdateCheckResult | null;
   progress: import("../core/types").UpdateProgressEvent | null;
   error: string | null;
@@ -212,6 +215,9 @@ export const DEFAULT_UPDATE_STATE: AppUpdateState = {
   sha256Verified: false,
   promptOpen: false,
   dismissedVersion: null,
+  lastAttemptAt: null,
+  lastSuccessAt: null,
+  lastFailedAt: null,
   result: null,
   progress: null,
   error: null,
@@ -534,6 +540,9 @@ export interface UiSlice {
     source?: string;
     customUrl?: string;
   }) => Promise<import("../core/types").UpdateCheckResult | null>;
+  maybeAutoCheckForUpdates: (
+    reason: import("../core/updateHelpers").AutoUpdateCheckReason,
+  ) => Promise<import("../core/types").UpdateCheckResult | null>;
   startUpdateDownload: () => Promise<void>;
   cancelUpdateDownload: () => Promise<void>;
   openDownloadedUpdate: (revealFolder?: boolean) => Promise<void>;

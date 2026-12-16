@@ -1,7 +1,10 @@
 import { clientStorage } from "../../core/clientStorage";
 import { api, extractErrorMessage, isTauriRuntime } from "../../core/ipc";
 import { applyLogFontWeight, applyMonoFont, applyWindowAppearance } from "../../core/themes";
-import { shouldAutoOpenUpdatePrompt } from "../../core/updateHelpers";
+import {
+  shouldAutoOpenUpdatePrompt,
+  shouldRunAutoUpdateCheck,
+} from "../../core/updateHelpers";
 import { applyDockDensityToRoot } from "../../features/chrome/dockTelemetry";
 import {
   DEFAULT_LAYOUT,
@@ -89,6 +92,7 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
   },
 
   updatePrefs: async (patch) => {
+    const prevAutoCheck = get().prefs.updateAutoCheck !== false;
     const merged = { ...get().prefs, ...patch };
     applyWindowAppearance(merged);
     set({ prefs: merged });
@@ -96,6 +100,9 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
       try {
         const saved = await api.savePreferences(merged);
         set({ prefs: saved });
+        if (!prevAutoCheck && saved.updateAutoCheck !== false) {
+          void get().maybeAutoCheckForUpdates("wake");
+        }
       } catch (err) {
         get().toast("保存设置失败", extractErrorMessage(err), "warn");
       }
@@ -261,15 +268,18 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
     if (get().updateState.checking || get().updateState.downloading) {
       return get().updateState.result;
     }
+    const attemptedAt = Date.now();
     set((s) => ({
       updateState: {
         ...s.updateState,
         checking: true,
+        lastAttemptAt: attemptedAt,
         error: opts?.silent ? s.updateState.error : null,
       },
     }));
     try {
       const res = await api.checkForUpdates(opts?.source, opts?.customUrl);
+      const finishedAt = Date.now();
       set((s) => {
         const isNewDiscovery =
           !s.updateState.result?.hasUpdate ||
@@ -287,6 +297,7 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
           updateState: {
             ...s.updateState,
             checking: false,
+            lastSuccessAt: finishedAt,
             result: res,
             error: null,
             readyToRestart: res.hasUpdate ? s.updateState.readyToRestart : false,
@@ -299,15 +310,39 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
       return res;
     } catch (err) {
       const msg = extractErrorMessage(err);
+      const failedAt = Date.now();
       set((s) => ({
         updateState: {
           ...s.updateState,
           checking: false,
+          lastFailedAt: failedAt,
           error: opts?.silent ? s.updateState.error : msg,
         },
       }));
       return null;
     }
+  },
+
+  maybeAutoCheckForUpdates: async (reason) => {
+    if (!isTauriRuntime()) return null;
+    const state = get();
+    const u = state.updateState;
+    if (
+      !shouldRunAutoUpdateCheck({
+        enabled: state.prefs.updateAutoCheck !== false,
+        checking: u.checking,
+        downloading: u.downloading,
+        readyToRestart: u.readyToRestart,
+        reason,
+        nowMs: Date.now(),
+        lastAttemptAt: u.lastAttemptAt,
+        lastSuccessAt: u.lastSuccessAt,
+        lastFailedAt: u.lastFailedAt,
+      })
+    ) {
+      return null;
+    }
+    return state.checkForUpdates({ silent: true });
   },
 
   startUpdateDownload: async () => {

@@ -5,6 +5,7 @@ import { api, extractErrorMessage, isTauriRuntime, subscribeCoreEvents } from ".
 import { applyRenderMode } from "../core/renderMode";
 import { dispatchTerminalData, dispatchTerminalExit } from "../core/terminalBus";
 import { applyWindowAppearance } from "../core/themes";
+import { AUTO_UPDATE_HEARTBEAT_TICK_MS } from "../core/updateHelpers";
 import type { DeviceRuntimeSnapshot, LogChunkEvent } from "../core/types";
 import { isCompanionBoard, resolveDockHostId } from "../features/chrome/boardTopology";
 import { createDeviceSlice } from "./slices/deviceSlice";
@@ -245,17 +246,18 @@ export const useWorkbenchStore = create<WorkbenchState>()((...a) => {
           })();
         }
 
-        if (firstDev) {
-          setBootAutoDeviceId(firstDev.id);
-          await get().selectDevice(firstDev.id, { fromBoot: true });
-        }
-
-        // Non-intrusive startup update check (surfaces topbar pill + dismissible card on new version)
+        // Non-intrusive startup update check (scheduled before device focus so a slow/failing
+        // initial SSH focus can never starve the startup update check)
         if (boot.preferences.updateAutoCheck !== false) {
           bootUpdateTimer = window.setTimeout(() => {
             bootUpdateTimer = null;
-            void get().checkForUpdates({ silent: true });
+            void get().maybeAutoCheckForUpdates("poll");
           }, 4000);
+        }
+
+        if (firstDev) {
+          setBootAutoDeviceId(firstDev.id);
+          await get().selectDevice(firstDev.id, { fromBoot: true });
         }
       } catch (err) {
         applyWindowAppearance(DEFAULT_PREFS, get().monoFont, get().logFontWeight);
@@ -268,12 +270,10 @@ export const useWorkbenchStore = create<WorkbenchState>()((...a) => {
         get().evictInactiveLogBuffers();
       }, 120_000);
 
-      // Periodic background update check every 4 hours while auto-check is enabled
+      // Lightweight wall-clock heartbeat: checks elapsed real time so sleep/App Nap cannot drift checks
       const periodicUpdateTimer = window.setInterval(() => {
-        if (get().prefs.updateAutoCheck !== false) {
-          void get().checkForUpdates({ silent: true });
-        }
-      }, 4 * 60 * 60 * 1000);
+        void get().maybeAutoCheckForUpdates("poll");
+      }, AUTO_UPDATE_HEARTBEAT_TICK_MS);
 
       return () => {
         window.clearInterval(sweepTimer);

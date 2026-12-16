@@ -74,7 +74,7 @@ struct CachedPlan {
 
 #[derive(Clone)]
 pub struct UpdateService {
-    client: reqwest::Client,
+    user_agent: String,
     sink: Arc<dyn UpdateEventSink>,
     state: Arc<Mutex<CachedPlan>>,
     pubkey: String,
@@ -92,24 +92,29 @@ impl UpdateService {
             configured_pubkey.trim().to_string()
         };
 
-        let ua = format!(
+        let user_agent = format!(
             "EdgeTools/{} ({}; {})",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH
         );
-        let client = reqwest::Client::builder()
-            .user_agent(ua)
-            .connect_timeout(Duration::from_secs(8))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
 
         Self {
-            client,
+            user_agent,
             sink,
             state: Arc::new(Mutex::new(CachedPlan::default())),
             pubkey,
         }
+    }
+
+    /// Build a fresh HTTP client so OS proxy changes (e.g. toggling VPN/system proxy after startup)
+    /// take effect immediately instead of staying pinned to the startup snapshot.
+    fn build_http_client(&self) -> reqwest::Client {
+        reqwest::Client::builder()
+            .user_agent(&self.user_agent)
+            .connect_timeout(Duration::from_secs(8))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
     }
 
     pub fn is_pubkey_configured(&self) -> bool {
@@ -124,6 +129,37 @@ impl UpdateService {
 
     pub async fn check_update(
         &self,
+        source: &str,
+        custom_url: &str,
+    ) -> AppResult<UpdateCheckResult> {
+        let client = self.build_http_client();
+        match self.check_update_inner(&client, source, custom_url).await {
+            Ok(result) => {
+                tracing::info!(
+                    current = %result.current_version,
+                    latest = %result.latest_version,
+                    has_update = result.has_update,
+                    source_requested = %source,
+                    source_used = %result.source_used,
+                    install_mode = ?result.install_mode,
+                    "update check completed"
+                );
+                Ok(result)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    source_requested = %source,
+                    error = %err,
+                    "update check failed"
+                );
+                Err(err)
+            }
+        }
+    }
+
+    async fn check_update_inner(
+        &self,
+        client: &reqwest::Client,
         source: &str,
         custom_url: &str,
     ) -> AppResult<UpdateCheckResult> {
@@ -144,12 +180,12 @@ impl UpdateService {
                         "自定义更新源仅支持 http:// 或 https://".into(),
                     ));
                 }
-                let body = self.fetch_text(url.as_str()).await?;
+                let body = self.fetch_text(client, url.as_str()).await?;
                 parse_tauri_manifest(&body, url.as_str(), "custom", &target)
                     .map_err(AppError::Io)?
             }
             "gitee" => {
-                let body = self.fetch_text(GITEE_LATEST_API_URL).await.map_err(|e| {
+                let body = self.fetch_text(client, GITEE_LATEST_API_URL).await.map_err(|e| {
                     let msg = e.to_string();
                     if msg.contains("HTTP 404") || msg.contains("HTTP 403") {
                         AppError::Connection(
@@ -162,15 +198,21 @@ impl UpdateService {
                 let rel = parse_gitee_release(&body, os, arch, pkg_format).map_err(AppError::Io)?;
                 (rel, false)
             }
-            "github" => self.fetch_github_release(os, arch, pkg_format, &target).await?,
+            "github" => {
+                self.fetch_github_release(client, os, arch, pkg_format, &target)
+                    .await?
+            }
             _ => {
                 // "auto": try GitHub Release first (public canonical source), and transparently
                 // fall back to Gitee mirror if GitHub is unreachable or times out.
-                match self.fetch_github_release(os, arch, pkg_format, &target).await {
+                match self
+                    .fetch_github_release(client, os, arch, pkg_format, &target)
+                    .await
+                {
                     Ok(pair) => pair,
                     Err(gh_err) => {
                         tracing::info!(error = %gh_err, "GitHub update check unreachable, falling back to Gitee mirror");
-                        match self.fetch_text(GITEE_LATEST_API_URL).await {
+                        match self.fetch_text(client, GITEE_LATEST_API_URL).await {
                             Ok(body) => {
                                 let rel = parse_gitee_release(&body, os, arch, pkg_format)
                                     .map_err(AppError::Io)?;
@@ -190,7 +232,7 @@ impl UpdateService {
         let mut has_signed_for_target = preverified_signed;
         if has_update && !has_signed_for_target && pkg_format != "linux-deb" {
             if let Some(m_url) = parsed.manifest_url.as_deref() {
-                if let Ok(m_text) = self.fetch_text(m_url).await {
+                if let Ok(m_text) = self.fetch_text(client, m_url).await {
                     if let Ok((_, signed)) =
                         parse_tauri_manifest(&m_text, m_url, &parsed.source_used, &target)
                     {
@@ -346,6 +388,7 @@ impl UpdateService {
 
     async fn fetch_github_release(
         &self,
+        client: &reqwest::Client,
         os: &str,
         arch: &str,
         pkg_format: &str,
@@ -356,7 +399,7 @@ impl UpdateService {
         let mut discovered_tag: Option<String> = None;
         if let Ok(Ok(resp)) = tokio::time::timeout(
             METADATA_TIMEOUT,
-            self.client.get(GITHUB_LATEST_JSON_URL).send(),
+            client.get(GITHUB_LATEST_JSON_URL).send(),
         )
         .await
         {
@@ -373,9 +416,10 @@ impl UpdateService {
                                 .as_deref()
                                 .unwrap_or(parsed.tag_name.as_str());
                             if let Ok(html) = self
-                                .fetch_text(&format!(
-                                    "{GITHUB_EXPANDED_ASSETS_PREFIX}{tag_for_assets}"
-                                ))
+                                .fetch_text(
+                                    client,
+                                    &format!("{GITHUB_EXPANDED_ASSETS_PREFIX}{tag_for_assets}"),
+                                )
                                 .await
                             {
                                 let expanded = parse_github_expanded_assets(
@@ -400,7 +444,7 @@ impl UpdateService {
         }
 
         // 2. Fallback to GitHub REST API (gives full release notes & asset sizes when within 60 req/hr quota).
-        match self.fetch_text(GITHUB_LATEST_API_URL).await {
+        match self.fetch_text(client, GITHUB_LATEST_API_URL).await {
             Ok(body) => {
                 let rel = parse_github_release(&body, os, arch, pkg_format).map_err(AppError::Io)?;
                 return Ok((rel, false));
@@ -417,7 +461,7 @@ impl UpdateService {
             None => {
                 let resp = tokio::time::timeout(
                     METADATA_TIMEOUT,
-                    self.client.get(GITHUB_LATEST_TAG_URL).send(),
+                    client.get(GITHUB_LATEST_TAG_URL).send(),
                 )
                 .await
                 .map_err(|_| AppError::Timeout("请求 GitHub 最新版本超时".into()))?
@@ -429,13 +473,13 @@ impl UpdateService {
         };
 
         let expanded_url = format!("{GITHUB_EXPANDED_ASSETS_PREFIX}{tag}");
-        let html = self.fetch_text(&expanded_url).await.unwrap_or_default();
+        let html = self.fetch_text(client, &expanded_url).await.unwrap_or_default();
         let rel = parse_github_expanded_assets(&html, &tag, os, arch, pkg_format);
         Ok((rel, false))
     }
 
-    async fn fetch_text(&self, url: &str) -> AppResult<String> {
-        let resp = tokio::time::timeout(METADATA_TIMEOUT, self.client.get(url).send())
+    async fn fetch_text(&self, client: &reqwest::Client, url: &str) -> AppResult<String> {
+        let resp = tokio::time::timeout(METADATA_TIMEOUT, client.get(url).send())
             .await
             .map_err(|_| AppError::Timeout(format!("请求更新源超时: {url}")))?
             .map_err(|e| AppError::Connection(format!("连接更新源失败: {e}")))?;
@@ -581,8 +625,9 @@ impl UpdateService {
             sha256_verified: false,
         });
 
+        let client = self.build_http_client();
         let expected_sha256 = if let Some(sum_url) = sha256sums_url {
-            self.fetch_text(sum_url)
+            self.fetch_text(&client, sum_url)
                 .await
                 .ok()
                 .and_then(|txt| parse_sha256sums(&txt, &asset.name))
@@ -592,7 +637,7 @@ impl UpdateService {
 
         let resp = tokio::select! {
             _ = cancel.cancelled() => return Err(AppError::Cancelled("已取消更新".into())),
-            r = self.client.get(&asset.download_url).send() => {
+            r = client.get(&asset.download_url).send() => {
                 r.map_err(|e| AppError::Connection(format!("下载安装包失败: {e}")))?
             }
         };
