@@ -251,7 +251,16 @@ export const createTerminalSlice: WorkbenchSliceCreator<TerminalSlice> = (set, g
           ...s.termWorkspaces,
           [ownerDeviceId]: {
             ...tw,
-            tabs: tw.tabs.map((t) => (t.id === tabId ? { ...t, focusPaneId: paneId } : t)),
+            tabs: tw.tabs.map((t) =>
+              t.id === tabId
+                ? {
+                    ...t,
+                    focusPaneId: paneId,
+                    zoomedPaneId:
+                      t.zoomedPaneId && t.zoomedPaneId !== paneId ? null : t.zoomedPaneId,
+                  }
+                : t,
+            ),
           },
         },
       };

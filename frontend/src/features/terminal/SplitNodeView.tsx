@@ -264,6 +264,7 @@ export const SplitNodeView = memo(function SplitNodeView({
 
   const handleSplitterMouseDown = useCallback(
     (e: React.MouseEvent, sp: SplitterLayoutEntry) => {
+      if (e.button !== 0) return;
       e.preventDefault();
       const stage = stageRef.current;
       if (!stage) return;
@@ -302,6 +303,7 @@ export const SplitNodeView = memo(function SplitNodeView({
         document.body.classList.remove("resizing", "col", "row");
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        window.removeEventListener("blur", onUp);
         if (dragCleanupRef.current === cleanup) {
           dragCleanupRef.current = null;
         }
@@ -317,6 +319,7 @@ export const SplitNodeView = memo(function SplitNodeView({
       dragCleanupRef.current = cleanup;
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
+      window.addEventListener("blur", onUp);
     },
     [ownerDeviceId, tabId, setTerminalSplitRatio],
   );

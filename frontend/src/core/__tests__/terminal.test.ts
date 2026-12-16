@@ -18,6 +18,7 @@ import {
   subscribeTerminalData,
 } from "../terminalBus";
 import {
+  cancelPendingRedrawNudge,
   classifyTerminalShortcut,
   formatShortcutHint,
   isAppPrimaryModifier,
@@ -28,7 +29,9 @@ import {
   SAFE_EXIT_MODE_RESET,
   searchTerminalBuffer,
   shouldAutoReopenTerminal,
+  shouldBroadcastTerminalInput,
   syncXtermViewport,
+  triggerAltRedrawNudge,
 } from "../terminalHelpers";
 import type { DeviceRuntimeSnapshot } from "../types";
 
@@ -588,5 +591,54 @@ describe("Terminal Helpers", () => {
     expect(readXtermViewportMetrics(collapsedTerm)).toBeNull();
     expect(syncXtermViewport(collapsedTerm)).toBe(false);
     expect(normalCalls).toEqual(["sync"]);
+  });
+
+  it("blocks hidden/unfocused panes and terminal protocol auto-replies from broadcast fan-out", () => {
+    const visibleFocused = { isFocused: true, isHidden: false, isDrawerOpen: true };
+    expect(shouldBroadcastTerminalInput("ls -la\r", visibleFocused)).toBe(true);
+    expect(shouldBroadcastTerminalInput("\x1b[A", visibleFocused)).toBe(true);
+
+    // Hidden or unfocused panes must NEVER broadcast
+    expect(
+      shouldBroadcastTerminalInput("ls\r", { isFocused: true, isHidden: true, isDrawerOpen: true }),
+    ).toBe(false);
+    expect(
+      shouldBroadcastTerminalInput("ls\r", { isFocused: false, isHidden: false, isDrawerOpen: true }),
+    ).toBe(false);
+    expect(
+      shouldBroadcastTerminalInput("ls\r", { isFocused: true, isHidden: false, isDrawerOpen: false }),
+    ).toBe(false);
+
+    // Synthesized terminal query replies (CPR / DA1 / DA2 / DECRPM / OSC 11) must stay on source session
+    expect(shouldBroadcastTerminalInput("\x1b[1;6R", visibleFocused)).toBe(false);
+    expect(shouldBroadcastTerminalInput("\x1b[?1;2c", visibleFocused)).toBe(false);
+    expect(shouldBroadcastTerminalInput("\x1b[>0;276;0c", visibleFocused)).toBe(false);
+    expect(shouldBroadcastTerminalInput("\x1b[?2026;2$y", visibleFocused)).toBe(false);
+    expect(
+      shouldBroadcastTerminalInput("\x1b]11;rgb:1e1e/1e1e/1e1e\x07", visibleFocused),
+    ).toBe(false);
+  });
+
+  it("completes paired session-level redraw nudge and cancels cleanly on explicit resize or exit", async () => {
+    const sent: Array<[string, number, number]> = [];
+    const send = (sid: string, cols: number, rows: number) => {
+      sent.push([sid, cols, rows]);
+    };
+
+    triggerAltRedrawNudge("sid-nudge-1", 80, 24, send, 15);
+    expect(sent).toEqual([["sid-nudge-1", 79, 24]]);
+
+    await new Promise((r) => setTimeout(r, 35));
+    expect(sent).toEqual([
+      ["sid-nudge-1", 79, 24],
+      ["sid-nudge-1", 80, 24],
+    ]);
+
+    // Cancelling before timer fires prevents stale restore on dead/resized session
+    const sent2: Array<[string, number, number]> = [];
+    triggerAltRedrawNudge("sid-nudge-2", 90, 30, (s, c, r) => sent2.push([s, c, r]), 20);
+    cancelPendingRedrawNudge("sid-nudge-2");
+    await new Promise((r) => setTimeout(r, 35));
+    expect(sent2).toEqual([["sid-nudge-2", 89, 30]]);
   });
 });

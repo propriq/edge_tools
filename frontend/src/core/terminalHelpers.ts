@@ -345,3 +345,69 @@ export function syncXtermViewport(term: XtermViewportTarget): boolean {
   }
   return true;
 }
+
+const TERMINAL_QUERY_RESPONSE_RE =
+  /^(?:\x1b\[\d+;\d+R|\x1b\[[?>]?\d*(?:;\d+)*c|\x1b\[\??\d+;\d+\$y|\x1b\[0n|\x1b\](?:10|11|12);rgb:[^\x07\x1b]+(?:\x07|\x1b\\)|\x1bP(?:!\||>\|)[^\x1b]*\x1b\\)+$/;
+
+/**
+ * Returns true when `data` emitted by xterm's `onData` should be fanned out in broadcast mode.
+ * Blocks hidden/unfocused panes and xterm-synthesized protocol query replies (CPR/DA/DECRPM/OSC10-12/XTVERSION)
+ * so background sessions never inject escape garbage into an active Vim/shell pane.
+ */
+export function shouldBroadcastTerminalInput(
+  data: string,
+  ctx: { isFocused: boolean; isHidden: boolean; isDrawerOpen: boolean },
+): boolean {
+  if (!ctx.isFocused || ctx.isHidden || !ctx.isDrawerOpen) {
+    return false;
+  }
+  if (TERMINAL_QUERY_RESPONSE_RE.test(data)) {
+    return false;
+  }
+  return true;
+}
+
+interface PendingRedrawNudge {
+  timer: ReturnType<typeof setTimeout>;
+  cols: number;
+  rows: number;
+}
+
+const pendingRedrawNudges = new Map<string, PendingRedrawNudge>();
+
+/**
+ * Cancels any pending session-level alternate-screen redraw restore timer for `sessionId`.
+ * Call when the session exits or when a newer explicit resize supersedes the in-flight nudge.
+ */
+export function cancelPendingRedrawNudge(sessionId: string): void {
+  const existing = pendingRedrawNudges.get(sessionId);
+  if (!existing) return;
+  clearTimeout(existing.timer);
+  pendingRedrawNudges.delete(sessionId);
+}
+
+/**
+ * Performs a session-level `cols-1 -> cols` TIOCSWINSZ redraw nudge so full-screen TUIs
+ * (Vim/htop/tmux) always receive a SIGWINCH even when the final size equals the kernel PTY's
+ * current dimensions. Tracked per `sessionId` (independent of pane mount lifetime) so unmounting
+ * a pane mid-nudge (e.g. fast tab switch within 45ms) never leaves a live PTY stranded at `cols-1`.
+ */
+export function triggerAltRedrawNudge(
+  sessionId: string,
+  cols: number,
+  rows: number,
+  sendResize: (sid: string, c: number, r: number) => void,
+  delayMs = 45,
+): void {
+  cancelPendingRedrawNudge(sessionId);
+  if (cols <= 20) {
+    sendResize(sessionId, cols, rows);
+    return;
+  }
+  sendResize(sessionId, cols - 1, rows);
+  const timer = setTimeout(() => {
+    pendingRedrawNudges.delete(sessionId);
+    sendResize(sessionId, cols, rows);
+  }, delayMs);
+  pendingRedrawNudges.set(sessionId, { timer, cols, rows });
+}

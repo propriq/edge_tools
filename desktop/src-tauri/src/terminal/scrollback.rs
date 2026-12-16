@@ -82,7 +82,8 @@ impl ScrollbackState {
         self.normal_truncated = false;
         self.alt_bytes.clear();
         self.alt_truncated = false;
-        self.parse_state = ParseState::Ground;
+        // Preserve `self.parse_state` so clearing history mid-escape never breaks a split
+        // `\x1b[?1049l` or CSI sequence straddling two SSH packets.
     }
 
     /// Exits any active alternate screen (e.g. `htop`/`vim` killed when SSH dropped without
@@ -697,5 +698,19 @@ mod tests {
         let mut sb_inter = ScrollbackState::new();
         sb_inter.append(b"abc\x1b(");
         assert_eq!(sb_inter.snapshot().bytes, b"abc\x1b(");
+    }
+
+    #[test]
+    fn clear_preserves_in_flight_escape_parser_state_across_alt_screen_exit() {
+        let mut sb = ScrollbackState::new();
+        sb.append(b"prompt$ vim\r\n\x1b[?1049h\x1b[1;1Hhello");
+        // Split `\x1b[?1049l` arrives across two chunks; user clears scrollback in between
+        sb.append(b"\x1b[?1049");
+        sb.clear();
+        sb.append(b"lback$ ");
+
+        let snap = sb.snapshot();
+        assert!(!snap.in_alt_screen);
+        assert_eq!(snap.bytes, b"back$ ");
     }
 }

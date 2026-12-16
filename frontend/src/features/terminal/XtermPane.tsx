@@ -14,6 +14,7 @@ import {
   subscribeTerminalExit,
 } from "../../core/terminalBus";
 import {
+  cancelPendingRedrawNudge,
   classifyTerminalShortcut,
   isDeviceRuntimeReady,
   isDeviceRuntimeReconnecting,
@@ -22,7 +23,9 @@ import {
   SAFE_EXIT_MODE_RESET,
   searchTerminalBuffer,
   shouldAutoReopenTerminal,
+  shouldBroadcastTerminalInput,
   syncXtermViewport,
+  triggerAltRedrawNudge,
   type TerminalDisconnectKind,
   type TerminalSearchMatch,
 } from "../../core/terminalHelpers";
@@ -92,7 +95,7 @@ export const XtermPane = memo(function XtermPane({
     rows: 0,
   });
   const resizeTimerRef = useRef<number | null>(null);
-  const redrawNudgeTimerRef = useRef<number | null>(null);
+  const altResizedLocallyRef = useRef<boolean>(false);
   const fitAndSyncRef = useRef<(opts?: FitSyncOptions) => void>(() => {});
   const syncViewportRef = useRef<(force?: boolean) => void>(() => {});
 
@@ -264,6 +267,7 @@ export const XtermPane = memo(function XtermPane({
 
     let disposed = false;
     let pendingViewportMicrotask = false;
+    let forceNextRenderSync = true;
     let lastViewportSync = { canvasH: 0, rows: 0, bufType: "" };
     const syncViewportIfNeeded = (force = false) => {
       if (disposed || termRef.current !== term) return;
@@ -292,8 +296,16 @@ export const XtermPane = memo(function XtermPane({
         });
       }
     };
-    syncViewportRef.current = syncViewportIfNeeded;
-    syncViewportIfNeeded(true);
+    const armViewportResync = () => {
+      forceNextRenderSync = true;
+      syncViewportIfNeeded(true);
+    };
+    syncViewportRef.current = armViewportResync;
+    armViewportResync();
+
+    const sendBackendResize = (sid: string, cols: number, rows: number) => {
+      void api.resizeTerminal(sid, cols, rows);
+    };
 
     const scheduleBackendResize = (force = false) => {
       const sid = sessionIdRef.current;
@@ -303,7 +315,8 @@ export const XtermPane = memo(function XtermPane({
       const cols = t.cols;
       const rows = t.rows;
       const last = lastSentSizeRef.current;
-      if (!force && last.sid === sid && last.cols === cols && last.rows === rows) {
+      const altDirty = altResizedLocallyRef.current && t.buffer.active.type === "alternate";
+      if (!force && !altDirty && last.sid === sid && last.cols === cols && last.rows === rows) {
         return;
       }
       if (resizeTimerRef.current !== null) {
@@ -316,20 +329,36 @@ export const XtermPane = memo(function XtermPane({
         if (!curSid || !curTerm || !isTauriRuntime()) return;
         if (hydratedSessionRef.current !== curSid) return;
         const curLast = lastSentSizeRef.current;
-        if (
-          !force &&
+        const needsAltNudge =
+          altResizedLocallyRef.current && curTerm.buffer.active.type === "alternate";
+        altResizedLocallyRef.current = false;
+        const sameAsLast =
           curLast.sid === curSid &&
           curLast.cols === curTerm.cols &&
-          curLast.rows === curTerm.rows
-        ) {
-          return;
+          curLast.rows === curTerm.rows;
+        if (sameAsLast) {
+          if (needsAltNudge && curTerm.cols > 20) {
+            // Local alternate buffer was resized and returned to the same cols/rows within the
+            // 80ms debounce window (e.g. rapid split-then-close), wiping Vim's cropped lines
+            // locally without notifying the remote PTY; force a SIGWINCH repaint.
+            triggerAltRedrawNudge(
+              curSid,
+              curTerm.cols,
+              curTerm.rows,
+              sendBackendResize,
+              ALT_REDRAW_NUDGE_MS,
+            );
+            return;
+          }
+          if (!force) return;
         }
+        cancelPendingRedrawNudge(curSid);
         lastSentSizeRef.current = {
           sid: curSid,
           cols: curTerm.cols,
           rows: curTerm.rows,
         };
-        void api.resizeTerminal(curSid, curTerm.cols, curTerm.rows);
+        sendBackendResize(curSid, curTerm.cols, curTerm.rows);
       }, RESIZE_DEBOUNCE_MS);
     };
 
@@ -362,11 +391,19 @@ export const XtermPane = memo(function XtermPane({
       }
       lastFitBox = { w, h };
       try {
+        const prevCols = termRef.current.cols;
+        const prevRows = termRef.current.rows;
         if (opts?.remeasureFont) {
           remeasureXtermCharSize(termRef.current);
         }
         fitRef.current.fit();
-        syncViewportIfNeeded(true);
+        if (
+          termRef.current.buffer.active.type === "alternate" &&
+          (termRef.current.cols !== prevCols || termRef.current.rows !== prevRows)
+        ) {
+          altResizedLocallyRef.current = true;
+        }
+        armViewportResync();
         scheduleBackendResize(forceResize);
       } catch {
         // ignore hidden container fit errors
@@ -514,7 +551,15 @@ export const XtermPane = memo(function XtermPane({
       const state = useWorkbenchStore.getState();
       const tw = state.termWorkspaces[ownerDeviceId];
       const curTab = tw?.tabs.find((t) => t.id === tabId);
-      if (tw?.broadcast && curTab) {
+      if (
+        tw?.broadcast &&
+        curTab &&
+        shouldBroadcastTerminalInput(data, {
+          isFocused: isFocusedRef.current,
+          isHidden: isHiddenRef.current,
+          isDrawerOpen: isDrawerOpenRef.current,
+        })
+      ) {
         const sids = collectLeaves(curTab.root)
           .map((l) => l.sessionId)
           .filter((x): x is string => Boolean(x));
@@ -528,10 +573,21 @@ export const XtermPane = memo(function XtermPane({
       }
     });
 
-    const renderDisposable = term.onRender(() => syncViewportIfNeeded(false));
-    const bufferChangeDisposable = term.buffer.onBufferChange(() =>
-      syncViewportIfNeeded(true),
-    );
+    const renderDisposable = term.onRender(() => {
+      if (forceNextRenderSync) {
+        forceNextRenderSync = false;
+        syncViewportIfNeeded(true);
+        return;
+      }
+      syncViewportIfNeeded(false);
+    });
+    const resizeDisposable = term.onResize(() => armViewportResync());
+    const bufferChangeDisposable = term.buffer.onBufferChange(() => {
+      if (term.buffer.active.type !== "alternate") {
+        altResizedLocallyRef.current = false;
+      }
+      armViewportResync();
+    });
 
     const resizeObserver = new ResizeObserver(() => fitAndSync());
     resizeObserver.observe(el);
@@ -558,10 +614,7 @@ export const XtermPane = memo(function XtermPane({
         window.clearTimeout(resizeTimerRef.current);
         resizeTimerRef.current = null;
       }
-      if (redrawNudgeTimerRef.current !== null) {
-        window.clearTimeout(redrawNudgeTimerRef.current);
-        redrawNudgeTimerRef.current = null;
-      }
+      altResizedLocallyRef.current = false;
       isHydratingRef.current = false;
       attachGenRef.current += 1;
       unsubRef.current();
@@ -575,6 +628,7 @@ export const XtermPane = memo(function XtermPane({
       textarea?.removeEventListener("paste", onNativePasteCapture, true);
       resizeObserver.disconnect();
       renderDisposable.dispose();
+      resizeDisposable.dispose();
       bufferChangeDisposable.dispose();
       dataDisposable.dispose();
       term.dispose();
@@ -692,17 +746,17 @@ export const XtermPane = memo(function XtermPane({
 
     let cancelled = false;
 
-    const attachAndHydrate = async (sid: string, resetBeforeReplay: boolean) => {
+    const attachAndHydrate = async (
+      sid: string,
+      resetBeforeReplay: boolean,
+    ): Promise<boolean> => {
       const myGen = ++attachGenRef.current;
       unsubRef.current();
       hydratedSessionRef.current = null;
+      altResizedLocallyRef.current = false;
       if (resizeTimerRef.current !== null) {
         window.clearTimeout(resizeTimerRef.current);
         resizeTimerRef.current = null;
-      }
-      if (redrawNudgeTimerRef.current !== null) {
-        window.clearTimeout(redrawNudgeTimerRef.current);
-        redrawNudgeTimerRef.current = null;
       }
       let hydratedSeq: number | null = null;
 
@@ -719,7 +773,16 @@ export const XtermPane = memo(function XtermPane({
 
       const unsubExit = subscribeTerminalExit(sid, (reason, recoverable) => {
         if (attachGenRef.current !== myGen) return;
+        // Invalidate any in-flight `terminalScrollback` / `term.write` hydration for this dead session
+        // so a late snapshot can never re-enter alt screen, send resize, or re-bind the exited SID.
+        attachGenRef.current += 1;
         isHydratingRef.current = false;
+        altResizedLocallyRef.current = false;
+        cancelPendingRedrawNudge(sid);
+        if (resizeTimerRef.current !== null) {
+          window.clearTimeout(resizeTimerRef.current);
+          resizeTimerRef.current = null;
+        }
         const term = termRef.current;
         if (term) {
           // If a remote full-screen TUI (htop/vim/less) died without sending rmcup, exit
@@ -732,6 +795,9 @@ export const XtermPane = memo(function XtermPane({
         }
         attachedSessionRef.current = null;
         hydratedSessionRef.current = null;
+        if (sessionIdRef.current === sid) {
+          sessionIdRef.current = null;
+        }
         if (recoverable && !isLocalDeviceRef.current) {
           disconnectKindRef.current = "recoverable";
           setDisconnectState({
@@ -754,19 +820,22 @@ export const XtermPane = memo(function XtermPane({
       sessionIdRef.current = sid;
 
       const snap = await api.terminalScrollback(sid);
-      // If a newer mount/attachment started or the pane unmounted, bail out WITHOUT touching their refs!
+      // If a newer mount/attachment started, session exited, or pane unmounted, bail out cleanly!
       if (attachGenRef.current !== myGen || !termRef.current) {
-        return;
+        return false;
       }
 
       const term = termRef.current;
       const replayBytes = decodeBase64ToBytes(snap.dataB64);
+      let completed = false;
 
       const finishHydration = () => {
-        // Only abort if the pane unmounted or a newer attachment superseded `myGen`.
+        // Only abort if the pane unmounted, session exited, or a newer attachment superseded `myGen`.
         // Do NOT abort merely because `bindPaneSession` updated `leaf.sessionId` to this exact `sid`!
         if (attachGenRef.current !== myGen || !termRef.current) return;
+        completed = true;
         isHydratingRef.current = false;
+        altResizedLocallyRef.current = false;
         hasRenderedHistoryRef.current = true;
         hydratedSessionRef.current = sid;
         hydratedSeq = snap.seq;
@@ -792,32 +861,23 @@ export const XtermPane = memo(function XtermPane({
           const cols = termRef.current.cols;
           const rows = termRef.current.rows;
           lastSentSizeRef.current = { sid, cols, rows };
-          if (redrawNudgeTimerRef.current !== null) {
-            window.clearTimeout(redrawNudgeTimerRef.current);
-            redrawNudgeTimerRef.current = null;
-          }
           const needsAltRedrawNudge =
             snap.inAltScreen && cols > 20 && (snap.altTruncated || resetBeforeReplay);
           if (needsAltRedrawNudge) {
             // Re-attached or truncated live TUI (vim/htop/tmux): the remote kernel drops
-            // duplicate TIOCSWINSZ when cols/rows match, so nudge cols-1 -> cols to guarantee
-            // a clean SIGWINCH full-screen repaint at the exact current dimensions.
-            void api.resizeTerminal(sid, cols - 1, rows);
-            redrawNudgeTimerRef.current = window.setTimeout(() => {
-              redrawNudgeTimerRef.current = null;
-              if (
-                attachGenRef.current !== myGen ||
-                sessionIdRef.current !== sid ||
-                !termRef.current
-              ) {
-                return;
-              }
-              const curCols = termRef.current.cols;
-              const curRows = termRef.current.rows;
-              lastSentSizeRef.current = { sid, cols: curCols, rows: curRows };
-              void api.resizeTerminal(sid, curCols, curRows);
-            }, ALT_REDRAW_NUDGE_MS);
+            // duplicate TIOCSWINSZ when cols/rows match, so nudge cols-1 -> cols at session level
+            // (survives fast tab switches so a live PTY is never stranded at cols-1).
+            triggerAltRedrawNudge(
+              sid,
+              cols,
+              rows,
+              (targetSid, c, r) => {
+                void api.resizeTerminal(targetSid, c, r);
+              },
+              ALT_REDRAW_NUDGE_MS,
+            );
           } else {
+            cancelPendingRedrawNudge(sid);
             void api.resizeTerminal(sid, cols, rows);
           }
         }
@@ -853,6 +913,7 @@ export const XtermPane = memo(function XtermPane({
       } else {
         finishHydration();
       }
+      return completed;
     };
 
     const boot = async () => {
@@ -896,8 +957,8 @@ export const XtermPane = memo(function XtermPane({
         sessionEpochRef.current = info.connEpoch;
         // Attach & drain preserved history (if reconnecting) + early MOTD/prompt bytes BEFORE
         // binding into store so the subsequent `leaf.sessionId` render hits the early-return guard cleanly.
-        await attachAndHydrate(info.sessionId, Boolean(info.inheritedHistory));
-        if (!cancelled) {
+        const hydrated = await attachAndHydrate(info.sessionId, Boolean(info.inheritedHistory));
+        if (!cancelled && hydrated && attachedSessionRef.current === info.sessionId) {
           bindPaneSession(ownerDeviceId, tabId, leaf.id, info.sessionId);
         }
       } catch (err) {
