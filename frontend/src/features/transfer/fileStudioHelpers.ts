@@ -354,7 +354,9 @@ export function isArchiveName(name: string): boolean {
     l.endsWith(".tar.gz") ||
     l.endsWith(".tgz") ||
     l.endsWith(".tar.xz") ||
-    l.endsWith(".tar.bz2")
+    l.endsWith(".txz") ||
+    l.endsWith(".tar.bz2") ||
+    l.endsWith(".tbz2")
   );
 }
 

@@ -4,6 +4,7 @@ import {
   Columns2,
   Copy,
   Download,
+  Eye,
   FileText,
   FolderOpen,
   Pencil,
@@ -45,6 +46,7 @@ interface ExplorerContextMenuProps {
   menu: ExplorerContextMenuState;
   isLocalDevice?: boolean;
   onClose: () => void;
+  onQuickLook: (entry: FileEntry) => void;
   onOpenSplitCompare: (entry: FileEntry) => void;
   onEditFile: (path: string) => void;
   onOpenInFileStudio: (dirPath: string, selectPath?: string) => void;
@@ -60,6 +62,7 @@ export function ExplorerContextMenu({
   menu,
   isLocalDevice = false,
   onClose,
+  onQuickLook,
   onOpenSplitCompare,
   onEditFile,
   onOpenInFileStudio,
@@ -162,6 +165,19 @@ export function ExplorerContextMenu({
 
       {menu.kind === "file" && (
         <>
+          <button
+            type="button"
+            role="menuitem"
+            className="ctx-item"
+            onClick={() => {
+              const entry = menu.entry;
+              onClose();
+              onQuickLook(entry);
+            }}
+          >
+            <Eye className="ic xs" />
+            <span>快速预览</span>
+          </button>
           {(menu.previewable || (menu.editable && !menu.isGz)) && (
             <>
               {menu.previewable && (
@@ -194,9 +210,9 @@ export function ExplorerContextMenu({
                   <span>在编辑器中修改</span>
                 </button>
               )}
-              <div className="ctx-sep" />
             </>
           )}
+          <div className="ctx-sep" />
 
           <button
             type="button"

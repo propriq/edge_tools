@@ -18,6 +18,7 @@ export interface UseFileStudioShortcutsOptions {
   onGoForward: (side: PaneSide) => void;
   onGoParent: (side: PaneSide) => void;
   onOpenEntry: (side: PaneSide, entry: FileEntry) => void;
+  onQuickLookEntry: (side: PaneSide, entry: FileEntry) => void;
   onRenameEntry: (side: PaneSide, entry: FileEntry) => void;
   onDeletePaths: (side: PaneSide, paths: string[]) => void;
   onCopyPaths: (side: PaneSide, paths: string[]) => void;
@@ -174,14 +175,29 @@ export function useFileStudioShortcuts(opts: UseFileStudioShortcutsOptions) {
         return;
       }
 
-      // Enter: open single selected folder or editable file
+      // Space: Quick Look preview single selected file (macOS / Windows / Linux unified)
+      if (!mod && !e.altKey && !e.shiftKey && !e.repeat && e.key === " ") {
+        if (pane.selected.size === 1) {
+          const [onlyPath] = Array.from(pane.selected);
+          const entry =
+            cur.getVisibleEntries(side).find((x) => x.path === onlyPath) ??
+            pane.entries.find((x) => x.path === onlyPath);
+          if (entry && !entry.isDir) {
+            e.preventDefault();
+            cur.onQuickLookEntry(side, entry);
+          }
+        }
+        return;
+      }
+
+      // Enter: open single selected folder, editable file, or Quick Look previewable item
       if (!mod && !e.altKey && !e.shiftKey && e.key === "Enter") {
         if (pane.selected.size === 1) {
           const [onlyPath] = Array.from(pane.selected);
           const entry =
             cur.getVisibleEntries(side).find((x) => x.path === onlyPath) ??
             pane.entries.find((x) => x.path === onlyPath);
-          if (entry && (entry.isDir || entry.editable)) {
+          if (entry) {
             e.preventDefault();
             cur.onOpenEntry(side, entry);
           }

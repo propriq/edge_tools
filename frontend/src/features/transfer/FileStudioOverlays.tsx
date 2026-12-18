@@ -95,6 +95,7 @@ export interface FileStudioOverlaysProps {
   onOpenBroadcast: (side: PaneSide, paths: string[]) => void;
   onToggleShowHidden: () => void;
   onOpenEditor: (endpoint: FileEndpoint, deviceName: string, path: string) => void;
+  onOpenPreview: (side: PaneSide, entry: FileEntry) => void;
   onExtractArchive: (endpointKey: string, archivePath: string) => Promise<void>;
   onOpenTerminalAtDir: (deviceId: string, cwd?: string) => void;
   onToast: (title: string, detail?: string, tone?: "info" | "ok" | "warn") => void;
@@ -131,6 +132,7 @@ export function FileStudioOverlays({
   onOpenBroadcast,
   onToggleShowHidden,
   onOpenEditor,
+  onOpenPreview,
   onExtractArchive,
   onOpenTerminalAtDir,
   onToast,
@@ -206,6 +208,22 @@ export function FileStudioOverlays({
                       >
                         <FolderOpen className="ic xs" />
                         <span>打开目录</span>
+                      </button>
+                    )}
+
+                    {singleEntry && !singleEntry.isDir && (
+                      <button
+                        className="fs-ctx-item"
+                        onClick={() => {
+                          const s = ctxMenu.side;
+                          const ent = singleEntry;
+                          setCtxMenu(null);
+                          onOpenPreview(s, ent);
+                        }}
+                      >
+                        <Eye className="ic xs" />
+                        <span>快速预览</span>
+                        <kbd className="fs-ctx-kbd">Space</kbd>
                       </button>
                     )}
 

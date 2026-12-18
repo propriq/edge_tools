@@ -10,11 +10,13 @@ import {
   setFsShowHidden,
   setFsSort,
 } from "../../core/clientStorage";
+import { shouldDoubleClickQuickLook } from "../../core/fileKind";
 import { api, extractErrorMessage, isTauriRuntime } from "../../core/ipc";
 import { usePresence } from "../../core/usePresence";
 import type { FileEndpoint, FileEntry } from "../../core/types";
 import type { FileStudioTarget } from "../../store/types";
 import { useWorkbenchStore } from "../../store/useWorkbenchStore";
+import { usePreviewStore } from "../preview/usePreviewStore";
 import { BroadcastModal } from "./BroadcastModal";
 import { CompressModal } from "./CompressModal";
 import { FilePropertiesModal } from "./FilePropertiesModal";
@@ -1171,11 +1173,55 @@ export function FileStudio() {
     }
   }, [broadcastModal, devices, endpointLabel, toast]);
 
+  const openPreview = usePreviewStore((s) => s.openPreview);
+  const previewOpen = usePreviewStore((s) => s.open);
+
   const handleOpenEditor = useCallback(
     (endpoint: FileEndpoint, deviceName: string, path: string) => {
       setEditorTarget({ endpoint, deviceName, path });
     },
     [setEditorTarget],
+  );
+
+  const handleOpenPreview = useCallback(
+    (side: PaneSide, entry: FileEntry, visibleEntries?: FileEntry[]) => {
+      if (entry.isDir) return;
+      const srcPane = side === "left" ? leftRef.current : rightRef.current;
+      const epKey = srcPane.endpointKey;
+      const label = endpointLabel(epKey);
+      const siblings =
+        visibleEntries ??
+        sortPaneEntries(filterPaneEntries(srcPane.entries, showHidden, srcPane.filter), sort);
+      openPreview({
+        endpoint: makeEndpoint(epKey),
+        endpointLabel: label,
+        entry,
+        siblings,
+        callbacks: {
+          transferLabel: side === "left" ? "发送到右侧" : "发送到左侧",
+          onTransferToOther: (filePath) => {
+            const curFrom = side === "left" ? leftRef.current : rightRef.current;
+            const curTo = side === "left" ? rightRef.current : leftRef.current;
+            void triggerTransfer(curFrom, curTo, [filePath]);
+          },
+          onExtractArchive: (archivePath) => {
+            void handleExtractArchive(epKey, archivePath);
+          },
+          onOpenEditor: (ep, epLabel, filePath) => {
+            handleOpenEditor(ep, epLabel, filePath);
+          },
+        },
+      });
+    },
+    [
+      endpointLabel,
+      handleExtractArchive,
+      handleOpenEditor,
+      openPreview,
+      showHidden,
+      sort,
+      triggerTransfer,
+    ],
   );
 
   const handleOsDropFiles = useCallback(
@@ -1226,7 +1272,8 @@ export function FileStudio() {
       broadcastModal ||
       propertiesModal ||
       compressModal ||
-      editorTarget,
+      editorTarget ||
+      previewOpen,
   );
 
   const osDropUi = useOsFileDrop({
@@ -1273,9 +1320,14 @@ export function FileStudio() {
       const p = side === "left" ? leftRef.current : rightRef.current;
       if (entry.isDir) {
         void loadPane(side, p.endpointKey, entry.path);
-      } else if (entry.editable) {
+      } else if (shouldDoubleClickQuickLook(entry.name, entry.editable)) {
+        handleOpenPreview(side, entry);
+      } else {
         handleOpenEditor(makeEndpoint(p.endpointKey), endpointLabel(p.endpointKey), entry.path);
       }
+    },
+    onQuickLookEntry: (side, entry) => {
+      handleOpenPreview(side, entry);
     },
     onRenameEntry: (side, entry) => {
       const p = side === "left" ? leftRef.current : rightRef.current;
@@ -1371,6 +1423,7 @@ export function FileStudio() {
           onUpsertBookmark={upsertBookmark}
           onDeleteBookmark={deleteBookmark}
           onOpenEditor={handleOpenEditor}
+          onOpenPreview={handleOpenPreview}
           onOpenTerminalAtDir={openTerminalAtDir}
           revealRequest={revealRequest?.side === "left" ? revealRequest : null}
           onRevealConsumed={(seq) =>
@@ -1411,6 +1464,7 @@ export function FileStudio() {
           onUpsertBookmark={upsertBookmark}
           onDeleteBookmark={deleteBookmark}
           onOpenEditor={handleOpenEditor}
+          onOpenPreview={handleOpenPreview}
           onOpenTerminalAtDir={openTerminalAtDir}
           revealRequest={revealRequest?.side === "right" ? revealRequest : null}
           onRevealConsumed={(seq) =>
@@ -1487,6 +1541,7 @@ export function FileStudio() {
         onOpenBroadcast={handleOpenBroadcast}
         onToggleShowHidden={toggleShowHidden}
         onOpenEditor={handleOpenEditor}
+        onOpenPreview={handleOpenPreview}
         onExtractArchive={handleExtractArchive}
         onOpenTerminalAtDir={openTerminalAtDir}
         onToast={toast}

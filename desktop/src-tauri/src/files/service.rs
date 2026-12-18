@@ -651,10 +651,14 @@ pub fn is_probably_editable(name: &str, size: u64) -> bool {
     }
     let lower = name.to_ascii_lowercase();
     let binary_exts = [
-        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".pdf", ".zip", ".gz", ".tar",
-        ".tgz", ".xz", ".bz2", ".7z", ".so", ".a", ".o", ".bin", ".exe", ".dll", ".dylib", ".deb",
-        ".rpm", ".mp4", ".avi", ".mov", ".mp3", ".wav", ".db", ".sqlite", ".bag", ".mcap", ".pcd",
-        ".onnx", ".rknn", ".pt", ".pth", ".whl",
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".avif", ".tif", ".tiff", ".pgm",
+        ".ppm", ".pbm", ".pdf", ".zip", ".gz", ".tar", ".tgz", ".tbz2", ".txz", ".tzst", ".xz",
+        ".bz2", ".zst", ".7z", ".rar", ".jar", ".so", ".a", ".o", ".bin", ".exe", ".dll", ".dylib",
+        ".deb", ".rpm", ".mp4", ".m4v", ".avi", ".mov", ".mkv", ".webm", ".mp3", ".wav", ".flac",
+        ".ogg", ".opus", ".m4a", ".aac", ".pcm", ".db", ".sqlite", ".sqlite3", ".bag", ".mcap",
+        ".pcd", ".ply", ".las", ".laz", ".stl", ".obj", ".glb", ".gltf", ".onnx", ".rknn", ".pt",
+        ".pth", ".trt", ".engine", ".tflite", ".whl", ".pyc", ".class", ".wasm", ".ttf", ".otf",
+        ".woff", ".woff2",
     ];
     !binary_exts.iter().any(|ext| lower.ends_with(ext))
 }

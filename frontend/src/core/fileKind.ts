@@ -1,4 +1,12 @@
-const BINARY_ARCHIVE_MULTI_EXTS = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"];
+const BINARY_ARCHIVE_MULTI_EXTS = [
+  ".tar.gz",
+  ".tar.bz2",
+  ".tar.xz",
+  ".tar.zst",
+  ".tbz2",
+  ".txz",
+  ".tzst",
+];
 
 const BINARY_EXTS = new Set([
   ".png",
@@ -8,8 +16,12 @@ const BINARY_EXTS = new Set([
   ".webp",
   ".bmp",
   ".ico",
+  ".avif",
   ".tif",
   ".tiff",
+  ".pgm",
+  ".ppm",
+  ".pbm",
   ".pdf",
   ".zip",
   ".tar",
@@ -19,6 +31,7 @@ const BINARY_EXTS = new Set([
   ".7z",
   ".rar",
   ".zst",
+  ".jar",
   ".so",
   ".a",
   ".o",
@@ -29,13 +42,19 @@ const BINARY_EXTS = new Set([
   ".deb",
   ".rpm",
   ".mp4",
+  ".m4v",
   ".avi",
   ".mov",
   ".mkv",
+  ".webm",
   ".mp3",
   ".wav",
   ".flac",
   ".ogg",
+  ".opus",
+  ".m4a",
+  ".aac",
+  ".pcm",
   ".db",
   ".sqlite",
   ".sqlite3",
@@ -43,10 +62,19 @@ const BINARY_EXTS = new Set([
   ".mcap",
   ".pcd",
   ".ply",
+  ".las",
+  ".laz",
+  ".stl",
+  ".obj",
+  ".glb",
+  ".gltf",
   ".onnx",
   ".rknn",
   ".pt",
   ".pth",
+  ".trt",
+  ".engine",
+  ".tflite",
   ".whl",
   ".pyc",
   ".class",
@@ -56,6 +84,131 @@ const BINARY_EXTS = new Set([
   ".woff",
   ".woff2",
 ]);
+
+export type FileVisualKind =
+  | "folder"
+  | "image"
+  | "audio"
+  | "video"
+  | "pointcloud"
+  | "archive"
+  | "pdf"
+  | "markdown"
+  | "config"
+  | "code"
+  | "script"
+  | "data"
+  | "log"
+  | "database"
+  | "bag"
+  | "model"
+  | "binary"
+  | "text";
+
+const IMAGE_EXTS = new Set([
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".svg", ".avif",
+  ".tif", ".tiff", ".pgm", ".ppm", ".pbm",
+]);
+const AUDIO_EXTS = new Set([".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".pcm"]);
+const VIDEO_EXTS = new Set([".mp4", ".m4v", ".webm", ".mov", ".mkv", ".avi"]);
+const POINTCLOUD_EXTS = new Set([".pcd", ".ply", ".las", ".laz", ".stl", ".obj", ".glb", ".gltf"]);
+const ARCHIVE_EXTS = new Set([".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst", ".7z", ".rar", ".deb", ".rpm", ".whl", ".jar"]);
+const CONFIG_EXTS = new Set([".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env", ".xml", ".urdf", ".xacro", ".launch"]);
+const CODE_EXTS = new Set([
+  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".py", ".c", ".cc", ".cpp", ".cxx",
+  ".h", ".hpp", ".go", ".java", ".kt", ".swift", ".css", ".scss", ".html", ".htm", ".sql",
+  ".proto", ".cmake", ".cu", ".cuh", ".lua",
+]);
+const SCRIPT_EXTS = new Set([".sh", ".bash", ".zsh", ".fish", ".bat", ".ps1", ".cmd"]);
+const DATA_EXTS = new Set([".csv", ".tsv"]);
+const DB_EXTS = new Set([".db", ".sqlite", ".sqlite3"]);
+const BAG_EXTS = new Set([".bag", ".mcap"]);
+const MODEL_EXTS = new Set([".onnx", ".rknn", ".pt", ".pth", ".trt", ".engine", ".tflite"]);
+const BINARY_EXEC_EXTS = new Set([".so", ".a", ".o", ".bin", ".exe", ".dll", ".dylib", ".pyc", ".class", ".wasm"]);
+
+/**
+ * Classifies a file or directory into a refined visual & interaction category.
+ */
+export function classifyFileVisualKind(name: string, isDir = false): FileVisualKind {
+  if (isDir) return "folder";
+  const lower = name.trim().toLowerCase();
+  if (!lower) return "text";
+
+  if (BINARY_ARCHIVE_MULTI_EXTS.some((ext) => lower.endsWith(ext))) {
+    return "archive";
+  }
+
+  // Exact well-known filenames
+  if (
+    lower === "dockerfile" ||
+    lower === "makefile" ||
+    lower === "cmakelists.txt" ||
+    lower.startsWith(".env") ||
+    lower.endsWith("rc") && lower.startsWith(".")
+  ) {
+    return "config";
+  }
+
+  const dot = lower.lastIndexOf(".");
+  const ext = dot > 0 ? lower.slice(dot) : "";
+
+  if (IMAGE_EXTS.has(ext)) return "image";
+  if (AUDIO_EXTS.has(ext)) return "audio";
+  if (VIDEO_EXTS.has(ext)) return "video";
+  if (POINTCLOUD_EXTS.has(ext)) return "pointcloud";
+  if (ext === ".pdf") return "pdf";
+  if (ext === ".md" || ext === ".markdown") return "markdown";
+  if (ARCHIVE_EXTS.has(ext)) return "archive";
+  if (DB_EXTS.has(ext)) return "database";
+  if (BAG_EXTS.has(ext)) return "bag";
+  if (MODEL_EXTS.has(ext)) return "model";
+  if (BINARY_EXEC_EXTS.has(ext)) return "binary";
+  if (SCRIPT_EXTS.has(ext)) return "script";
+  if (CONFIG_EXTS.has(ext)) return "config";
+  if (CODE_EXTS.has(ext)) return "code";
+  if (DATA_EXTS.has(ext)) return "data";
+  if (
+    ext === ".log" ||
+    ext === ".out" ||
+    ext === ".err" ||
+    ext === ".info" ||
+    ext === ".warning" ||
+    ext === ".error" ||
+    ext === ".fatal" ||
+    /\.log\.\d+$/.test(lower)
+  ) {
+    return "log";
+  }
+  return "text";
+}
+
+/**
+ * Returns whether double-clicking a file in FileStudio should open Quick Look preview
+ * instead of the plain text code editor.
+ * - Directories navigate (handled separately).
+ * - Archives ALWAYS open Quick Look (never auto-extract!).
+ * - Media (images incl. SVG/PGM, audio, video), PDF, point clouds, and unknown binaries open Quick Look.
+ * - Editable source/config/log text files keep opening RemoteEditorDrawer on double-click
+ *   (and can also be Quick Looked via Space or context menu).
+ */
+export function shouldDoubleClickQuickLook(name: string, editable: boolean): boolean {
+  const kind = classifyFileVisualKind(name, false);
+  if (
+    kind === "image" ||
+    kind === "audio" ||
+    kind === "video" ||
+    kind === "pdf" ||
+    kind === "archive" ||
+    kind === "pointcloud" ||
+    kind === "database" ||
+    kind === "bag" ||
+    kind === "model" ||
+    kind === "binary"
+  ) {
+    return true;
+  }
+  return !editable;
+}
 
 /**
  * Determine whether a filename represents a known binary file that should not be opened as plain text.

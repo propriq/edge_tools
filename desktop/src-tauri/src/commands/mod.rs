@@ -5,6 +5,7 @@ mod devweb_auth;
 pub mod files;
 pub mod logs;
 pub mod mqtt;
+pub mod preview;
 pub mod runtime;
 pub mod settings;
 pub mod terminal;
@@ -17,6 +18,7 @@ pub use devices::*;
 pub use files::*;
 pub use logs::*;
 pub use mqtt::*;
+pub use preview::*;
 pub use runtime::*;
 pub use settings::*;
 pub use terminal::*;
@@ -24,7 +26,7 @@ pub use tunnel::*;
 pub use updater::*;
 
 use crate::error::{AppError, AppResult};
-use crate::files::{FileService, TransferEventSink, TransferJob, TransferManager};
+use crate::files::{FileService, PreviewService, TransferEventSink, TransferJob, TransferManager};
 use crate::logs::{LogChunkEvent, LogEventSink, LogService, LogStreamStatusEvent};
 use crate::mqtt::{
     MqttDeviceSummary, MqttEventSink, MqttPeriodicDeviceEvent, MqttService,
@@ -95,6 +97,7 @@ pub struct AppCoreState {
     pub logs: LogService,
     pub terminal: TerminalService,
     pub files: FileService,
+    pub preview: PreviewService,
     pub transfers: TransferManager,
     pub tunnels: PortForwardService,
     pub devweb_windows: Arc<Mutex<HashMap<String, DevWebWindowState>>>,
@@ -120,6 +123,7 @@ impl AppCoreState {
         self.shutdown.cancel();
         self.logs.stop_all();
         self.transfers.cancel_all();
+        self.preview.shutdown();
         tokio::join!(
             self.terminal.close_all(),
             self.mqtt.disconnect_all(),

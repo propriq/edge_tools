@@ -1,7 +1,6 @@
 import { useEffect, useRef } from "react";
 import type React from "react";
 import {
-  Archive,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -9,10 +8,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  FileCode,
   FilePlus,
-  FileText,
-  Folder,
   FolderPlus,
   Link2,
   Minus,
@@ -24,6 +20,8 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { FileTypeIcon } from "../../core/FileTypeIcon";
+import { shouldDoubleClickQuickLook } from "../../core/fileKind";
 import { api, extractErrorMessage } from "../../core/ipc";
 import { formatBytes } from "../../core/runtimeHelpers";
 import type { Bookmark, DeviceRecord, FileEndpoint, FileEntry } from "../../core/types";
@@ -34,7 +32,6 @@ import {
   filterPaneEntries,
   formatFullMtime,
   formatShortMtime,
-  isArchiveName,
   joinDir,
   makeEndpoint,
   sortPaneEntries,
@@ -94,6 +91,7 @@ export interface FileStudioPaneProps {
   ) => Promise<boolean>;
   onDeleteBookmark: (id: string) => Promise<void>;
   onOpenEditor: (endpoint: FileEndpoint, deviceName: string, path: string) => void;
+  onOpenPreview: (side: PaneSide, entry: FileEntry, visibleEntries: FileEntry[]) => void;
   onOpenTerminalAtDir: (deviceId: string, cwd?: string) => void;
   revealRequest?: { path: string; seq: number } | null;
   onRevealConsumed?: (seq: number) => void;
@@ -132,6 +130,7 @@ export function FileStudioPane({
   onUpsertBookmark,
   onDeleteBookmark,
   onOpenEditor,
+  onOpenPreview,
   onOpenTerminalAtDir,
   revealRequest,
   onRevealConsumed,
@@ -288,7 +287,9 @@ export function FileStudioPane({
     e.stopPropagation();
     if (entry.isDir) {
       void onLoadPane(side, pane.endpointKey, entry.path);
-    } else if (entry.editable) {
+    } else if (shouldDoubleClickQuickLook(entry.name, entry.editable)) {
+      onOpenPreview(side, entry, visibleEntries);
+    } else {
       onOpenEditor(makeEndpoint(pane.endpointKey), endpointLabel(pane.endpointKey), entry.path);
     }
   };
@@ -654,15 +655,7 @@ export function FileStudioPane({
                     osDropUi.targetSide === side &&
                     osDropUi.targetDir === entry.path)),
             );
-            const rowIcon = entry.isDir ? (
-              <Folder className="ic xs muted" />
-            ) : entry.editable ? (
-              <FileCode className="ic xs muted" />
-            ) : isArchiveName(entry.name) ? (
-              <Archive className="ic xs muted" />
-            ) : (
-              <FileText className="ic xs muted" />
-            );
+            const rowIcon = <FileTypeIcon name={entry.name} isDir={entry.isDir} size="sm" />;
 
             return (
               <div
@@ -804,7 +797,7 @@ export function FileStudioPane({
                 ? ` · ${selectedEntry.isDir ? "文件夹" : formatBytes(selectedEntry.size)}`
                 : ""}
             </span>
-            <span className="fs-status-hint">双击打开 · 右键更多操作</span>
+            <span className="fs-status-hint">双击打开 · 空格快速预览 · 右键更多操作</span>
           </>
         ) : (
           <>

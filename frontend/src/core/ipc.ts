@@ -242,6 +242,25 @@ export const api = {
       targetDir: targetDir ?? null,
       endpointLabel: endpointLabel ?? null,
     }),
+  previewInspect: (endpoint: FileEndpoint, path: string) =>
+    call<import("./types").PreviewInspectResult>("preview_inspect", { endpoint, path }),
+  previewListArchive: (endpoint: FileEndpoint, path: string) =>
+    call<import("./types").ArchiveListResult>("preview_list_archive", { endpoint, path }),
+  previewInspectArchiveMember: (
+    endpoint: FileEndpoint,
+    archivePath: string,
+    memberPath: string,
+  ) =>
+    call<import("./types").PreviewInspectResult>("preview_inspect_archive_member", {
+      endpoint,
+      archivePath,
+      memberPath,
+    }),
+  previewCancel: (sessionId: string) => call<void>("preview_cancel", { sessionId }),
+  previewStats: (sessionId: string) =>
+    call<import("./types").PreviewStreamStats>("preview_stats", { sessionId }),
+  previewOpenExternal: (endpoint: FileEndpoint, path: string) =>
+    call<import("./types").PreviewOpenExternalResult>("preview_open_external", { endpoint, path }),
   startTransfer: (req: {
     src: FileEndpoint;
     srcPaths: string[];

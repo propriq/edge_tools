@@ -478,6 +478,81 @@ export interface TextFileContent {
   mtime: number;
 }
 
+export type PreviewCategory =
+  | "image"
+  | "audio"
+  | "video"
+  | "pdf"
+  | "markdown"
+  | "archive"
+  | "text"
+  | "pointCloud"
+  | "unsupported";
+
+export interface PreviewLinkInfo {
+  isLocal: boolean;
+  hopCount: number;
+  isMultihop: boolean;
+  latencyMs: number;
+  meteredHint: boolean;
+}
+
+export interface PreviewInspectResult {
+  sessionId: string;
+  path: string;
+  name: string;
+  size: number;
+  mtime: number;
+  mode: number;
+  mime: string;
+  category: PreviewCategory;
+  formatBadge: string;
+  imageWidth: number | null;
+  imageHeight: number | null;
+  imageBitDepth: number | null;
+  imageColorType: string | null;
+  isRawPcm: boolean;
+  isPnmImage: boolean;
+  magicSummary: string | null;
+  unsupportedReason: string | null;
+  linkInfo: PreviewLinkInfo;
+  cached: boolean;
+  guardBytes: number;
+  requiresConfirm: boolean;
+  streamUrl: string | null;
+  companionYamlPath: string | null;
+  canOpenAsText: boolean;
+}
+
+export interface ArchiveEntryItem {
+  path: string;
+  isDir: boolean;
+  size: number;
+  compressedSize: number | null;
+  mtime: string | null;
+}
+
+export interface ArchiveListResult {
+  archiveType: string;
+  entries: ArchiveEntryItem[];
+  totalCount: number;
+  truncated: boolean;
+  totalUncompressedBytes: number;
+  note: string | null;
+}
+
+export interface PreviewOpenExternalResult {
+  localPath: string;
+  bytesDownloaded: number;
+  fromCache: boolean;
+}
+
+export interface PreviewStreamStats {
+  sessionId: string;
+  bytesTransferred: number;
+  fromCache: boolean;
+}
+
 export interface FileFingerprint {
   path: string;
   size: number;

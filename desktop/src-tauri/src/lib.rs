@@ -249,6 +249,12 @@ pub fn run() {
             commands::files_delete,
             commands::files_fingerprint,
             commands::files_extract,
+            commands::preview_inspect,
+            commands::preview_list_archive,
+            commands::preview_inspect_archive_member,
+            commands::preview_cancel,
+            commands::preview_stats,
+            commands::preview_open_external,
             commands::transfer_start,
             commands::transfer_broadcast,
             commands::transfer_cancel,
@@ -350,6 +356,12 @@ pub fn run() {
             let logs = LogService::new(storage.clone(), runtime.clone(), bridge.clone());
             let terminal = TerminalService::new(runtime.clone(), bridge.clone());
             let files = FileService::new(runtime.clone());
+            let preview = crate::files::PreviewService::new(
+                runtime.clone(),
+                data_dir.clone(),
+                shutdown.clone(),
+            )
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
             let transfers = TransferManager::new(runtime.clone(), bridge.clone());
             let tunnels = PortForwardService::new(runtime.clone());
             let mqtt = MqttService::new(storage.clone(), tunnels.clone(), bridge.clone());
@@ -370,6 +382,7 @@ pub fn run() {
                 logs,
                 terminal,
                 files,
+                preview,
                 transfers,
                 tunnels,
                 devweb_windows: std::sync::Arc::new(std::sync::Mutex::new(

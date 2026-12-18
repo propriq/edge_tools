@@ -27,6 +27,10 @@ const SettingsModal = lazy(() =>
 const FileStudio = lazy(() =>
   import("./features/transfer/FileStudio").then((m) => ({ default: m.FileStudio })),
 );
+const QuickLookModal = lazy(() =>
+  import("./features/preview/QuickLookModal").then((m) => ({ default: m.QuickLookModal })),
+);
+import { usePreviewStore } from "./features/preview/usePreviewStore";
 import {
   formatShortcutHint,
   isAppPrimaryModifier,
@@ -64,6 +68,7 @@ export function App() {
   });
   const dragPayload = useWorkbenchStore((s) => s.dragPayload);
   const editorActive = useWorkbenchStore((s) => Boolean(s.editorTarget));
+  const previewOpen = usePreviewStore((s) => s.open);
   const settingsOpen = useWorkbenchStore((s) => s.settingsOpen);
   const deviceModalOpen = useWorkbenchStore((s) => s.deviceModal.open);
   const browserPopoverOpen = useWorkbenchStore((s) => s.browserPopoverOpen);
@@ -73,6 +78,7 @@ export function App() {
     fleet: false,
     studio: false,
     editor: false,
+    preview: false,
     settings: false,
     deviceModal: false,
     browser: false,
@@ -82,6 +88,7 @@ export function App() {
       (fleetHubOpen && !everMounted.fleet) ||
       (fileStudioOpen && !everMounted.studio) ||
       (editorActive && !everMounted.editor) ||
+      (previewOpen && !everMounted.preview) ||
       (settingsOpen && !everMounted.settings) ||
       (deviceModalOpen && !everMounted.deviceModal) ||
       (browserPopoverOpen && !everMounted.browser)
@@ -90,6 +97,7 @@ export function App() {
         fleet: prev.fleet || fleetHubOpen,
         studio: prev.studio || fileStudioOpen,
         editor: prev.editor || editorActive,
+        preview: prev.preview || previewOpen,
         settings: prev.settings || settingsOpen,
         deviceModal: prev.deviceModal || deviceModalOpen,
         browser: prev.browser || browserPopoverOpen,
@@ -99,6 +107,7 @@ export function App() {
     fleetHubOpen,
     fileStudioOpen,
     editorActive,
+    previewOpen,
     settingsOpen,
     deviceModalOpen,
     browserPopoverOpen,
@@ -184,6 +193,7 @@ export function App() {
     const mac = isMacPlatform();
     const onKeyDown = (e: KeyboardEvent) => {
       if (!isAppPrimaryModifier(e, mac)) return;
+      if (usePreviewStore.getState().open) return;
       const key = e.key.toLowerCase();
       const inTerminal = isTerminalEventTarget(e.target);
       const state = useWorkbenchStore.getState();
@@ -483,6 +493,7 @@ export function App() {
       {/* Global Floating Overlays (lazy-loaded on first open to keep startup bundle lean) */}
       <Suspense fallback={null}>
         {(everMounted.editor || editorActive) && <RemoteEditorDrawer />}
+        {(everMounted.preview || previewOpen) && <QuickLookModal />}
         {(everMounted.settings || settingsOpen) && <SettingsModal />}
         {(everMounted.deviceModal || deviceModalOpen) && <DeviceModal />}
         {(everMounted.browser || browserPopoverOpen) && <BrowserPopover />}

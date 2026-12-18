@@ -1,7 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
-  Archive,
   ArrowUpDown,
   Check,
   ChevronDown,
@@ -9,16 +8,13 @@ import {
   Download,
   Eye,
   EyeOff,
-  File,
-  FileCode,
-  FileText,
-  Folder,
   Pencil,
   RefreshCw,
   Search,
   WifiOff,
   X,
 } from "lucide-react";
+import { FileTypeIcon } from "../../core/FileTypeIcon";
 import { writeClipboardText } from "../../core/clipboard";
 import { clientStorage } from "../../core/clientStorage";
 import {
@@ -44,6 +40,7 @@ import { describeRuntime, formatBytes } from "../../core/runtimeHelpers";
 import type { FileEntry } from "../../core/types";
 import { todayIso } from "../../store/types";
 import { makeLogKey, useWorkbenchStore } from "../../store/useWorkbenchStore";
+import { usePreviewStore } from "../preview/usePreviewStore";
 import { ExplorerContextMenu, type ExplorerContextMenuState } from "./ExplorerContextMenu";
 import { ExplorerShortcutMenu } from "./ExplorerShortcutMenu";
 
@@ -275,19 +272,41 @@ export const FileExplorer = memo(function FileExplorer() {
     );
   };
 
-  const handleOpenTextFile = (path: string, name: string) => {
-    if (!isTextPreviewable(name)) {
-      toast("二进制文件暂不支持文本预览", "可点击该行右侧下载按钮保存到本地", "info");
+  const handleQuickLookEntry = (entry: FileEntry) => {
+    if (entry.isDir) return;
+    usePreviewStore.getState().openPreview({
+      endpoint: { kind: "device", deviceId: device.id },
+      endpointLabel: device.name,
+      entry,
+      siblings: filteredEntries,
+      callbacks: {
+        transferLabel: isLocalDevice ? undefined : "下载到本地",
+        onTransferToOther: isLocalDevice
+          ? undefined
+          : (filePath) => {
+              const name = basenameOfPath(filePath);
+              void handleDownloadFile(filePath, name);
+            },
+        onOpenEditor: (ep, label, filePath) => {
+          setEditorTarget({ endpoint: ep, deviceName: label, path: filePath });
+        },
+      },
+    });
+  };
+
+  const handleOpenTextFile = (entry: FileEntry) => {
+    if (!isTextPreviewable(entry.name) || entry.name.toLowerCase().endsWith(".svg")) {
+      handleQuickLookEntry(entry);
       return;
     }
-    const tabDate = resolveFileDate(path);
+    const tabDate = resolveFileDate(entry.path);
     void openLogTab({
-      key: makeLogKey(device.id, tabDate, path),
+      key: makeLogKey(device.id, tabDate, entry.path),
       deviceId: device.id,
       date: tabDate,
-      name,
-      path,
-      isGz: isPreviewableGzFile(name),
+      name: entry.name,
+      path: entry.path,
+      isGz: isPreviewableGzFile(entry.name),
     });
   };
 
@@ -661,7 +680,10 @@ export const FileExplorer = memo(function FileExplorer() {
               const dayZipPaths = dirDate ? logDateLookup.byDate.get(dirDate) : undefined;
               const isTodayDir = dirDate === todayStr;
 
-              const previewable = !entry.isDir && isTextPreviewable(entry.name);
+              const previewable =
+                !entry.isDir &&
+                isTextPreviewable(entry.name) &&
+                !entry.name.toLowerCase().endsWith(".svg");
               const isGz = !entry.isDir && isPreviewableGzFile(entry.name);
               const isLogLike = !entry.isDir && isLogLikeTextFile(entry.name);
               const recentlyActive = isFileRecentlyActive(entry, nowSecs);
@@ -757,7 +779,7 @@ export const FileExplorer = memo(function FileExplorer() {
                       setFileFilter("");
                       void browseExplorerDir(device.id, entry.path);
                     } else {
-                      handleOpenTextFile(entry.path, entry.name);
+                      handleOpenTextFile(entry);
                     }
                   }}
                   title={
@@ -765,19 +787,17 @@ export const FileExplorer = memo(function FileExplorer() {
                       ? entry.path
                       : previewable
                         ? `${entry.path} (${formatBytes(entry.size)})\n单击打开查看 · 拖到右侧并排对比`
-                        : isLocalDevice
-                          ? `${entry.path} (${formatBytes(entry.size)})\n二进制文件（右键可在文件工作台中显示）`
-                          : `${entry.path} (${formatBytes(entry.size)})\n二进制文件（支持右侧按钮下载）`
+                        : `${entry.path} (${formatBytes(entry.size)})\n单击快速预览（图片 / 音视频 / 压缩包 / 信息）`
                   }
                 >
                   {entry.isDir ? (
-                    <Folder className={`ic xs ex-folder-ic ${isTodayDir ? "is-today" : ""}`} />
+                    <FileTypeIcon name={entry.name} isDir isToday={isTodayDir} size="sm" />
                   ) : isGz ? (
                     <span className="ex-fdot-slot" aria-hidden="true">
-                      <Archive className="ex-gz-ic" />
+                      <FileTypeIcon name={entry.name} size="sm" />
                     </span>
                   ) : !previewable ? (
-                    <File className="ic xs muted" />
+                    <FileTypeIcon name={entry.name} size="sm" />
                   ) : recentlyActive ? (
                     <span className="ex-fdot-slot" aria-hidden="true">
                       <i className="ex-fdot is-live" />
@@ -786,10 +806,8 @@ export const FileExplorer = memo(function FileExplorer() {
                     <span className="ex-fdot-slot" aria-hidden="true">
                       {isOpen ? <i className="ex-fdot is-open" /> : null}
                     </span>
-                  ) : entry.editable ? (
-                    <FileCode className="ic xs muted" />
                   ) : (
-                    <FileText className="ic xs muted" />
+                    <FileTypeIcon name={entry.name} size="sm" />
                   )}
 
                   <span className="ex-name">{entry.name}</span>
@@ -848,6 +866,7 @@ export const FileExplorer = memo(function FileExplorer() {
           menu={ctxMenu}
           isLocalDevice={isLocalDevice}
           onClose={() => setCtxMenu(null)}
+          onQuickLook={handleQuickLookEntry}
           onOpenSplitCompare={handleOpenSplitCompare}
           onEditFile={handleEditFile}
           onOpenInFileStudio={handleOpenInFileStudio}

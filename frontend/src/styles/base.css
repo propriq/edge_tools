@@ -334,6 +334,41 @@ kbd {
   to { opacity: 0; transform: translateX(16px); }
 }
 
+/* Refined semantic file type icons (Apple-restrained low-saturation tones) */
+.fti {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 1;
+}
+.fti-svg-sm { width: 14.5px; height: 14.5px; stroke-width: 1.75; }
+.fti-svg-md { width: 17px; height: 17px; stroke-width: 1.7; }
+.fti-svg-lg { width: 34px; height: 34px; stroke-width: 1.5; }
+
+.fti-folder { color: color-mix(in srgb, var(--accent) 72%, var(--fg-2)); }
+.fti-folder svg { fill: color-mix(in srgb, var(--accent) 16%, transparent); }
+.fti-folder.is-today { color: var(--accent); }
+.fti-folder.is-today svg { fill: color-mix(in srgb, var(--accent) 26%, transparent); }
+
+.fti-image { color: var(--cyan); }
+.fti-audio { color: var(--purple); }
+.fti-video { color: var(--info); }
+.fti-pointcloud { color: var(--teal); }
+.fti-archive { color: var(--warn); }
+.fti-pdf { color: color-mix(in srgb, var(--err) 76%, var(--fg-2)); }
+.fti-markdown { color: var(--indigo); }
+.fti-config { color: color-mix(in srgb, var(--cyan) 76%, var(--fg-2)); }
+.fti-code { color: color-mix(in srgb, var(--accent) 82%, var(--fg-2)); }
+.fti-script { color: var(--ok); }
+.fti-data { color: color-mix(in srgb, var(--teal) 85%, var(--fg-2)); }
+.fti-log { color: var(--fg-2); }
+.fti-database { color: var(--amber); }
+.fti-bag { color: color-mix(in srgb, var(--indigo) 80%, var(--fg-2)); }
+.fti-model { color: color-mix(in srgb, var(--purple) 78%, var(--fg-2)); }
+.fti-binary { color: var(--fg-3); }
+.fti-text { color: var(--fg-2); }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
