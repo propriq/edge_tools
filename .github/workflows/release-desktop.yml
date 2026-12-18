@@ -325,34 +325,12 @@ jobs:
           fi
           rm -f dist-all/SHA256SUMS*.txt
 
-          PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)"
-          TAG_BODY="$(git for-each-ref "refs/tags/${TAG_NAME}" --format='%(contents:body)' | sed '/^[[:space:]]*$/d' || true)"
-
-          {
-            if [ -n "$PREV_TAG" ]; then
-              echo "## 更新内容（${PREV_TAG} → ${TAG_NAME}）"
-            else
-              echo "## 更新内容"
-            fi
-            echo ""
-            if [ -n "$TAG_BODY" ]; then
-              echo "$TAG_BODY"
-              echo ""
-            fi
-            if [ -n "$PREV_TAG" ]; then
-              CHANGES="$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:'- %s (`%h`)' | grep -vE '^- chore\(release\):' || true)"
-              if [ -n "$CHANGES" ]; then
-                echo "$CHANGES"
-              else
-                echo "- 常规维护与构建更新"
-              fi
-              echo ""
-              echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG_NAME}"
-            else
-              git log -n 15 --no-merges --pretty=format:'- %s (`%h`)'
-              echo ""
-            fi
-          } > release-notes.md
+          python3 scripts/extract_release_notes.py \
+            --tag "$TAG_NAME" \
+            --changelog CHANGELOG.md \
+            --repo "$GITHUB_REPOSITORY" \
+            --output-app app-release-notes.md \
+            --output-release release-notes.md
 
           python3 - <<'PY'
           import datetime, glob, json, os, urllib.parse
@@ -360,7 +338,7 @@ jobs:
           tag = os.environ["TAG_NAME"]
           repo = os.environ["GITHUB_REPOSITORY"]
           version = tag.lstrip("vV")
-          with open("release-notes.md", "r", encoding="utf-8") as f:
+          with open("app-release-notes.md", "r", encoding="utf-8") as f:
               notes = f.read().strip()
 
           def find_signed(pattern):
@@ -528,12 +506,16 @@ jobs:
             --output "$assets" \
             "${api}/releases/${release_id}/attach_files"
           TAG_NAME="$TAG_NAME" ASSETS_JSON="$assets" python3 - <<'PY'
-          import datetime, glob, json, os
+          import datetime, glob, json, os, re
 
           tag = os.environ["TAG_NAME"]
           version = tag.lstrip("vV")
           with open("release-notes.md", "r", encoding="utf-8") as f:
-              notes = f.read().strip()
+              raw_lines = [
+                  line for line in f.read().splitlines()
+                  if not re.match(r"^\*\*(Full Changelog|完整对比)\*\*\s*[:：]", line.strip(), re.I)
+              ]
+              notes = "\n".join(raw_lines).strip()
           with open(os.environ["ASSETS_JSON"], "r", encoding="utf-8") as af:
               gitee_assets = {a.get("name"): a.get("browser_download_url") for a in json.load(af) if a.get("name")}
 

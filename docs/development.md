@@ -85,8 +85,9 @@ npm --prefix desktop run build:linux-deb
 ### 4.2 GitHub Actions 三端自动构建
 
 仓库已内置三端并行工作流 [.github/workflows/release-desktop.yml](../.github/workflows/release-desktop.yml)：
-- 推送 `v*` 标签或手动触发 `workflow_dispatch` 即可并行产出 macOS arm64 (`.dmg` + `.app.zip`)、Windows x64 (`*-setup.exe`)、Linux x64 (`.AppImage` + `.deb`) 与 `SHA256SUMS.txt`；
-- 如需自动创建 GitHub Release，可推送 `v*` tag 或在 `workflow_dispatch` 中勾选 `publish_release`。
+- 推送 `v*` 标签或手动触发 `workflow_dispatch` 即可并行产出 macOS arm64 (`.dmg` + `.app.zip`)、Windows x64 (`*-setup.exe`)、Linux x64 (`.AppImage` + `.deb`)；
+- 发布说明与软件内 `latest.json` 更新文案由 [scripts/extract_release_notes.py](../scripts/extract_release_notes.py) 优先从根目录 [CHANGELOG.md](../CHANGELOG.md) 中对应版本段落提取（缺失时自动按模块归类过滤 `git log` 兜底）；
+- 如需自动创建 GitHub Release 并同步 Gitee 镜像，可推送 `v*` tag 或在 `workflow_dispatch` 中勾选 `publish_release`。
 
 ### 4.3 自托管 Docker + `cargo-xwin` 增量交叉构建（可选加速）
 

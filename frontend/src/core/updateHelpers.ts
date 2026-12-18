@@ -79,29 +79,184 @@ export function buildDiagnosticsSummary(info: {
   ].join("\n");
 }
 
+export interface ReleaseNoteItem {
+  label?: string;
+  text: string;
+}
+
+export interface ReleaseNoteSection {
+  title?: string;
+  items: ReleaseNoteItem[];
+}
+
+const LEGACY_SCOPE_LABELS: Record<string, string> = {
+  devices: "设备管理",
+  device: "设备管理",
+  fleet: "设备库",
+  files: "文件管理",
+  file: "文件管理",
+  explorer: "文件侧栏",
+  transfer: "文件传输",
+  terminal: "终端",
+  logs: "日志",
+  log: "日志",
+  mqtt: "MQTT 调试",
+  ssh: "SSH 连接",
+  runtime: "连接管理",
+  tunnel: "端口转发",
+  devweb: "设备网页",
+  web: "设备网页",
+  updater: "软件更新",
+  update: "软件更新",
+  settings: "设置",
+  linux: "Linux 适配",
+  windows: "Windows 适配",
+  macos: "macOS 适配",
+  window: "窗口管理",
+  lifecycle: "应用生命周期",
+};
+
+function mapLegacyScope(scope: string | undefined): string | undefined {
+  if (!scope) return undefined;
+  const labels: string[] = [];
+  for (const part of scope.split(/[,/]/)) {
+    const key = part.trim().toLowerCase();
+    const mapped = LEGACY_SCOPE_LABELS[key];
+    if (mapped && !labels.includes(mapped)) {
+      labels.push(mapped);
+    }
+  }
+  return labels.length > 0 ? labels.slice(0, 2).join("与") : undefined;
+}
+
+function parseReleaseNoteLine(rawText: string): ReleaseNoteItem | null {
+  const cleaned = rawText
+    .replace(/^[-*•]\s+/, "")
+    .replace(/\s*\(`?[0-9a-f]{7,40}`?\)\s*$/i, "")
+    .trim();
+  if (!cleaned) return null;
+
+  // Format: **模块名**：描述 or **模块名**: 描述
+  const boldPrefix = cleaned.match(/^\*\*([^*]+)\*\*\s*[:：]\s*(.+)$/);
+  if (boldPrefix) {
+    const label = boldPrefix[1].trim();
+    const text = boldPrefix[2].trim();
+    if (text) return label ? { label, text } : { text };
+  }
+
+  // Legacy Conventional Commit format: feat(updater): 描述
+  const conventional = cleaned.match(
+    /^(?:feat|fix|perf|refactor|docs|chore|ci|test|style|build)(?:\(([^)]+)\))?!?:\s*(.+)$/i,
+  );
+  if (conventional) {
+    const label = mapLegacyScope(conventional[1]);
+    const text = conventional[2].trim();
+    if (text) return label ? { label, text } : { text };
+  }
+
+  return { text: cleaned };
+}
+
+function isRedundantTopHeading(headingText: string): boolean {
+  const t = headingText.trim();
+  if (!t) return true;
+  if (/^更新内容(?:\s*[（(].*[)）])?$/.test(t)) return true;
+  if (/^\[?v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\]?(?:\s*[-–—]\s*\d{4}-\d{2}-\d{2})?$/.test(t)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Parse Markdown release notes into structured sections and labeled items
+ * for clean in-app rendering (handles both curated CHANGELOG format and legacy commit logs).
+ */
+export function parseReleaseNotes(notes: string): ReleaseNoteSection[] {
+  if (!notes) return [];
+  const sections: ReleaseNoteSection[] = [];
+  let current: ReleaseNoteSection | null = null;
+  let inDetails = false;
+
+  const ensureSection = (): ReleaseNoteSection => {
+    if (!current) {
+      current = { items: [] };
+      sections.push(current);
+    }
+    return current;
+  };
+
+  for (const rawLine of notes.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    if (/^<details\b/i.test(trimmed)) {
+      inDetails = true;
+      continue;
+    }
+    if (inDetails) {
+      if (/<\/details>/i.test(trimmed)) {
+        inDetails = false;
+      }
+      continue;
+    }
+
+    if (/^\*\*(?:Full Changelog|完整对比)\*\*\s*[:：]?/i.test(trimmed)) continue;
+    if (/^[-*_]{3,}$/.test(trimmed)) continue;
+
+    const headingMatch = trimmed.match(/^#{1,6}\s+(.+)$/);
+    if (headingMatch) {
+      const headingText = headingMatch[1].trim();
+      if (isRedundantTopHeading(headingText)) {
+        continue;
+      }
+      current = { title: headingText, items: [] };
+      sections.push(current);
+      continue;
+    }
+
+    const item = parseReleaseNoteLine(trimmed);
+    if (!item) continue;
+    ensureSection().items.push(item);
+  }
+
+  return sections.filter((s) => s.items.length > 0);
+}
+
+/**
+ * Extract up to `maxLines` concise, human-readable items from Release notes
+ * for the floating update prompt card (prioritizing new features first).
+ */
+export function extractReleaseSummaryItems(notes: string, maxLines = 4): ReleaseNoteItem[] {
+  if (!notes || maxLines <= 0) return [];
+  const sections = parseReleaseNotes(notes);
+  if (sections.length === 0) return [];
+
+  const isFeatureSection = (title?: string) =>
+    Boolean(title && /(新功能|新增|亮点|features?)/i.test(title));
+
+  const ordered = [
+    ...sections.filter((s) => isFeatureSection(s.title)),
+    ...sections.filter((s) => !isFeatureSection(s.title)),
+  ];
+
+  const out: ReleaseNoteItem[] = [];
+  for (const section of ordered) {
+    for (const item of section.items) {
+      out.push(item);
+      if (out.length >= maxLines) return out;
+    }
+  }
+  return out;
+}
+
 /**
  * Extract up to `maxLines` concise, human-readable changelog lines from Release notes
  * for the floating update prompt card.
  */
 export function extractReleaseSummaryLines(notes: string, maxLines = 4): string[] {
-  if (!notes || maxLines <= 0) return [];
-  const out: string[] = [];
-  for (const rawLine of notes.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    if (/^#{1,6}\s/.test(trimmed)) continue;
-    if (/^\*\*Full Changelog\*\*/i.test(trimmed)) continue;
-    if (/^[-*_]{3,}$/.test(trimmed)) continue;
-
-    const cleaned = trimmed
-      .replace(/^[-*•]\s+/, "")
-      .replace(/\s*\(`?[0-9a-f]{7,40}`?\)\s*$/i, "")
-      .trim();
-    if (!cleaned) continue;
-    out.push(cleaned);
-    if (out.length >= maxLines) break;
-  }
-  return out;
+  return extractReleaseSummaryItems(notes, maxLines).map((item) =>
+    item.label ? `${item.label}：${item.text}` : item.text,
+  );
 }
 
 export type AutoUpdateCheckReason = "poll" | "wake" | "online";

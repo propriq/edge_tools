@@ -120,7 +120,7 @@ Edge Tools 定位为面向一线调试工程师的高质感、易拓展桌面工
 
 ### 5.2 分支命名、中文提交规范与提交前必检清单
 - 分支：`feat/<name>`、`fix/<name>`、`refactor/<name>`、`docs/<name>`，保持「一小分支、一件事、可独立测试与回滚」。
-- **中文提交信息规范（硬约束）**：发版更新日志（Release Notes）由 `git log` 提交主题自动生成并直接展示在应用内更新弹窗中，因此所有 commit 主题必须采用 **Conventional Commits 英文前缀 + 清晰直观的中文描述**（如 `feat(updater): 顶栏新增更新胶囊与右下角更新提示`、`fix(logs): 修复虚拟列表向上滚动偶发白屏`、`chore(release): 发布 v0.2.3`）。
+- **中文提交信息规范（硬约束）**：所有 commit 主题必须采用 **Conventional Commits 英文前缀 + 清晰直观的中文描述**（如 `feat(updater): 顶栏新增更新胶囊与右下角更新提示`、`fix(logs): 修复虚拟列表向上滚动偶发白屏`、`chore(release): 发布 v0.2.5 版本`），以保持提交历史清晰并作为未手写 `CHANGELOG.md` 时的兜底数据源；面向用户的正式发版说明统一维护在根目录 [CHANGELOG.md](CHANGELOG.md)。
   - 仓库已提供 [`.githooks/commit-msg`](.githooks/commit-msg) 自动拦截纯英文提交，首次克隆后启用：`git config core.hooksPath .githooks`。
 - **提交前必须全部通过**：
   ```bash
@@ -130,6 +130,23 @@ Edge Tools 定位为面向一线调试工程师的高质感、易拓展桌面工
   npm --prefix frontend run build
   ```
 - 涉及 Tauri 命令、权限或依赖变更时，至少完成一次本机 `npm --prefix desktop run build` 验证。
+
+### 5.3 发版流程与 CHANGELOG 规范（用户说「发版」时按此执行）
+当用户提出发版需求（例如直接说「发版」「发一个新版本」）时，AI 必须严格按以下两阶段执行，**绝不跳过用户确认环节**：
+
+1. **阶段一：盘点改动并起草用户版更新说明（等待用户确认）**
+   - 检查工作区状态与上一个 tag 至今的提交（`git log <prev_tag>..HEAD --no-merges`），必要时查看关键 commit diff 理解真实改动。
+   - 推断目标版本号（常规递增补丁号，如 `v0.2.4` → `v0.2.5`；若包含里程碑级大功能可同时给出小版本建议）。
+   - 按 [CHANGELOG.md](CHANGELOG.md) 格式起草面向**最终用户**的中文说明：
+     - 仅保留 `### 新功能` / `### 优化与修复`（有内容才列），每条采用 `- **模块名**：一句话说清新增能力或解决的问题`；
+     - 合并针对同一功能的多次零散提交，**剥离内部实现术语**（如底层库名、内部结构重构细节）与 commit hash；
+     - **过滤用户无感知的内部提交**（`ci`、`chore`、`docs`、`test`、`style`、`build`、`refactor`）。
+   - 将 **拟发布版本号 + 更新说明草稿** 完整展示给用户审阅；**在用户明确确认前，不修改版本号、不写 `CHANGELOG.md`、不打 tag、不推送**。
+2. **阶段二：用户确认后自动完成发版**
+   - 将确认后的更新说明写入 [CHANGELOG.md](CHANGELOG.md) 顶部（`## [vX.Y.Z] - YYYY-MM-DD`）。
+   - 同步更新 4 处版本号：`desktop/package.json`、`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/Cargo.lock`、`desktop/src-tauri/tauri.conf.json`。
+   - 执行验证：`python3 scripts/extract_release_notes.py --tag vX.Y.Z --check` 确认 CI 可准确提取该版本说明，并跑完 §5.2 全部提交前检查。
+   - 提交 `chore(release): 发布 vX.Y.Z 版本`，创建标签 `vX.Y.Z`，推送分支与标签触发 `.github/workflows/release-desktop.yml` 自动构建三端安装包、生成 `latest.json` 并同步 Gitee Release。
 
 ---
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
   Copy,
@@ -21,6 +21,7 @@ import {
   formatPackageFormatLabel,
   formatUpdateBytes,
   formatUpdateSourceLabel,
+  parseReleaseNotes,
   REPO_GITEE_RELEASES_URL,
   REPO_GITHUB_RELEASES_URL,
 } from "../../core/updateHelpers";
@@ -69,6 +70,7 @@ export function AboutUpdateSection() {
 
   const res = updateState.result;
   const prog = updateState.progress;
+  const parsedNotes = useMemo(() => parseReleaseNotes(res?.releaseNotes ?? ""), [res?.releaseNotes]);
   const isBusy = updateState.checking || updateState.downloading;
   const pkgLabel = formatPackageFormatLabel(packageFormat, platform);
 
@@ -290,8 +292,28 @@ export function AboutUpdateSection() {
                 ) : null}
               </div>
 
-              {res.releaseNotes && (
-                <pre className="about-notes">{res.releaseNotes}</pre>
+              {parsedNotes.length > 0 && (
+                <div className="about-notes" role="region" aria-label="更新说明">
+                  {parsedNotes.map((sec, sIdx) => (
+                    <div key={sIdx} className="about-notes-sec">
+                      {sec.title && <div className="about-notes-title">{sec.title}</div>}
+                      <ul className="about-notes-list">
+                        {sec.items.map((item, iIdx) => (
+                          <li key={iIdx}>
+                            {item.label ? (
+                              <>
+                                <strong className="about-notes-label">{item.label}</strong>：
+                                {item.text}
+                              </>
+                            ) : (
+                              item.text
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
               )}
 
               {res.installMode === "debInstaller" && (

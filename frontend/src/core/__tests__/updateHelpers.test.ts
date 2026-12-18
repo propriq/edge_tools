@@ -6,11 +6,13 @@ import {
   AUTO_UPDATE_WAKE_MIN_GAP_MS,
   buildDebInstallCommand,
   buildDiagnosticsSummary,
+  extractReleaseSummaryItems,
   extractReleaseSummaryLines,
   formatInstallActionLabel,
   formatPackageFormatLabel,
   formatUpdateBytes,
   formatUpdateSourceLabel,
+  parseReleaseNotes,
   shouldAutoOpenUpdatePrompt,
   shouldRunAutoUpdateCheck,
 } from "../updateHelpers";
@@ -60,7 +62,56 @@ describe("Update Helpers", () => {
     expect(out).toContain("Renderer: GPU 原生 DMA-BUF 加速");
   });
 
-  it("extracts concise release summary lines without headings, commit hashes, or changelog footer", () => {
+  it("parses curated CHANGELOG notes cleanly, hides compare links/details, and prioritizes features", () => {
+    const notes = [
+      "## [v0.2.4] - 2026-12-16",
+      "",
+      "### 优化与修复",
+      "- **分屏终端**：修复分屏环境下 Vim 滚轮跳动问题",
+      "- **文件传输**：改为暂存目录原子解压",
+      "",
+      "### 新功能",
+      "- **MQTT 调试**：新增后台多路循环发送任务面板",
+      "- **文件侧栏**：新增右键快捷菜单",
+      "",
+      "<details>",
+      "<summary>详细提交记录</summary>",
+      "- ci(release): 精简发布附件",
+      "</details>",
+      "",
+      "**完整对比**：https://github.com/propriq/edge_tools/compare/v0.2.3...v0.2.4",
+    ].join("\n");
+
+    expect(parseReleaseNotes(notes)).toEqual([
+      {
+        title: "优化与修复",
+        items: [
+          { label: "分屏终端", text: "修复分屏环境下 Vim 滚轮跳动问题" },
+          { label: "文件传输", text: "改为暂存目录原子解压" },
+        ],
+      },
+      {
+        title: "新功能",
+        items: [
+          { label: "MQTT 调试", text: "新增后台多路循环发送任务面板" },
+          { label: "文件侧栏", text: "新增右键快捷菜单" },
+        ],
+      },
+    ]);
+
+    // Summary prioritizes 新功能 before 优化与修复
+    expect(extractReleaseSummaryItems(notes, 3)).toEqual([
+      { label: "MQTT 调试", text: "新增后台多路循环发送任务面板" },
+      { label: "文件侧栏", text: "新增右键快捷菜单" },
+      { label: "分屏终端", text: "修复分屏环境下 Vim 滚轮跳动问题" },
+    ]);
+    expect(extractReleaseSummaryLines(notes, 2)).toEqual([
+      "MQTT 调试：新增后台多路循环发送任务面板",
+      "文件侧栏：新增右键快捷菜单",
+    ]);
+  });
+
+  it("extracts concise release summary lines from legacy commit-style notes gracefully", () => {
     const notes = [
       "## 更新内容",
       "",
@@ -74,9 +125,9 @@ describe("Update Helpers", () => {
     ].join("\n");
 
     expect(extractReleaseSummaryLines(notes, 3)).toEqual([
-      "feat(updater): 顶栏新增更新胶囊与右下角浮卡",
-      "fix(updater): 修复 macOS 应用内更新后重启界面异常",
-      "fix(logs): 修复虚拟列表向上滚动偶发白屏",
+      "软件更新：顶栏新增更新胶囊与右下角浮卡",
+      "软件更新：修复 macOS 应用内更新后重启界面异常",
+      "日志：修复虚拟列表向上滚动偶发白屏",
     ]);
     expect(extractReleaseSummaryLines("", 4)).toEqual([]);
   });

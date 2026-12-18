@@ -752,6 +752,10 @@ body.is-dragging-dv .dpill:hover .dpill-flip-alt {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
+.upd-card-note-label {
+  font-weight: 600;
+  color: var(--fg);
+}
 .upd-card-prog {
   display: flex;
   flex-direction: column;

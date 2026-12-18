@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { api, isTauriRuntime } from "../../core/ipc";
 import {
-  extractReleaseSummaryLines,
+  extractReleaseSummaryItems,
   formatInstallActionLabel,
   formatUpdateBytes,
   formatUpdateSourceLabel,
@@ -49,8 +49,8 @@ export const UpdateBanner = memo(function UpdateBanner() {
   const open = updateState.promptOpen && hasActionable;
   const presence = usePresence(open, 170);
 
-  const summaryLines = useMemo(
-    () => extractReleaseSummaryLines(res?.releaseNotes ?? "", 4),
+  const summaryItems = useMemo(
+    () => extractReleaseSummaryItems(res?.releaseNotes ?? "", 4),
     [res?.releaseNotes],
   );
 
@@ -154,10 +154,18 @@ export const UpdateBanner = memo(function UpdateBanner() {
         <p className="upd-card-desc">
           安装包已保存至本地{updateState.sha256Verified ? "（SHA-256 校验通过）" : ""}，点击下方可直接打开安装。
         </p>
-      ) : summaryLines.length > 0 ? (
+      ) : summaryItems.length > 0 ? (
         <ul className="upd-card-notes">
-          {summaryLines.map((line, i) => (
-            <li key={i}>{line}</li>
+          {summaryItems.map((item, i) => (
+            <li key={i}>
+              {item.label ? (
+                <>
+                  <strong className="upd-card-note-label">{item.label}</strong>：{item.text}
+                </>
+              ) : (
+                item.text
+              )}
+            </li>
           ))}
         </ul>
       ) : (
