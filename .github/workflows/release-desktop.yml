@@ -201,6 +201,7 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libxdo-dev \
             patchelf \
+            squashfs-tools \
             wget
 
       - name: Set up Node.js
@@ -241,6 +242,30 @@ jobs:
             npm --prefix desktop run build:linux -- --config src-tauri/tauri.updater.conf.json
           else
             npm --prefix desktop run build:linux
+          fi
+
+      - name: Patch Linux AppImage (host-first native WebKitGTK/Wayland)
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          patched=0
+          for f in desktop/src-tauri/target/release/bundle/appimage/*.AppImage; do
+            [ -f "$f" ] || continue
+            abs_f="$(readlink -f "$f")"
+            bash desktop/scripts/patch-linux-appimage.sh "$abs_f"
+            if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+              rm -f "${abs_f}.sig"
+              TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" \
+                ./desktop/node_modules/.bin/tauri signer sign "$abs_f"
+              test -s "${abs_f}.sig"
+            fi
+            patched=$((patched + 1))
+          done
+          if [ "$patched" -eq 0 ]; then
+            echo "Error: no Linux .AppImage artifact found to patch" >&2
+            exit 1
           fi
 
       - name: Package Linux release assets

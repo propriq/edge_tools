@@ -245,3 +245,14 @@
 :root[data-render-mode="sw"] .fs-dock {
   animation: none;
 }
+
+/* Under SHM / software presentation, avoid compositing occluded workspace layers
+   behind full-canvas FleetHub (layout dimensions stay intact so ResizeObservers do not refire).
+   Also override `.dock.is-max { visibility: visible }` so a maximized terminal stays hidden behind FleetHub. */
+:root[data-render-mode="sw"] .main.is-fleet-open > .ex-sidebar,
+:root[data-render-mode="sw"] .main.is-fleet-open > .v-resize,
+:root[data-render-mode="sw"] .main.is-fleet-open > .work-shell,
+:root[data-render-mode="sw"] .main.is-fleet-open > .work-shell .dock.is-max {
+  visibility: hidden;
+  pointer-events: none;
+}

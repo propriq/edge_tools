@@ -51,9 +51,35 @@ fn configure_linux_webkit_gpu() {
     }
 }
 
+/// Restores the caller's original `LD_LIBRARY_PATH` after our host-first
+/// Linux AppImage `AppRun` has already guided `ld-linux` to bind the host's
+/// native GTK3 / WebKitGTK libraries (overriding `DT_RUNPATH=$ORIGIN/../lib`).
+/// Doing this before spawning any threads ensures embedded local terminals,
+/// `xdg-open`, and external tools never inherit system library overrides.
+#[cfg(target_os = "linux")]
+fn restore_appimage_ld_library_path() {
+    if std::env::var_os("EDGE_TOOLS_RESTORE_LD_LIBRARY_PATH").is_none_or(|v| v != "1") {
+        return;
+    }
+    std::env::remove_var("EDGE_TOOLS_RESTORE_LD_LIBRARY_PATH");
+    let was_set =
+        std::env::var_os("EDGE_TOOLS_ORIG_LD_LIBRARY_PATH_SET").is_some_and(|v| v == "1");
+    let orig = std::env::var_os("EDGE_TOOLS_ORIG_LD_LIBRARY_PATH");
+    std::env::remove_var("EDGE_TOOLS_ORIG_LD_LIBRARY_PATH_SET");
+    std::env::remove_var("EDGE_TOOLS_ORIG_LD_LIBRARY_PATH");
+    if was_set {
+        std::env::set_var("LD_LIBRARY_PATH", orig.unwrap_or_default());
+    } else {
+        std::env::remove_var("LD_LIBRARY_PATH");
+    }
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
-    configure_linux_webkit_gpu();
+    {
+        restore_appimage_ld_library_path();
+        configure_linux_webkit_gpu();
+    }
 
     edge_tools_desktop_lib::run();
 }

@@ -356,7 +356,7 @@ export function App() {
     <div className={`app ${appDragClass}`}>
       <TitleBar />
 
-      <div className="main">
+      <div className={`main ${fleetHubOpen ? "is-fleet-open" : ""}`}>
         <aside
           ref={sidebarRef}
           className={`ex-sidebar ${explorerOpen ? "" : "is-collapsed"}`}
@@ -367,7 +367,7 @@ export function App() {
           <FileExplorer />
         </aside>
 
-        {explorerOpen && !fleetHubOpen && (
+        {explorerOpen && (
           <div
             className="v-resize"
             title="拖动调节侧栏宽度，双击重置"

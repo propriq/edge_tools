@@ -1,18 +1,20 @@
+import { memo } from "react";
 import { Check, Copy, Pencil, Share2 } from "lucide-react";
-import { getDeviceHue, resolveJumpChain } from "../../core/deviceAccent";
+import { getDeviceHue, type JumpHopNode } from "../../core/deviceAccent";
 import { describeRuntime } from "../../core/runtimeHelpers";
 import type { DeviceRecord, DeviceRuntimeSnapshot } from "../../core/types";
+import { useWorkbenchStore } from "../../store/useWorkbenchStore";
 import { getBoardShortLabel } from "../chrome/boardTopology";
 
 interface FleetRobotCardProps {
   host: DeviceRecord;
-  companions: DeviceRecord[];
-  allDevices: readonly DeviceRecord[];
-  runtimes: Record<string, DeviceRuntimeSnapshot>;
+  companions: readonly DeviceRecord[];
+  jumpHops: readonly JumpHopNode[];
   groupName?: string;
   isOpenInDock: boolean;
   isActiveCapsule: boolean;
-  activeDeviceId: string | null;
+  /** Only non-null when this host's capsule owns the active device (prevents all other cards from re-rendering on device switch) */
+  activeBoardId: string | null;
   selected: boolean;
   isDragging: boolean;
   onCardClick: (e: React.MouseEvent, hostId: string) => void;
@@ -55,20 +57,73 @@ function formatCompactStatus(
   }
 }
 
+interface FleetCompanionPillProps {
+  comp: DeviceRecord;
+  host: DeviceRecord;
+  showHostIp: boolean;
+  isCurrent: boolean;
+  onSelectBoard: (boardId: string) => void;
+  onEditDevice: (deviceId: string) => void;
+}
+
+const FleetCompanionPill = memo(function FleetCompanionPill({
+  comp,
+  host,
+  showHostIp,
+  isCurrent,
+  onSelectBoard,
+  onEditDevice,
+}: FleetCompanionPillProps) {
+  const cRt = useWorkbenchStore((s) => s.runtimes[comp.id]);
+  const cDisp = describeRuntime(comp, cRt);
+  const cDot = statusDotClass(cDisp.dotClass);
+  const cLabel = getBoardShortLabel(comp, host);
+
+  return (
+    <div
+      className={`fh-comp-pill ${isCurrent ? "is-cur" : ""}`}
+      title={`点击直进机内子板 ${cLabel} (${comp.host})`}
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        onSelectBoard(comp.id);
+      }}
+    >
+      <span className={`st-dot ${cDot}`} />
+      <span className="fh-comp-lbl">{cLabel}</span>
+      {showHostIp && comp.host && (
+        <code className="fh-comp-ip">{comp.host}</code>
+      )}
+      <button
+        type="button"
+        className="fh-comp-edit"
+        title={`编辑 ${cLabel} 子板配置`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onEditDevice(comp.id);
+        }}
+      >
+        <Pencil className="ic xs" />
+      </button>
+    </div>
+  );
+});
+
 /**
  * Uniform-height physical robot unit card rendered inside FleetHub's grid.
  * Companion boards (`Unitree` / `Orin` / `ERC`) sit inline in the bottom footer slot
  * so every row stays strictly equal-height with zero stretched whitespace.
+ * Subscribes strictly to its own `runtimes[host.id]` slice so unrelated heartbeats
+ * never re-render the rest of the 50+ card fleet grid.
  */
-export function FleetRobotCard({
+export const FleetRobotCard = memo(function FleetRobotCard({
   host,
   companions,
-  allDevices,
-  runtimes,
+  jumpHops,
   groupName,
   isOpenInDock,
   isActiveCapsule,
-  activeDeviceId,
+  activeBoardId,
   selected,
   isDragging,
   onCardClick,
@@ -77,11 +132,11 @@ export function FleetRobotCard({
   onCloneDevice,
   onPointerDownDrag,
 }: FleetRobotCardProps) {
-  const hostRt = runtimes[host.id];
+  const hostRt = useWorkbenchStore((s) => s.runtimes[host.id]);
   const hostDisp = describeRuntime(host, hostRt);
   const hue = getDeviceHue(host.id);
-  const hops = resolveJumpChain(host, allDevices);
-  const immediateJump = hops.length > 0 ? hops[hops.length - 1] : null;
+  const immediateJump =
+    jumpHops.length > 0 ? jumpHops[jumpHops.length - 1] : null;
   const activeRoute = host.routes.find((r) => r.isActive);
   const effectiveHost =
     host.kind === "local"
@@ -149,12 +204,12 @@ export function FleetRobotCard({
             {immediateJump && (
               <span
                 className="fh-via"
-                title={`经由 ${hops.map((h) => h.name).join(" → ")}`}
+                title={`经由 ${jumpHops.map((h) => h.name).join(" → ")}`}
               >
                 <Share2 className="ic xs" />
                 <span>
-                  {hops.length > 1
-                    ? `${hops[0].name} › ${immediateJump.name}`
+                  {jumpHops.length > 1
+                    ? `${jumpHops[0].name} › ${immediateJump.name}`
                     : immediateJump.name}
                 </span>
               </span>
@@ -194,42 +249,17 @@ export function FleetRobotCard({
       <div className="fh-card-foot">
         {companions.length > 0 ? (
           <div className="fh-comp-strip">
-            {companions.map((comp) => {
-              const cRt = runtimes[comp.id];
-              const cDisp = describeRuntime(comp, cRt);
-              const cDot = statusDotClass(cDisp.dotClass);
-              const cLabel = getBoardShortLabel(comp, host);
-              const cIsCur = activeDeviceId === comp.id;
-              return (
-                <div
-                  key={comp.id}
-                  className={`fh-comp-pill ${cIsCur ? "is-cur" : ""}`}
-                  title={`点击直进机内子板 ${cLabel} (${comp.host})`}
-                  onPointerDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectBoard(comp.id);
-                  }}
-                >
-                  <span className={`st-dot ${cDot}`} />
-                  <span className="fh-comp-lbl">{cLabel}</span>
-                  {companions.length === 1 && comp.host && (
-                    <code className="fh-comp-ip">{comp.host}</code>
-                  )}
-                  <button
-                    type="button"
-                    className="fh-comp-edit"
-                    title={`编辑 ${cLabel} 子板配置`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onEditDevice(comp.id);
-                    }}
-                  >
-                    <Pencil className="ic xs" />
-                  </button>
-                </div>
-              );
-            })}
+            {companions.map((comp) => (
+              <FleetCompanionPill
+                key={comp.id}
+                comp={comp}
+                host={host}
+                showHostIp={companions.length === 1}
+                isCurrent={activeBoardId === comp.id}
+                onSelectBoard={onSelectBoard}
+                onEditDevice={onEditDevice}
+              />
+            ))}
           </div>
         ) : (
           <span className="fh-card-meta">{metaTags.join(" · ")}</span>
@@ -240,4 +270,4 @@ export function FleetRobotCard({
       </div>
     </div>
   );
-}
+});

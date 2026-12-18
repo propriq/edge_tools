@@ -1,14 +1,22 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Folder, FolderInput, Plus, Search, Trash2, X } from "lucide-react";
 import { clientStorage } from "../../core/clientStorage";
-import { computeDockDeviceIds } from "../../core/deviceAccent";
+import { computeDockDeviceIds, type JumpHopNode } from "../../core/deviceAccent";
 import { Popover } from "../../core/Popover";
 import type { DeviceRecord } from "../../core/types";
 import { usePresence } from "../../core/usePresence";
 import { useWorkbenchStore } from "../../store/useWorkbenchStore";
 import { isCompanionBoard, resolveDockHostId } from "../chrome/boardTopology";
 import { FleetGroupRail, type FleetFilterKey } from "./FleetGroupRail";
+import {
+  buildJumpHopsByDeviceId,
+  buildOnlineDeviceKey,
+  parseOnlineDeviceKey,
+} from "./fleetHelpers";
 import { FleetRobotCard } from "./FleetRobotCard";
+
+const EMPTY_COMPANIONS: readonly DeviceRecord[] = [];
+const EMPTY_HOPS: readonly JumpHopNode[] = [];
 
 interface CardDragState {
   ids: string[];
@@ -31,7 +39,9 @@ export function FleetHub() {
   const setOpen = useWorkbenchStore((s) => s.setFleetHubOpen);
   const devices = useWorkbenchStore((s) => s.devices);
   const groups = useWorkbenchStore((s) => s.groups);
-  const runtimes = useWorkbenchStore((s) => s.runtimes);
+  const onlineDeviceKey = useWorkbenchStore((s) =>
+    buildOnlineDeviceKey(s.devices, s.runtimes),
+  );
   const activeDeviceId = useWorkbenchStore((s) => s.activeDeviceId);
   const dockTabOrder = useWorkbenchStore((s) => s.dockTabOrder);
   const recentDeviceIds = useWorkbenchStore((s) => s.recentDeviceIds);
@@ -194,15 +204,20 @@ export function FleetHub() {
     };
   }, [open, groups, batchUpdateDevices, toast]);
 
-  // Build host robot units `[host, companions[]]` so every card represents 1 physical machine
+  const onlineDeviceIdSet = useMemo(
+    () => parseOnlineDeviceKey(onlineDeviceKey),
+    [onlineDeviceKey],
+  );
+
+  // Build host robot units `[host, companions[]]` + pre-resolved jump chains strictly
+  // from `devices` so switching `activeDeviceId` or reordering dock tabs never creates
+  // new `companions`/`jumpHops` array references that would break `FleetRobotCard` memoization.
   const {
     hostUnits,
     companionsByHostId,
+    jumpHopsByHostId,
     countByGroupId,
-    onlineCount,
     jumpCount,
-    openDockIds,
-    activeCapsuleId,
   } = useMemo(() => {
     const hosts: DeviceRecord[] = [];
     const compMap = new Map<string, DeviceRecord[]>();
@@ -221,22 +236,25 @@ export function FleetHub() {
     }
 
     const byGrp = new Map<string, number>();
-    let online = 0;
     let jumps = 0;
     for (const h of hosts) {
       byGrp.set(h.groupId, (byGrp.get(h.groupId) ?? 0) + 1);
       if (h.kind === "jump") jumps += 1;
-      const comps = compMap.get(h.id) ?? [];
-      const anyOnline = [h, ...comps].some((b) => {
-        const ph = runtimes[b.id]?.phase.phase;
-        return ph === "active" || ph === "warmIdle" || b.kind === "local";
-      });
-      if (anyOnline) online += 1;
     }
 
+    return {
+      hostUnits: hosts,
+      companionsByHostId: compMap,
+      jumpHopsByHostId: buildJumpHopsByDeviceId(devices),
+      countByGroupId: byGrp,
+      jumpCount: jumps,
+    };
+  }, [devices]);
+
+  const { openDockIds, activeCapsuleId } = useMemo(() => {
     const actCap = resolveDockHostId(activeDeviceId, devices);
     const dockIds = new Set(
-      computeDockDeviceIds(hosts, actCap, {
+      computeDockDeviceIds(hostUnits, actCap, {
         tabOrder: dockTabOrder,
         legacyPinnedOrder:
           dockTabOrder.length === 0 ? clientStorage.getDockPinnedOrder() : undefined,
@@ -245,17 +263,26 @@ export function FleetHub() {
         recentMru: recentDeviceIds,
       }),
     );
-
     return {
-      hostUnits: hosts,
-      companionsByHostId: compMap,
-      countByGroupId: byGrp,
-      onlineCount: online,
-      jumpCount: jumps,
       openDockIds: dockIds,
       activeCapsuleId: actCap,
     };
-  }, [devices, runtimes, activeDeviceId, dockTabOrder, recentDeviceIds]);
+  }, [hostUnits, devices, activeDeviceId, dockTabOrder, recentDeviceIds]);
+
+  const onlineCount = useMemo(() => {
+    let online = 0;
+    for (const h of hostUnits) {
+      if (onlineDeviceIdSet.has(h.id)) {
+        online += 1;
+        continue;
+      }
+      const comps = companionsByHostId.get(h.id);
+      if (comps && comps.some((c) => onlineDeviceIdSet.has(c.id))) {
+        online += 1;
+      }
+    }
+    return online;
+  }, [hostUnits, companionsByHostId, onlineDeviceIdSet]);
 
   const groupNameById = useMemo(
     () => new Map(groups.map((g) => [g.id, g.name])),
@@ -265,14 +292,13 @@ export function FleetHub() {
   const visibleUnits = useMemo(() => {
     const q = query.trim().toLowerCase();
     return hostUnits.filter((h) => {
-      const comps = companionsByHostId.get(h.id) ?? [];
+      const comps = companionsByHostId.get(h.id) ?? EMPTY_COMPANIONS;
       if (filter.kind === "group" && h.groupId !== filter.groupId) return false;
       if (filter.kind === "jump" && h.kind !== "jump") return false;
       if (filter.kind === "online") {
-        const anyOnline = [h, ...comps].some((b) => {
-          const ph = runtimes[b.id]?.phase.phase;
-          return ph === "active" || ph === "warmIdle" || b.kind === "local";
-        });
+        const anyOnline =
+          onlineDeviceIdSet.has(h.id) ||
+          comps.some((b) => onlineDeviceIdSet.has(b.id));
         if (!anyOnline) return false;
       }
       if (!q) return true;
@@ -288,7 +314,90 @@ export function FleetHub() {
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [hostUnits, companionsByHostId, filter, query, runtimes, groupNameById]);
+  }, [hostUnits, companionsByHostId, filter, query, onlineDeviceIdSet, groupNameById]);
+
+  const visibleUnitsRef = useRef(visibleUnits);
+  visibleUnitsRef.current = visibleUnits;
+  const lastAnchorIdRef = useRef(lastAnchorId);
+  lastAnchorIdRef.current = lastAnchorId;
+  const selectedIdsRef = useRef(selectedIds);
+  selectedIdsRef.current = selectedIds;
+
+  const handleCardClick = useCallback(
+    (e: React.MouseEvent, hostId: string) => {
+      if (suppressClickRef.current) return;
+      if (e.metaKey || e.ctrlKey) {
+        e.preventDefault();
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          if (next.has(hostId)) next.delete(hostId);
+          else next.add(hostId);
+          return next;
+        });
+        setLastAnchorId(hostId);
+        setConfirmBatchDel(false);
+        return;
+      }
+      const anchor = lastAnchorIdRef.current;
+      if (e.shiftKey && anchor) {
+        e.preventDefault();
+        const ids = visibleUnitsRef.current.map((u) => u.id);
+        const a = ids.indexOf(anchor);
+        const b = ids.indexOf(hostId);
+        if (a >= 0 && b >= 0) {
+          const [lo, hi] = a < b ? [a, b] : [b, a];
+          setSelectedIds(new Set(ids.slice(lo, hi + 1)));
+          setConfirmBatchDel(false);
+          return;
+        }
+      }
+      setSelectedIds(new Set());
+      void selectDevice(hostId);
+      setOpen(false);
+    },
+    [selectDevice, setOpen],
+  );
+
+  const handlePointerDownDrag = useCallback(
+    (host: DeviceRecord, e: React.PointerEvent) => {
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey) return;
+      const curSelected = selectedIdsRef.current;
+      const ids = curSelected.has(host.id) ? Array.from(curSelected) : [host.id];
+      dragRef.current = {
+        ids,
+        label: ids.length > 1 ? `${ids.length} 台设备` : host.name,
+        startX: e.clientX,
+        startY: e.clientY,
+        x: e.clientX,
+        y: e.clientY,
+        active: false,
+        targetGroupId: null,
+      };
+    },
+    [],
+  );
+
+  const handleSelectBoard = useCallback(
+    (boardId: string) => {
+      void selectDevice(boardId);
+      setOpen(false);
+    },
+    [selectDevice, setOpen],
+  );
+
+  const handleEditDevice = useCallback(
+    (devId: string) => {
+      setDeviceModal({ open: true, editId: devId });
+    },
+    [setDeviceModal],
+  );
+
+  const handleCloneDevice = useCallback(
+    (devId: string) => {
+      setDeviceModal({ open: true, cloneFromId: devId });
+    },
+    [setDeviceModal],
+  );
 
   if (!presence.mounted) return null;
 
@@ -300,52 +409,6 @@ export function FleetHub() {
         : filter.kind === "jump"
           ? "跳板机"
           : groupNameById.get(filter.groupId) || "设备分组";
-
-  const handleCardClick = (e: React.MouseEvent, hostId: string) => {
-    if (suppressClickRef.current) return;
-    if (e.metaKey || e.ctrlKey) {
-      e.preventDefault();
-      setSelectedIds((prev) => {
-        const next = new Set(prev);
-        if (next.has(hostId)) next.delete(hostId);
-        else next.add(hostId);
-        return next;
-      });
-      setLastAnchorId(hostId);
-      setConfirmBatchDel(false);
-      return;
-    }
-    if (e.shiftKey && lastAnchorId) {
-      e.preventDefault();
-      const ids = visibleUnits.map((u) => u.id);
-      const a = ids.indexOf(lastAnchorId);
-      const b = ids.indexOf(hostId);
-      if (a >= 0 && b >= 0) {
-        const [lo, hi] = a < b ? [a, b] : [b, a];
-        setSelectedIds(new Set(ids.slice(lo, hi + 1)));
-        setConfirmBatchDel(false);
-        return;
-      }
-    }
-    setSelectedIds(new Set());
-    void selectDevice(hostId);
-    setOpen(false);
-  };
-
-  const handlePointerDownDrag = (host: DeviceRecord, e: React.PointerEvent) => {
-    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey) return;
-    const ids = selectedIds.has(host.id) ? Array.from(selectedIds) : [host.id];
-    dragRef.current = {
-      ids,
-      label: ids.length > 1 ? `${ids.length} 台设备` : host.name,
-      startX: e.clientX,
-      startY: e.clientY,
-      x: e.clientX,
-      y: e.clientY,
-      active: false,
-      targetGroupId: null,
-    };
-  };
 
   const handleBatchDelete = async () => {
     if (!confirmBatchDel) {
@@ -558,36 +621,30 @@ export function FleetHub() {
           ) : (
             <div className="fh-grid">
               {visibleUnits.map((host) => {
-                const comps = companionsByHostId.get(host.id) ?? [];
+                const comps = companionsByHostId.get(host.id) ?? EMPTY_COMPANIONS;
+                const jumpHops = jumpHopsByHostId.get(host.id) ?? EMPTY_HOPS;
                 const showGroupTag = filter.kind !== "group";
+                const isActCap = activeCapsuleId === host.id;
                 return (
                   <FleetRobotCard
                     key={host.id}
                     host={host}
                     companions={comps}
-                    allDevices={devices}
-                    runtimes={runtimes}
+                    jumpHops={jumpHops}
                     groupName={
                       showGroupTag ? groupNameById.get(host.groupId) : undefined
                     }
                     isOpenInDock={openDockIds.has(host.id)}
-                    isActiveCapsule={activeCapsuleId === host.id}
-                    activeDeviceId={activeDeviceId}
+                    isActiveCapsule={isActCap}
+                    activeBoardId={isActCap ? activeDeviceId : null}
                     selected={selectedIds.has(host.id)}
                     isDragging={Boolean(
                       dragUi?.active && dragUi.ids.includes(host.id),
                     )}
                     onCardClick={handleCardClick}
-                    onSelectBoard={(boardId) => {
-                      void selectDevice(boardId);
-                      setOpen(false);
-                    }}
-                    onEditDevice={(devId) =>
-                      setDeviceModal({ open: true, editId: devId })
-                    }
-                    onCloneDevice={(devId) =>
-                      setDeviceModal({ open: true, cloneFromId: devId })
-                    }
+                    onSelectBoard={handleSelectBoard}
+                    onEditDevice={handleEditDevice}
+                    onCloneDevice={handleCloneDevice}
                     onPointerDownDrag={handlePointerDownDrag}
                   />
                 );

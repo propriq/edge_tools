@@ -319,6 +319,8 @@ pub fn run() {
                 render_mode = %commands::describe_render_mode(),
                 software_renderer = commands::is_software_renderer(),
                 session_type = ?std::env::var("XDG_SESSION_TYPE").ok(),
+                gdk_backend = ?std::env::var("GDK_BACKEND").ok(),
+                appimage_lib_mode = ?std::env::var("EDGE_TOOLS_APPIMAGE_LIB_MODE").ok(),
                 webkit_disable_dmabuf = ?std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER").ok(),
                 webkit_force_shm = ?std::env::var("WEBKIT_DMABUF_RENDERER_FORCE_SHM").ok(),
                 data_dir = %data_dir.display(),
