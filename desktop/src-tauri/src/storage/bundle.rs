@@ -38,6 +38,9 @@ impl Storage {
         if sections.web_shortcuts {
             included.push("webShortcuts".to_string());
         }
+        if sections.board_presets {
+            included.push("boardPresets".to_string());
+        }
         Ok(TeamInventoryBundle {
             version: 2,
             exported_at: chrono::Utc::now().to_rfc3339(),
@@ -79,6 +82,18 @@ impl Storage {
             },
             web_shortcuts: if sections.web_shortcuts {
                 self.list_web_shortcuts()?
+            } else {
+                Vec::new()
+            },
+            board_presets: if sections.board_presets {
+                self.list_board_presets()?
+                    .into_iter()
+                    .map(|mut p| {
+                        // Never export secrets in team bundle JSON!
+                        p.password.clear();
+                        p
+                    })
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -622,6 +637,132 @@ impl Storage {
             }
         }
 
+        if sections.board_presets {
+            let bundle_has_section = !bundle.board_presets.is_empty()
+                || bundle
+                    .included_sections
+                    .as_ref()
+                    .is_some_and(|s| s.iter().any(|k| k == "boardPresets"));
+
+            if bundle_has_section {
+                // Snapshot existing (host, username) by preset ID so Overwrite can preserve matching
+                // local passwords while pruning orphaned or mismatched secrets.
+                let mut prev_endpoints: HashMap<String, (String, String)> = HashMap::new();
+                if overwrite {
+                    {
+                        let mut stmt = tx.prepare("SELECT id, host, username FROM board_presets")?;
+                        let rows = stmt.query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        })?;
+                        for (pid, phost, puser) in rows.flatten() {
+                            prev_endpoints.insert(pid, (phost, puser));
+                        }
+                    }
+                    tx.execute("DELETE FROM board_presets", [])?;
+                }
+
+                let mut retained_secret_ids: HashSet<String> = HashSet::new();
+                for preset in &bundle.board_presets {
+                    let id = preset.id.trim();
+                    let role = preset.role.trim();
+                    let host = preset.host.trim();
+                    if id.is_empty() || role.is_empty() || host.is_empty() {
+                        continue;
+                    }
+                    let port = if preset.port == 0 { 22 } else { preset.port };
+                    let username = if preset.username.trim().is_empty() {
+                        "root"
+                    } else {
+                        preset.username.trim()
+                    };
+                    let created_at = {
+                        let trimmed = preset.created_at.trim();
+                        if trimmed.is_empty() {
+                            now.as_str()
+                        } else {
+                            trimmed
+                        }
+                    };
+                    let updated_at = {
+                        let trimmed = preset.updated_at.trim();
+                        if trimmed.is_empty() {
+                            now.as_str()
+                        } else {
+                            trimmed
+                        }
+                    };
+                    if overwrite {
+                        if let Some((prev_host, prev_user)) = prev_endpoints.get(id) {
+                            if prev_host.eq_ignore_ascii_case(host) && prev_user == username {
+                                retained_secret_ids.insert(id.to_string());
+                            }
+                        }
+                    }
+                    let sql = if overwrite {
+                        "INSERT INTO board_presets (
+                            id, role, host, port, username, log_root, default_dir, note, sort_order, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                         ON CONFLICT(id) DO UPDATE SET
+                            role = excluded.role,
+                            host = excluded.host,
+                            port = excluded.port,
+                            username = excluded.username,
+                            log_root = excluded.log_root,
+                            default_dir = excluded.default_dir,
+                            note = excluded.note,
+                            sort_order = excluded.sort_order,
+                            updated_at = excluded.updated_at"
+                    } else {
+                        "INSERT OR IGNORE INTO board_presets (
+                            id, role, host, port, username, log_root, default_dir, note, sort_order, created_at, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+                    };
+                    let changed = tx.execute(
+                        sql,
+                        params![
+                            id,
+                            role,
+                            host,
+                            i64::from(port),
+                            username,
+                            preset.log_root.trim(),
+                            preset.default_dir.trim(),
+                            preset.note.trim(),
+                            preset.sort_order,
+                            created_at,
+                            updated_at,
+                        ],
+                    )?;
+                    report.board_presets_imported += changed;
+                }
+
+                if overwrite {
+                    let mut stale_keys: Vec<String> = Vec::new();
+                    {
+                        let mut stmt = tx.prepare(
+                            "SELECT secret_key FROM device_secrets WHERE secret_key LIKE 'board_preset:%:password'",
+                        )?;
+                        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                        for key in rows.flatten() {
+                            let extracted_id = key
+                                .strip_prefix("board_preset:")
+                                .and_then(|rest| rest.strip_suffix(":password"));
+                            if !extracted_id.is_some_and(|pid| retained_secret_ids.contains(pid)) {
+                                stale_keys.push(key);
+                            }
+                        }
+                    }
+                    for key in stale_keys {
+                        self.delete_secret_locked(&tx, &key)?;
+                    }
+                }
+            }
+        }
+
         tx.commit()?;
         Ok(report)
     }
@@ -886,6 +1027,7 @@ mod tests {
                 highlight_rules: false,
                 mqtt: false,
                 web_shortcuts: false,
+                board_presets: false,
             })
             .unwrap();
         assert_eq!(partial.devices.len(), 1);
@@ -938,6 +1080,7 @@ mod tests {
                         highlight_rules: false,
                         mqtt: false,
                         web_shortcuts: false,
+                        board_presets: false,
                     },
                     mode: BundleImportMode::Overwrite,
                 },
@@ -1099,5 +1242,158 @@ mod tests {
         let cam = imported.iter().find(|s| s.label == "前视相机").unwrap();
         assert_eq!(cam.device_id.as_deref(), Some(dst_dev.id.as_str()));
         assert_eq!(cam.host, "192.168.123.18");
+    }
+
+    #[test]
+    fn team_bundle_board_presets_strip_passwords_and_import() {
+        let src_dir = tempdir().unwrap();
+        let src = Storage::open(src_dir.path()).unwrap();
+
+        src.upsert_board_preset(crate::storage::models::UpsertBoardPresetInput {
+            id: Some("bp-custom-rk".into()),
+            role: "RK3588".into(),
+            host: "192.168.10.20".into(),
+            port: Some(2222),
+            username: "firefly".into(),
+            password: Some("super-secret-board-pw".into()),
+            log_root: Some("/var/log/rk".into()),
+            default_dir: Some("/home/firefly".into()),
+            note: Some("算力板".into()),
+            sort_order: Some(10),
+        })
+        .unwrap();
+
+        let bundle = src.export_team_bundle().unwrap();
+        let json = serde_json::to_string(&bundle).unwrap();
+        assert!(!json.contains("super-secret-board-pw"));
+
+        let dst_dir = tempdir().unwrap();
+        let dst = Storage::open(dst_dir.path()).unwrap();
+        let report = dst
+            .import_team_bundle_with_options(
+                bundle,
+                BundleImportOptions {
+                    sections: BundleSections::default(),
+                    mode: BundleImportMode::Merge,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.board_presets_imported, 1);
+
+        let dst_list = dst.list_board_presets().unwrap();
+        let rk = dst_list.iter().find(|p| p.id == "bp-custom-rk").unwrap();
+        assert_eq!(rk.role, "RK3588");
+        assert_eq!(rk.port, 2222);
+        assert!(rk.password.is_empty());
+        assert_eq!(rk.note, "算力板");
+    }
+
+    #[test]
+    fn team_bundle_board_presets_overwrite_prunes_orphaned_secrets_and_protects_legacy_json() {
+        let dst_dir = tempdir().unwrap();
+        let dst = Storage::open(dst_dir.path()).unwrap();
+
+        // Give local defaults local passwords
+        dst.upsert_board_preset(crate::storage::models::UpsertBoardPresetInput {
+            id: Some("bp-def-unitree".into()),
+            role: "Unitree".into(),
+            host: "192.168.123.18".into(),
+            port: Some(22),
+            username: "unitree".into(),
+            password: Some("old-unitree-pw".into()),
+            log_root: None,
+            default_dir: None,
+            note: None,
+            sort_order: Some(0),
+        })
+        .unwrap();
+        dst.upsert_board_preset(crate::storage::models::UpsertBoardPresetInput {
+            id: Some("bp-def-orin".into()),
+            role: "Orin".into(),
+            host: "192.168.123.161".into(),
+            port: Some(22),
+            username: "unitree".into(),
+            password: Some("keep-orin-pw".into()),
+            log_root: None,
+            default_dir: None,
+            note: None,
+            sort_order: Some(1),
+        })
+        .unwrap();
+
+        // 1) Legacy bundle JSON without `boardPresets` section must NOT wipe local presets on Overwrite
+        let legacy_json = r#"{
+            "version": 2,
+            "exportedAt": "2026-10-01T00:00:00Z",
+            "includedSections": ["bookmarks"],
+            "groups": [],
+            "devices": [],
+            "bookmarks": [],
+            "snippets": [],
+            "highlightRules": []
+        }"#;
+        let legacy_bundle: TeamInventoryBundle = serde_json::from_str(legacy_json).unwrap();
+        dst.import_team_bundle_with_options(
+            legacy_bundle,
+            BundleImportOptions {
+                sections: BundleSections::default(),
+                mode: BundleImportMode::Overwrite,
+            },
+        )
+        .unwrap();
+        assert_eq!(dst.list_board_presets().unwrap().len(), 3);
+
+        // 2) Overwrite bundle containing bp-def-orin (same host/user), bp-def-erc (changed host),
+        //    and a forged `password` field (must NEVER be persisted!), while omitting bp-def-unitree.
+        let overwrite_json = r#"{
+            "version": 2,
+            "exportedAt": "2026-12-01T00:00:00Z",
+            "includedSections": ["boardPresets"],
+            "boardPresets": [
+                {
+                    "id": "bp-def-orin",
+                    "role": "Orin-Updated",
+                    "host": "192.168.123.161",
+                    "port": 22,
+                    "username": "unitree",
+                    "password": "forged-must-ignore",
+                    "sortOrder": 0
+                },
+                {
+                    "id": "bp-custom-new",
+                    "role": "Jetson",
+                    "host": "192.168.50.10",
+                    "port": 2222,
+                    "username": "nvidia",
+                    "password": "forged-must-ignore",
+                    "sortOrder": 1
+                }
+            ]
+        }"#;
+        let overwrite_bundle: TeamInventoryBundle = serde_json::from_str(overwrite_json).unwrap();
+        let report = dst
+            .import_team_bundle_with_options(
+                overwrite_bundle,
+                BundleImportOptions {
+                    sections: BundleSections::default(),
+                    mode: BundleImportMode::Overwrite,
+                },
+            )
+            .unwrap();
+        assert_eq!(report.board_presets_imported, 2);
+
+        let after_overwrite = dst.list_board_presets().unwrap();
+        assert_eq!(after_overwrite.len(), 2);
+        // Same ID & same host/user keeps local password
+        let orin = after_overwrite.iter().find(|p| p.id == "bp-def-orin").unwrap();
+        assert_eq!(orin.password, "keep-orin-pw");
+        // Forged password in JSON is never written to device_secrets
+        let jetson = after_overwrite.iter().find(|p| p.id == "bp-custom-new").unwrap();
+        assert!(jetson.password.is_empty());
+
+        // Restoring defaults after Overwrite must NOT resurrect deleted bp-def-unitree's old password
+        let after_reset = dst.reset_default_board_presets().unwrap();
+        let unitree = after_reset.iter().find(|p| p.id == "bp-def-unitree").unwrap();
+        assert!(unitree.password.is_empty());
     }
 }

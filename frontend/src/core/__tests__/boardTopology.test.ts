@@ -2,15 +2,18 @@ import { describe, expect, it } from "vitest";
 import {
   buildSshCommand,
   buildUniqueBoardName,
+  findMatchingBoardPreset,
   findSameEndpointDevices,
+  formatPresetEndpoint,
   getBoardShortLabel,
   isCompanionBoard,
   partitionExternalJumpCandidates,
+  rankBoardPresetsForHost,
   resolveDockHostId,
   resolveRobotBoardGroup,
   suggestQuickBoardPresets,
 } from "../../features/chrome/boardTopology";
-import type { DeviceRecord } from "../types";
+import type { BoardPresetRecord, DeviceRecord } from "../types";
 
 function makeDevice(
   overrides: Partial<DeviceRecord> & { id: string; name: string },
@@ -230,5 +233,130 @@ describe("boardTopology (MIGRATION_005 explicit hostDeviceId decoupling)", () =>
 
     expect(suggestQuickBoardPresets(erc)[0].role).toBe("Unitree");
     expect(suggestQuickBoardPresets(unitree)[0].role).toBe("ERC");
+  });
+
+  it("ranks user-configured presets by demoting host/already-attached endpoints while keeping order", () => {
+    const host = makeDevice({
+      id: "erc",
+      name: "Robot-01",
+      host: "192.168.123.162",
+      username: "erc",
+    });
+    const attachedUnitree = makeDevice({
+      id: "u",
+      name: "Robot-01 · Unitree",
+      host: "192.168.123.18",
+      username: "unitree",
+      hostDeviceId: "erc",
+      boardRole: "Unitree",
+    });
+    const presets: BoardPresetRecord[] = [
+      {
+        id: "bp-1",
+        role: "Unitree",
+        host: "192.168.123.18",
+        port: 22,
+        username: "unitree",
+        password: "123",
+        logRoot: "",
+        defaultDir: "",
+        note: "",
+        sortOrder: 0,
+        createdAt: "",
+        updatedAt: "",
+      },
+      {
+        id: "bp-2",
+        role: "Orin",
+        host: "192.168.123.161",
+        port: 22,
+        username: "unitree",
+        password: "",
+        logRoot: "",
+        defaultDir: "",
+        note: "",
+        sortOrder: 1,
+        createdAt: "",
+        updatedAt: "",
+      },
+      {
+        id: "bp-3",
+        role: "ERC",
+        host: "192.168.123.162",
+        port: 22,
+        username: "erc",
+        password: "",
+        logRoot: "",
+        defaultDir: "",
+        note: "",
+        sortOrder: 2,
+        createdAt: "",
+        updatedAt: "",
+      },
+    ];
+
+    const ranked = rankBoardPresetsForHost(host, [attachedUnitree], presets);
+    expect(ranked.map((r) => r.role)).toEqual(["Orin", "Unitree", "ERC"]);
+    expect(ranked[0].alreadyUsed).toBe(false);
+    expect(ranked[1].alreadyUsed).toBe(true);
+    expect(ranked[2].matchesHost).toBe(true);
+
+    const matched = findMatchingBoardPreset(ranked, {
+      role: "orin",
+      host: "192.168.123.161",
+      port: 22,
+      username: "unitree",
+    });
+    expect(matched?.id).toBe("bp-2");
+
+    // Duplicate role names get disambiguated with endpoint, and IPv6 non-22 port uses brackets
+    expect(formatPresetEndpoint("fe80::1", 22)).toBe("fe80::1");
+    expect(formatPresetEndpoint("fe80::1", 2222)).toBe("[fe80::1]:2222");
+
+    const dupPresets: BoardPresetRecord[] = [
+      {
+        id: "bp-r1",
+        role: "Orin",
+        host: "192.168.123.161",
+        port: 22,
+        username: "root",
+        password: "",
+        logRoot: "",
+        defaultDir: "",
+        note: "",
+        sortOrder: 0,
+        createdAt: "",
+        updatedAt: "",
+      },
+      {
+        id: "bp-r2",
+        role: "Orin",
+        host: "fe80::1",
+        port: 2222,
+        username: "root",
+        password: "",
+        logRoot: "",
+        defaultDir: "",
+        note: "",
+        sortOrder: 1,
+        createdAt: "",
+        updatedAt: "",
+      },
+    ];
+    const dupRanked = rankBoardPresetsForHost(host, [], dupPresets);
+    expect(dupRanked.map((p) => p.label)).toEqual([
+      "Orin · 192.168.123.161",
+      "Orin · [fe80::1]:2222",
+    ]);
+
+    // Empty username normalizes to "root" when matching presets
+    expect(
+      findMatchingBoardPreset(dupRanked, {
+        role: "Orin",
+        host: "192.168.123.161",
+        port: 22,
+        username: "",
+      })?.id,
+    ).toBe("bp-r1");
   });
 });

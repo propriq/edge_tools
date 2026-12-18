@@ -199,6 +199,7 @@ export const useWorkbenchStore = create<WorkbenchState>()((...a) => {
           webShortcuts: boot.webShortcuts ?? [],
           snippets: boot.snippets,
           highlightRules: boot.highlightRules,
+          boardPresets: boot.boardPresets ?? [],
           prefs: boot.preferences,
           transfers: boot.transfers,
           runtimes: rtMap,

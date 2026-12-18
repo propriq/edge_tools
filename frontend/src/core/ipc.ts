@@ -451,6 +451,13 @@ export const api = {
   deleteHighlightRule: (id: string) => call<void>("highlight_rule_delete", { id }),
   resetDefaultHighlightRules: () =>
     call<HighlightRule[]>("highlight_rules_reset_defaults"),
+  upsertBoardPreset: (input: import("./types").UpsertBoardPresetInput) =>
+    call<import("./types").BoardPresetRecord>("board_preset_upsert", { input }),
+  deleteBoardPreset: (id: string) => call<void>("board_preset_delete", { id }),
+  reorderBoardPresets: (ids: string[]) =>
+    call<import("./types").BoardPresetRecord[]>("board_presets_reorder", { ids }),
+  resetDefaultBoardPresets: () =>
+    call<import("./types").BoardPresetRecord[]>("board_presets_reset_defaults"),
   exportTeamBundle: (sections?: BundleSections) =>
     call<TeamInventoryBundle>("team_bundle_export", { sections }),
   importTeamBundle: (bundle: TeamInventoryBundle, options?: BundleImportOptions) =>

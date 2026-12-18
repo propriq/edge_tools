@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   Columns2,
+  Info,
   Laptop,
   Pencil,
   Plus,
@@ -14,12 +15,16 @@ import {
   resolveJumpChain,
 } from "../../core/deviceAccent";
 import { describeRuntime } from "../../core/runtimeHelpers";
-import type { DeviceRecord, DeviceRuntimeSnapshot } from "../../core/types";
+import type {
+  BoardPresetRecord,
+  DeviceRecord,
+  DeviceRuntimeSnapshot,
+} from "../../core/types";
 import { JumpHostPicker } from "../devices/JumpHostPicker";
-import { BoardQuickAddForm } from "./BoardQuickAddForm";
+import { BoardQuickAddForm, type FullBoardModalDraft } from "./BoardQuickAddForm";
 import {
   getBoardShortLabel,
-  suggestQuickBoardPresets,
+  rankBoardPresetsForHost,
   type RobotBoardGroup,
 } from "./boardTopology";
 
@@ -27,16 +32,18 @@ interface TopologyDiagramProps {
   activeDevice: DeviceRecord;
   boardGroup: RobotBoardGroup;
   allDevices: readonly DeviceRecord[];
+  boardPresets: readonly BoardPresetRecord[];
   runtimes: Record<string, DeviceRuntimeSnapshot>;
   isFlowing: boolean;
   isConnecting: boolean;
   onChangeHostJump: (nextJumpId: string | null) => Promise<void>;
   onSaveBoardIp: (board: DeviceRecord, rawInput: string) => Promise<void>;
   onSelectDevice: (deviceId: string, closeAfter: boolean) => void;
-  onEditDevice: (deviceId: string) => void;
+  onEditDevice: (deviceId: string, opts?: { openAdvanced?: boolean }) => void;
   onOpenSideBySideTerminal: (targetBoard: DeviceRecord) => void;
   onBoardCreated: () => void;
-  onOpenFullAddBoard: (draftRole: string, draftHost: string) => void;
+  onOpenFullAddBoard: (draft: FullBoardModalDraft) => void;
+  onManageBoardPresets: () => void;
 }
 
 function statusDotClass(dotClass: string): string {
@@ -69,6 +76,7 @@ export function TopologyDiagram({
   activeDevice,
   boardGroup,
   allDevices,
+  boardPresets,
   runtimes,
   isFlowing,
   isConnecting,
@@ -79,6 +87,7 @@ export function TopologyDiagram({
   onOpenSideBySideTerminal,
   onBoardCreated,
   onOpenFullAddBoard,
+  onManageBoardPresets,
 }: TopologyDiagramProps) {
   const { host, companions } = boardGroup;
   const isCompanionActive = activeDevice.id !== host.id;
@@ -95,12 +104,15 @@ export function TopologyDiagram({
   );
   const immediateExtHop =
     externalHops.length > 0 ? externalHops[externalHops.length - 1] : null;
-  const quickPresets = useMemo(() => suggestQuickBoardPresets(host), [host]);
+  const quickPresets = useMemo(
+    () => rankBoardPresetsForHost(host, companions, boardPresets),
+    [host, companions, boardPresets],
+  );
 
   useEffect(() => {
     setEditingIpBoardId(null);
     setAddingBoard(false);
-  }, [host.id]);
+  }, [host.id, host.kind]);
 
   useEffect(() => {
     if (!editingIpBoardId) return undefined;
@@ -261,10 +273,13 @@ export function TopologyDiagram({
     );
   };
 
+  const firstUnusedPreset = quickPresets.find((p) => !p.alreadyUsed);
   const addButtonLabel =
     companions.length > 0
       ? "添加更多机内板卡"
-      : `挂接内网 ${quickPresets[0]?.role || "板卡"}`;
+      : firstUnusedPreset?.role
+        ? `挂接内网 ${firstUnusedPreset.role}`
+        : "挂接机内板卡";
 
   return (
     <div className="tp-diag">
@@ -384,30 +399,47 @@ export function TopologyDiagram({
         {addingBoard ? (
           <BoardQuickAddForm
             hostDevice={host}
+            companions={companions}
             onCancel={() => setAddingBoard(false)}
             onCreated={() => {
               setAddingBoard(false);
               onBoardCreated();
             }}
-            onOpenFullModal={(draftRole, draftHost) => {
+            onOpenFullModal={(draft) => {
               setAddingBoard(false);
-              onOpenFullAddBoard(draftRole, draftHost);
+              onOpenFullAddBoard(draft);
             }}
+            onManagePresets={onManageBoardPresets}
           />
-        ) : (
-          host.kind !== "jump" && (
+        ) : host.kind === "jump" ? (
+          <div className="tp-jump-hint">
+            <Info className="ic xs" />
+            <span>
+              {companions.length > 0
+                ? "当前为跳板机类型，无法继续添加机内板卡"
+                : "跳板机类型不支持挂接机内板卡"}
+            </span>
             <button
               type="button"
-              className="tp-bnode-add"
-              onClick={() => {
-                setEditingIpBoardId(null);
-                setAddingBoard(true);
-              }}
+              className="tp-jump-hint-act"
+              onClick={() => onEditDevice(host.id, { openAdvanced: true })}
+              title="打开编辑弹窗并展开高级选项，将设备类型改为「远端设备 (SSH)」后即可挂接机内板卡"
             >
-              <Plus className="ic xs" />
-              <span>{addButtonLabel}</span>
+              改为远端设备
             </button>
-          )
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="tp-bnode-add"
+            onClick={() => {
+              setEditingIpBoardId(null);
+              setAddingBoard(true);
+            }}
+          >
+            <Plus className="ic xs" />
+            <span>{addButtonLabel}</span>
+          </button>
         )}
       </div>
     </div>

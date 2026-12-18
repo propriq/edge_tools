@@ -1121,26 +1121,65 @@ body.is-dragging-dv .dpill:hover .dpill-flip-alt {
 .tp-bnode-add:hover {
   border-color: var(--dock-topo-fg); color: var(--dock-topo-fg); background: var(--dock-topo-bg);
 }
+.tp-jump-hint {
+  margin-top: 7px; padding: 6px 9px; border-radius: 8.5px;
+  border: 1px dashed var(--line-strong); background: var(--bg-muted);
+  color: var(--fg-3); font-size: 10.5px; line-height: 1.35;
+  display: flex; align-items: center; gap: 6px;
+}
+.tp-jump-hint > span { flex: 1; min-width: 0; }
+.tp-jump-hint-act {
+  flex-shrink: 0; height: 20px; padding: 0 7px; border-radius: 5.5px;
+  border: 1px solid var(--line-strong); background: var(--bg-surface);
+  color: var(--fg-2); font-size: 10.5px; font-weight: 540; cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out),
+              background var(--dur-fast) var(--ease-out);
+}
+.tp-jump-hint-act:hover {
+  border-color: var(--dock-topo-fg); color: var(--dock-topo-fg); background: var(--dock-topo-bg);
+}
 .tp-draft-board {
   margin-top: 7px; padding: 8px; border-radius: 9.5px;
   border: 1px dashed var(--dock-topo-fg); background: var(--bg-muted);
   display: flex; flex-direction: column; gap: 6px;
 }
 :root[data-theme-mode="dark"] .tp-draft-board { background: rgba(0, 0, 0, 0.24); }
-.tp-draft-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.tp-draft-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
+.tp-draft-head-ops { display: inline-flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.tp-qadd-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; padding: 0; border-radius: 5px; border: 0;
+  background: transparent; color: var(--fg-3); flex-shrink: 0; cursor: pointer;
+}
+.tp-qadd-icon:hover { background: var(--bg-hover); color: var(--fg); }
 .tp-qadd-full {
   display: inline-flex; align-items: center; gap: 2px; height: 20px; padding: 0 5px;
   border-radius: 5px; border: 0; background: transparent; color: var(--fg-3); font-size: 10.5px; flex-shrink: 0;
 }
 .tp-qadd-full:hover { background: var(--bg-hover); color: var(--fg); }
-.tp-presets { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.tp-presets { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; }
+.tp-presets-empty { font-size: 10.5px; color: var(--fg-3); line-height: 20px; }
 .tp-preset-chip {
   height: 20px; padding: 0 7.5px; border-radius: 999px;
   border: 1px solid var(--line); background: var(--bg-surface);
   color: var(--fg-2); font-size: 10px; font-weight: 540;
-  transition: border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+  display: inline-flex; align-items: center; gap: 3.5px;
+  transition: border-color var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out),
+              background var(--dur-fast) var(--ease-out),
+              opacity var(--dur-fast) var(--ease-out);
 }
 .tp-preset-chip:hover { border-color: var(--dock-topo-fg); color: var(--dock-topo-fg); }
+.tp-preset-chip.is-on {
+  border-color: var(--dock-topo-fg);
+  background: var(--dock-topo-bg);
+  color: var(--dock-topo-fg);
+  font-weight: 600;
+}
+.tp-preset-chip.is-used:not(.is-on) { opacity: 0.56; }
+.tp-preset-chip.is-used:hover { opacity: 0.92; }
+.tp-preset-key { width: 9px; height: 9px; opacity: 0.72; flex-shrink: 0; }
 .tp-qadd-grid { display: grid; grid-template-columns: 0.9fr 1.1fr; gap: 5px; }
 .tp-qadd-hint {
   font-size: 10px; line-height: 1.4; color: var(--fg-3);
@@ -1149,6 +1188,17 @@ body.is-dragging-dv .dpill:hover .dpill-flip-alt {
   font-family: var(--font-mono); font-size: 10px; color: var(--fg-2);
 }
 .tp-qadd-foot { display: flex; align-items: center; gap: 6px; padding-top: 1px; }
+.tp-qadd-save-preset {
+  display: inline-flex; align-items: center; gap: 3px; height: 22px; padding: 0 6px;
+  border-radius: 6px; border: 1px dashed var(--line-strong); background: transparent;
+  color: var(--fg-2); font-size: 10.5px; font-weight: 520; cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out),
+              background var(--dur-fast) var(--ease-out);
+}
+.tp-qadd-save-preset:hover {
+  border-color: var(--dock-topo-fg); color: var(--dock-topo-fg); background: var(--dock-topo-bg);
+}
 
 /* Actionable connection / hop diagnostic banner */
 .tp-err-note {

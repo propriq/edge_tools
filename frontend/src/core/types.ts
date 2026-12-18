@@ -510,6 +510,35 @@ export interface DevWebBarBootstrap {
   platform: string;
 }
 
+export interface BoardPresetRecord {
+  id: string;
+  role: string;
+  host: string;
+  port: number;
+  username: string;
+  password?: string;
+  logRoot: string;
+  defaultDir: string;
+  note: string;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface UpsertBoardPresetInput {
+  id?: string | null;
+  role: string;
+  host: string;
+  port?: number;
+  username: string;
+  /** Omit (undefined) to preserve existing password on edit; pass "" to clear */
+  password?: string;
+  logRoot?: string;
+  defaultDir?: string;
+  note?: string;
+  sortOrder?: number;
+}
+
 export interface BundleSections {
   devices: boolean;
   bookmarks: boolean;
@@ -517,6 +546,7 @@ export interface BundleSections {
   highlightRules: boolean;
   mqtt: boolean;
   webShortcuts: boolean;
+  boardPresets: boolean;
 }
 
 export type BundleImportMode = "merge" | "overwrite";
@@ -535,6 +565,7 @@ export interface BundleImportReport {
   mqttBrokersImported: number;
   mqttSubscriptionsImported: number;
   webShortcutsImported?: number;
+  boardPresetsImported?: number;
 }
 
 export interface TeamInventoryBundle {
@@ -549,6 +580,7 @@ export interface TeamInventoryBundle {
   mqttBrokers?: MqttBrokerRecord[];
   mqttSubscriptions?: MqttSubscriptionRecord[];
   webShortcuts?: WebShortcutRecord[];
+  boardPresets?: BoardPresetRecord[];
 }
 
 export interface BootstrapPayload {
@@ -558,6 +590,7 @@ export interface BootstrapPayload {
   webShortcuts?: WebShortcutRecord[];
   snippets: TerminalSnippet[];
   highlightRules: HighlightRule[];
+  boardPresets?: BoardPresetRecord[];
   preferences: AppPreferences;
   runtimes: DeviceRuntimeSnapshot[];
   poolStats: RuntimePoolStats;

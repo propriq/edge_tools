@@ -2,7 +2,7 @@ import {
   getDownstreamDevices,
   resolveJumpChain,
 } from "../../core/deviceAccent";
-import type { DeviceRecord } from "../../core/types";
+import type { BoardPresetRecord, DeviceRecord } from "../../core/types";
 
 export interface RobotBoardGroup {
   /** The host board owning the single top-bar capsule and external connection profiles */
@@ -20,7 +20,15 @@ export interface QuickBoardPreset {
   label: string;
   role: string;
   host: string;
+  port: number;
   username: string;
+  password: string;
+  logRoot: string;
+  defaultDir: string;
+  note: string;
+  /** True when the host itself or an already-attached companion shares this endpoint */
+  alreadyUsed?: boolean;
+  matchesHost?: boolean;
 }
 
 /**
@@ -303,14 +311,117 @@ export function buildSshCommand(
   return parts.join(" ");
 }
 
+function normalizeEndpointKey(host: string, port?: number | null): string {
+  const cleanHost = host.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (!cleanHost) return "";
+  const effectivePort = port && port > 0 ? port : 22;
+  return `${cleanHost}:${effectivePort}`;
+}
+
+export function formatPresetEndpoint(host: string, port?: number | null): string {
+  const cleanHost = host.trim().replace(/^\[|\]$/g, "");
+  const effectivePort = port && port > 0 ? port : 22;
+  if (effectivePort === 22) return cleanHost;
+  return cleanHost.includes(":") ? `[${cleanHost}]:${effectivePort}` : `${cleanHost}:${effectivePort}`;
+}
+
+function deviceEndpointKey(device: DeviceRecord): string {
+  const activeRoute = device.routes.find((r) => r.isActive);
+  const host = (activeRoute?.host || device.host || "").trim();
+  const port = activeRoute?.port ?? device.port ?? 22;
+  return normalizeEndpointKey(host, port);
+}
+
 /**
- * Context-aware symmetric quick presets when adding an internal companion board:
- * - From an ERC / outer host: offers Unitree 123-subnet boards first.
- * - From a direct 123-subnet Unitree host: offers internal ERC first.
+ * Formats a compact, readable preset chip label without truncating into cryptic `.tail` only.
+ * Shows `role` alone when unique, or `role · host` when multiple presets share the same role name.
+ */
+function buildPresetChipLabel(
+  preset: Pick<BoardPresetRecord, "role" | "host" | "port">,
+  roleCounts: Map<string, number>,
+): string {
+  const role = preset.role.trim();
+  const duplicateRole = (roleCounts.get(role.toLowerCase()) ?? 0) > 1;
+  if (!duplicateRole) return role;
+  return `${role} · ${formatPresetEndpoint(preset.host, preset.port)}`;
+}
+
+/**
+ * Ranks user-configured board presets for a specific host device:
+ * - Preserves the user's configured order among unused presets.
+ * - Softly demotes presets matching the host's own endpoint or an already-attached companion board
+ *   so the default pre-fill naturally selects the next unattached board without hiding any preset.
+ */
+export function rankBoardPresetsForHost(
+  hostDevice: DeviceRecord,
+  companions: readonly DeviceRecord[],
+  presets: readonly BoardPresetRecord[],
+): QuickBoardPreset[] {
+  const hostKey = deviceEndpointKey(hostDevice);
+  const companionKeys = new Set(companions.map(deviceEndpointKey).filter(Boolean));
+  const roleCounts = new Map<string, number>();
+  for (const p of presets) {
+    const key = p.role.trim().toLowerCase();
+    roleCounts.set(key, (roleCounts.get(key) ?? 0) + 1);
+  }
+
+  const enriched: QuickBoardPreset[] = presets.map((p) => {
+    const endpointKey = normalizeEndpointKey(p.host, p.port);
+    const matchesHost = Boolean(endpointKey && endpointKey === hostKey);
+    const alreadyUsed = Boolean(endpointKey && (matchesHost || companionKeys.has(endpointKey)));
+    return {
+      id: p.id,
+      label: buildPresetChipLabel(p, roleCounts),
+      role: p.role,
+      host: p.host,
+      port: p.port || 22,
+      username: p.username,
+      password: p.password ?? "",
+      logRoot: p.logRoot ?? "",
+      defaultDir: p.defaultDir ?? "",
+      note: p.note ?? "",
+      alreadyUsed,
+      matchesHost,
+    };
+  });
+
+  const unused = enriched.filter((item) => !item.alreadyUsed);
+  const used = enriched.filter((item) => item.alreadyUsed);
+  return [...unused, ...used];
+}
+
+/**
+ * Finds a preset whose role + endpoint + username matches the current quick-add draft.
+ */
+export function findMatchingBoardPreset(
+  presets: readonly QuickBoardPreset[],
+  draft: { role: string; host: string; port?: number; username: string },
+): QuickBoardPreset | null {
+  const cleanRole = draft.role.trim().toLowerCase();
+  const cleanUser = (draft.username.trim() || "root").toLowerCase();
+  const endpointKey = normalizeEndpointKey(draft.host, draft.port ?? 22);
+  if (!cleanRole || !endpointKey) return null;
+  return (
+    presets.find(
+      (p) =>
+        p.role.trim().toLowerCase() === cleanRole &&
+        normalizeEndpointKey(p.host, p.port) === endpointKey &&
+        (p.username.trim() || "root").toLowerCase() === cleanUser,
+    ) ?? null
+  );
+}
+
+/**
+ * Fallback helper kept for unit tests and contexts where user presets are not passed.
  */
 export function suggestQuickBoardPresets(
   parentDevice: DeviceRecord,
+  userPresets?: readonly BoardPresetRecord[],
+  companions: readonly DeviceRecord[] = [],
 ): QuickBoardPreset[] {
+  if (userPresets) {
+    return rankBoardPresetsForHost(parentDevice, companions, userPresets);
+  }
   const activeRoute = parentDevice.routes.find((r) => r.isActive);
   const host = (activeRoute?.host || parentDevice.host || "").trim();
   const looksLikeUnitree =
@@ -319,36 +430,56 @@ export function suggestQuickBoardPresets(
   if (looksLikeUnitree) {
     return [
       {
-        id: "erc",
-        label: "ERC 内网",
+        id: "bp-def-erc",
+        label: "ERC",
         role: "ERC",
         host: "192.168.123.162",
+        port: 22,
         username: "erc",
+        password: "",
+        logRoot: "",
+        defaultDir: "",
+        note: "",
       },
       {
-        id: "orin",
-        label: "Orin 感知",
+        id: "bp-def-orin",
+        label: "Orin",
         role: "Orin",
         host: "192.168.123.161",
+        port: 22,
         username: "unitree",
+        password: "",
+        logRoot: "",
+        defaultDir: "",
+        note: "",
       },
     ];
   }
 
   return [
     {
-      id: "unitree-mcu",
-      label: "Unitree .123.18",
+      id: "bp-def-unitree",
+      label: "Unitree",
       role: "Unitree",
       host: "192.168.123.18",
+      port: 22,
       username: "unitree",
+      password: "",
+      logRoot: "",
+      defaultDir: "",
+      note: "",
     },
     {
-      id: "unitree-orin",
-      label: "Orin .123.161",
+      id: "bp-def-orin",
+      label: "Orin",
       role: "Orin",
       host: "192.168.123.161",
+      port: 22,
       username: "unitree",
+      password: "",
+      logRoot: "",
+      defaultDir: "",
+      note: "",
     },
   ];
 }

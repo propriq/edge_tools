@@ -264,6 +264,85 @@ pub struct UpsertWebShortcutInput {
     pub sort_order: Option<i64>,
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardPresetRecord {
+    pub id: String,
+    pub role: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+    #[serde(default)]
+    pub log_root: String,
+    #[serde(default)]
+    pub default_dir: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl std::fmt::Debug for BoardPresetRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoardPresetRecord")
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &if self.password.is_empty() { "" } else { "***" })
+            .field("log_root", &self.log_root)
+            .field("default_dir", &self.default_dir)
+            .field("note", &self.note)
+            .field("sort_order", &self.sort_order)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertBoardPresetInput {
+    pub id: Option<String>,
+    pub role: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub username: String,
+    pub password: Option<String>,
+    pub log_root: Option<String>,
+    pub default_dir: Option<String>,
+    pub note: Option<String>,
+    pub sort_order: Option<i64>,
+}
+
+impl std::fmt::Debug for UpsertBoardPresetInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let masked_pwd = self
+            .password
+            .as_deref()
+            .map(|p| if p.is_empty() { "" } else { "***" });
+        f.debug_struct("UpsertBoardPresetInput")
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &masked_pwd)
+            .field("log_root", &self.log_root)
+            .field("default_dir", &self.default_dir)
+            .field("note", &self.note)
+            .field("sort_order", &self.sort_order)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BundleSections {
@@ -279,6 +358,8 @@ pub struct BundleSections {
     pub mqtt: bool,
     #[serde(default = "default_true")]
     pub web_shortcuts: bool,
+    #[serde(default = "default_true")]
+    pub board_presets: bool,
 }
 
 fn default_true() -> bool {
@@ -294,6 +375,7 @@ impl Default for BundleSections {
             highlight_rules: true,
             mqtt: true,
             web_shortcuts: true,
+            board_presets: true,
         }
     }
 }
@@ -327,6 +409,8 @@ pub struct BundleImportReport {
     pub mqtt_subscriptions_imported: usize,
     #[serde(default)]
     pub web_shortcuts_imported: usize,
+    #[serde(default)]
+    pub board_presets_imported: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -352,6 +436,8 @@ pub struct TeamInventoryBundle {
     pub mqtt_subscriptions: Vec<MqttSubscriptionRecord>,
     #[serde(default)]
     pub web_shortcuts: Vec<WebShortcutRecord>,
+    #[serde(default)]
+    pub board_presets: Vec<BoardPresetRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

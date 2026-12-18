@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   Bookmark,
   Copy,
+  Cpu,
   Database,
   FolderOpen,
   Highlighter,
@@ -30,6 +31,7 @@ import type { HighlightTone } from "../../core/types";
 import { DOCK_DENSITY_PRESETS } from "../chrome/dockTelemetry";
 import { useWorkbenchStore } from "../../store/useWorkbenchStore";
 import { AboutUpdateSection } from "./AboutUpdateSection";
+import { BoardPresetsSection } from "./BoardPresetsSection";
 import { TeamBundleSection } from "./TeamBundleSection";
 
 const TONES: Array<{ id: HighlightTone; label: string }> = [
@@ -82,6 +84,7 @@ export function SettingsModal() {
   const webShortcuts = useWorkbenchStore((s) => s.webShortcuts);
   const snippets = useWorkbenchStore((s) => s.snippets);
   const highlightRules = useWorkbenchStore((s) => s.highlightRules);
+  const boardPresetsCount = useWorkbenchStore((s) => s.boardPresets.length);
 
   const updatePrefs = useWorkbenchStore((s) => s.updatePrefs);
   const upsertBookmark = useWorkbenchStore((s) => s.upsertBookmark);
@@ -124,6 +127,7 @@ export function SettingsModal() {
     { id: "bookmarks", label: "目录书签", icon: <Bookmark className="ic xs" />, count: bookmarks.length },
     { id: "snippets", label: "常用命令", icon: <Terminal className="ic xs" />, count: snippets.length },
     { id: "highlights", label: "关键字高亮", icon: <Highlighter className="ic xs" />, count: highlightRules.length },
+    { id: "boardPresets", label: "板卡预置", icon: <Cpu className="ic xs" />, count: boardPresetsCount },
     { id: "connection", label: "日志与连接", icon: <Sliders className="ic xs" /> },
     { id: "team", label: "导入与导出", icon: <ArrowLeftRight className="ic xs" /> },
     { id: "about", label: "关于与更新", icon: <Info className="ic xs" />, badgeDot: updateHasNew },
@@ -723,6 +727,8 @@ export function SettingsModal() {
               </div>
             )}
 
+            {tab === "boardPresets" && <BoardPresetsSection />}
+
             {tab === "connection" && (
               <>
                 <div className="set-sec">
@@ -925,6 +931,7 @@ export function SettingsModal() {
                     webShortcuts: webShortcuts.length,
                     snippets: snippets.length,
                     highlightRules: highlightRules.length,
+                    boardPresets: boardPresetsCount,
                   }}
                   reloadInventory={reloadInventory}
                   toast={toast}

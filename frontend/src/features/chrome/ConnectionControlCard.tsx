@@ -46,6 +46,7 @@ export function ConnectionControlCard({
   onClose,
 }: ConnectionControlCardProps) {
   const devices = useWorkbenchStore((s) => s.devices);
+  const boardPresets = useWorkbenchStore((s) => s.boardPresets);
   const runtimes = useWorkbenchStore((s) => s.runtimes);
   const poolStats = useWorkbenchStore((s) => s.poolStats);
   const rt = runtimes[device.id];
@@ -401,6 +402,7 @@ export function ConnectionControlCard({
           activeDevice={device}
           boardGroup={boardGroup}
           allDevices={devices}
+          boardPresets={boardPresets}
           runtimes={runtimes}
           isFlowing={isFlowing}
           isConnecting={isConnecting}
@@ -410,21 +412,34 @@ export function ConnectionControlCard({
             if (closeAfter) onClose?.();
             void selectDevice(targetId);
           }}
-          onEditDevice={(targetId) => {
+          onEditDevice={(targetId, opts) => {
             onClose?.();
-            setDeviceModal({ open: true, editId: targetId });
+            setDeviceModal({
+              open: true,
+              editId: targetId,
+              openAdvanced: opts?.openAdvanced,
+            });
           }}
           onOpenSideBySideTerminal={openSideBySideTerminal}
           onBoardCreated={() => onClose?.()}
-          onOpenFullAddBoard={(draftRole, draftHost) => {
+          onOpenFullAddBoard={(draft) => {
             onClose?.();
             setDeviceModal({
               open: true,
               defaultGroupId: host.groupId,
               defaultHostDeviceId: host.id,
-              defaultBoardRole: draftRole || undefined,
-              defaultHost: draftHost || undefined,
+              defaultBoardRole: draft.role,
+              defaultHost: draft.host,
+              defaultPort: draft.port,
+              defaultUsername: draft.username,
+              defaultPassword: draft.password,
+              defaultLogRoot: draft.logRoot,
+              defaultDefaultDir: draft.defaultDir,
             });
+          }}
+          onManageBoardPresets={() => {
+            onClose?.();
+            setSettingsOpen(true, "boardPresets");
           }}
         />
       )}

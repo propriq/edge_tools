@@ -535,6 +535,18 @@ impl Storage {
             jump_device_id = Some(host_id.clone());
             is_jump_host = false;
         } else {
+            if kind == "local" || kind == "jump" {
+                let has_children: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM devices WHERE host_device_id = ?1)",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if has_children {
+                    return Err(AppError::InvalidInput(
+                        "该设备下已挂接机内子板，请先解除子板归属后再更改设备类型".into(),
+                    ));
+                }
+            }
             if jump_device_id.as_deref() == Some(id) {
                 return Err(AppError::InvalidInput("跳板机不能指向自身".into()));
             }
@@ -1015,6 +1027,11 @@ fn validate_companion_host(conn: &Connection, host_id: &str) -> AppResult<String
     };
     if host_kind == "local" {
         return Err(AppError::InvalidInput("本机设备不能挂接机内子板".into()));
+    }
+    if host_kind == "jump" {
+        return Err(AppError::InvalidInput(
+            "跳板机类型不支持挂接机内子板，请先将设备类型改为远端设备".into(),
+        ));
     }
     if host_parent.is_some() {
         return Err(AppError::InvalidInput(

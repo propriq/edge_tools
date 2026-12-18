@@ -19,6 +19,7 @@ export interface BundleSectionMeta {
 
 export const BUNDLE_SECTION_META: readonly BundleSectionMeta[] = [
   { key: "devices", label: "设备与分组" },
+  { key: "boardPresets", label: "板卡预置" },
   { key: "bookmarks", label: "目录书签" },
   { key: "webShortcuts", label: "网页收藏" },
   { key: "snippets", label: "终端常用命令" },
@@ -28,6 +29,7 @@ export const BUNDLE_SECTION_META: readonly BundleSectionMeta[] = [
 
 export const ALL_SECTIONS_ON: BundleSections = {
   devices: true,
+  boardPresets: true,
   bookmarks: true,
   webShortcuts: true,
   snippets: true,
@@ -63,9 +65,11 @@ export function inspectBundleJson(
       ? parsed.mqttSubscriptions
       : [];
     const webShortcuts = Array.isArray(parsed.webShortcuts) ? parsed.webShortcuts : [];
+    const boardPresets = Array.isArray(parsed.boardPresets) ? parsed.boardPresets : [];
 
     const counts: Record<BundleSectionKey, number> = {
       devices: devices.length,
+      boardPresets: boardPresets.length,
       bookmarks: bookmarks.length,
       webShortcuts: webShortcuts.length,
       snippets: snippets.length,
@@ -78,6 +82,7 @@ export function inspectBundleJson(
 
     const available: BundleSections = {
       devices: counts.devices > 0 || groups.length > 0 || Boolean(includedSet?.has("devices")),
+      boardPresets: counts.boardPresets > 0 || Boolean(includedSet?.has("boardPresets")),
       bookmarks: counts.bookmarks > 0 || Boolean(includedSet?.has("bookmarks")),
       webShortcuts: counts.webShortcuts > 0 || Boolean(includedSet?.has("webShortcuts")),
       snippets: counts.snippets > 0 || Boolean(includedSet?.has("snippets")),
@@ -99,6 +104,7 @@ export function inspectBundleJson(
       mqttBrokers,
       mqttSubscriptions,
       webShortcuts,
+      boardPresets,
     };
 
     return { ok: true, preview: { bundle, counts, available } };
@@ -117,6 +123,9 @@ export function formatImportReportSummary(
   if (report.bookmarksImported > 0) parts.push(`书签 ${report.bookmarksImported} 项`);
   if ((report.webShortcutsImported ?? 0) > 0) {
     parts.push(`网页收藏 ${report.webShortcutsImported} 项`);
+  }
+  if ((report.boardPresetsImported ?? 0) > 0) {
+    parts.push(`板卡预置 ${report.boardPresetsImported} 项`);
   }
   if (report.snippetsImported > 0) parts.push(`终端命令 ${report.snippetsImported} 条`);
   if (report.highlightRulesImported > 0) parts.push(`高亮规则 ${report.highlightRulesImported} 条`);
@@ -155,6 +164,7 @@ export function TeamBundleSection({
     if (!preview) return;
     setImportSections({
       devices: preview.available.devices && preview.counts.devices > 0,
+      boardPresets: preview.available.boardPresets && preview.counts.boardPresets > 0,
       bookmarks: preview.available.bookmarks && preview.counts.bookmarks > 0,
       webShortcuts: preview.available.webShortcuts && preview.counts.webShortcuts > 0,
       snippets: preview.available.snippets && preview.counts.snippets > 0,
@@ -268,6 +278,7 @@ export function TeamBundleSection({
               onClick={() =>
                 setExportSections({
                   devices: true,
+                  boardPresets: false,
                   bookmarks: false,
                   webShortcuts: false,
                   snippets: false,

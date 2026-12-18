@@ -87,6 +87,18 @@ impl Storage {
         }
     }
 
+    pub(super) fn delete_secret_locked(
+        &self,
+        conn: &Connection,
+        secret_key: &str,
+    ) -> AppResult<()> {
+        conn.execute(
+            "DELETE FROM device_secrets WHERE secret_key = ?1",
+            [secret_key],
+        )?;
+        Ok(())
+    }
+
     pub(super) fn list_secret_keys_locked(&self, conn: &Connection) -> AppResult<HashSet<String>> {
         let mut stmt = conn.prepare("SELECT secret_key FROM device_secrets")?;
         let keys = stmt
@@ -106,4 +118,8 @@ pub fn device_secret_key(device_id: &str, kind: &str) -> String {
 
 pub fn route_secret_key(route_id: &str, kind: &str) -> String {
     format!("route:{route_id}:{kind}")
+}
+
+pub fn board_preset_secret_key(preset_id: &str) -> String {
+    format!("board_preset:{preset_id}:password")
 }

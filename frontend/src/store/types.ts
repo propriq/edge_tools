@@ -158,7 +158,13 @@ export interface DeviceModalState {
   defaultBoardRole?: string;
   defaultName?: string;
   defaultHost?: string;
+  defaultPort?: number;
+  defaultUsername?: string;
+  defaultPassword?: string;
+  defaultLogRoot?: string;
+  defaultDefaultDir?: string;
   openRoutes?: boolean;
+  openAdvanced?: boolean;
 }
 
 export type DragPayload =
@@ -475,6 +481,7 @@ export interface UiSlice {
   webShortcuts: import("../core/types").WebShortcutRecord[];
   snippets: TerminalSnippet[];
   highlightRules: HighlightRule[];
+  boardPresets: import("../core/types").BoardPresetRecord[];
   prefs: AppPreferences;
 
   dockDensity: DockDensity;
@@ -525,6 +532,12 @@ export interface UiSlice {
   ) => Promise<void>;
   deleteHighlightRule: (id: string) => Promise<void>;
   resetDefaultHighlightRules: () => Promise<void>;
+  upsertBoardPreset: (
+    input: import("../core/types").UpsertBoardPresetInput,
+  ) => Promise<import("../core/types").BoardPresetRecord | null>;
+  deleteBoardPreset: (id: string) => Promise<void>;
+  reorderBoardPresets: (ids: string[]) => Promise<void>;
+  resetDefaultBoardPresets: () => Promise<void>;
   toggleExplorer: () => void;
   setExplorerOpen: (open: boolean) => void;
   setFleetHubOpen: (open: boolean) => void;

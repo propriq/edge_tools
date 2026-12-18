@@ -1,9 +1,9 @@
 use super::{require_main, AppCoreState};
 use crate::error::{AppError, AppResult};
 use crate::storage::{
-    AppPreferences, Bookmark, BundleImportOptions, BundleImportReport, BundleSections,
-    HighlightRule, LegacyImportReport, TeamInventoryBundle, TerminalSnippet,
-    UpsertWebShortcutInput, WebShortcutRecord,
+    AppPreferences, BoardPresetRecord, Bookmark, BundleImportOptions, BundleImportReport,
+    BundleSections, HighlightRule, LegacyImportReport, TeamInventoryBundle, TerminalSnippet,
+    UpsertBoardPresetInput, UpsertWebShortcutInput, WebShortcutRecord,
 };
 use tauri::{AppHandle, Emitter, State, Webview};
 
@@ -144,6 +144,45 @@ pub async fn highlight_rules_reset_defaults(
 ) -> AppResult<Vec<HighlightRule>> {
     require_main(&caller)?;
     state.storage.reset_default_highlight_rules()
+}
+
+#[tauri::command]
+pub async fn board_preset_upsert(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    input: UpsertBoardPresetInput,
+) -> AppResult<BoardPresetRecord> {
+    require_main(&caller)?;
+    state.storage.upsert_board_preset(input)
+}
+
+#[tauri::command]
+pub async fn board_preset_delete(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    id: String,
+) -> AppResult<()> {
+    require_main(&caller)?;
+    state.storage.delete_board_preset(&id)
+}
+
+#[tauri::command]
+pub async fn board_presets_reorder(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    ids: Vec<String>,
+) -> AppResult<Vec<BoardPresetRecord>> {
+    require_main(&caller)?;
+    state.storage.reorder_board_presets(&ids)
+}
+
+#[tauri::command]
+pub async fn board_presets_reset_defaults(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+) -> AppResult<Vec<BoardPresetRecord>> {
+    require_main(&caller)?;
+    state.storage.reset_default_board_presets()
 }
 
 #[tauri::command]

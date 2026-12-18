@@ -3,8 +3,8 @@ use crate::error::{AppError, AppResult};
 use crate::files::TransferJob;
 use crate::runtime::{DeviceRuntimeSnapshot, RuntimePoolStats};
 use crate::storage::{
-    AppPreferences, Bookmark, DeviceGroup, DeviceRecord, HighlightRule, LegacyImportReport,
-    TerminalSnippet, WebShortcutRecord,
+    AppPreferences, BoardPresetRecord, Bookmark, DeviceGroup, DeviceRecord, HighlightRule,
+    LegacyImportReport, TerminalSnippet, WebShortcutRecord,
 };
 use crate::updater::detect_package_format;
 use serde::Serialize;
@@ -20,6 +20,7 @@ pub struct BootstrapPayload {
     pub web_shortcuts: Vec<WebShortcutRecord>,
     pub snippets: Vec<TerminalSnippet>,
     pub highlight_rules: Vec<HighlightRule>,
+    pub board_presets: Vec<BoardPresetRecord>,
     pub preferences: AppPreferences,
     pub runtimes: Vec<DeviceRuntimeSnapshot>,
     pub pool_stats: RuntimePoolStats,
@@ -50,6 +51,7 @@ pub async fn app_bootstrap(
         web_shortcuts: state.storage.list_web_shortcuts()?,
         snippets: state.storage.list_snippets()?,
         highlight_rules: state.storage.list_highlight_rules()?,
+        board_presets: state.storage.list_board_presets()?,
         preferences: state.storage.get_preferences()?,
         runtimes: state.runtime.all_snapshots(),
         pool_stats: state.runtime.pool_stats(),

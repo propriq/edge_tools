@@ -1,3 +1,4 @@
+pub mod board_presets_repo;
 pub mod bundle;
 pub mod db;
 pub mod devices_repo;

@@ -3,8 +3,10 @@ import {
   ChevronDown,
   Copy,
   Cpu,
+  KeyRound,
   Lock,
   Server,
+  Settings2,
   SlidersHorizontal,
   Trash2,
   Unlink,
@@ -20,7 +22,14 @@ import {
   isHomeScopedPath,
 } from "../../core/devicePaths";
 import { useWorkbenchStore } from "../../store/useWorkbenchStore";
-import { buildUniqueBoardName, getBoardShortLabel } from "../chrome/boardTopology";
+import {
+  buildUniqueBoardName,
+  findMatchingBoardPreset,
+  formatPresetEndpoint,
+  getBoardShortLabel,
+  rankBoardPresetsForHost,
+  type QuickBoardPreset,
+} from "../chrome/boardTopology";
 import { DeviceRoutesSection } from "./DeviceRoutesSection";
 import { HopChainPreview } from "./HopChainPreview";
 import { JumpHostPicker } from "./JumpHostPicker";
@@ -39,8 +48,10 @@ function buildUniqueCloneName(baseName: string, existingNames: Set<string>): str
 export function DeviceModal() {
   const modal = useWorkbenchStore((s) => s.deviceModal);
   const setModal = useWorkbenchStore((s) => s.setDeviceModal);
+  const setSettingsOpen = useWorkbenchStore((s) => s.setSettingsOpen);
   const devices = useWorkbenchStore((s) => s.devices);
   const groups = useWorkbenchStore((s) => s.groups);
+  const boardPresets = useWorkbenchStore((s) => s.boardPresets);
   const createDevice = useWorkbenchStore((s) => s.createDevice);
   const updateDevice = useWorkbenchStore((s) => s.updateDevice);
   const deleteDevice = useWorkbenchStore((s) => s.deleteDevice);
@@ -81,7 +92,7 @@ export function DeviceModal() {
 
   useEffect(() => {
     if (!modal.open) return;
-    setAdvOpen(false);
+    setAdvOpen(Boolean(modal.openAdvanced));
     setRoutesOpen(Boolean(modal.openRoutes));
     setConfirmDelete(false);
     setConfirmDetach(false);
@@ -149,8 +160,26 @@ export function DeviceModal() {
       const defaultHostDev = modal.defaultHostDeviceId
         ? devices.find((d) => d.id === modal.defaultHostDeviceId)
         : undefined;
+      const hasQuickDraft =
+        modal.defaultHost !== undefined || modal.defaultBoardRole !== undefined;
+      const hostCompanions = defaultHostDev
+        ? devices.filter((d) => d.hostDeviceId === defaultHostDev.id)
+        : [];
+      const currentPresets = useWorkbenchStore.getState().boardPresets;
+      const firstPreset =
+        defaultHostDev && !hasQuickDraft
+          ? rankBoardPresetsForHost(defaultHostDev, hostCompanions, currentPresets).find(
+              (p) => !p.alreadyUsed,
+            )
+          : undefined;
       setHostDeviceId(defaultHostDev ? defaultHostDev.id : null);
-      setBoardRole(modal.defaultBoardRole || (defaultHostDev ? "Unitree" : ""));
+      setBoardRole(
+        modal.defaultBoardRole !== undefined
+          ? modal.defaultBoardRole
+          : defaultHostDev
+            ? firstPreset?.role || ""
+            : "",
+      );
       setName(modal.defaultName || "");
       setKind("edge");
       setGroupId(
@@ -159,19 +188,58 @@ export function DeviceModal() {
           groups[0]?.id ||
           "ungrouped",
       );
-      setHost(modal.defaultHost || (defaultHostDev ? "192.168.123.18" : "192.168."));
-      setPort("22");
-      const initUser = defaultHostDev ? "unitree" : "erc2500";
+      setHost(
+        modal.defaultHost !== undefined
+          ? modal.defaultHost
+          : defaultHostDev
+            ? firstPreset?.host || "192.168."
+            : "192.168.",
+      );
+      setPort(
+        String(modal.defaultPort ?? (defaultHostDev ? firstPreset?.port || 22 : 22)),
+      );
+      const initUser =
+        modal.defaultUsername !== undefined
+          ? modal.defaultUsername || (defaultHostDev?.username || "root")
+          : defaultHostDev
+            ? firstPreset?.username || defaultHostDev.username || "root"
+            : "erc2500";
       setUsername(initUser);
       setAuthType("password");
-      setPassword(defaultHostDev ? "" : "1");
+      setPassword(
+        modal.defaultPassword !== undefined
+          ? modal.defaultPassword
+          : defaultHostDev
+            ? firstPreset?.password || ""
+            : "1",
+      );
       setPassphrase("");
       setKeyPath("~/.ssh/id_ed25519");
       setJumpDeviceId(
         defaultHostDev ? defaultHostDev.id : modal.defaultJumpDeviceId || "",
       );
-      setLogRoot(adaptPathForUsername(defaultHostDev?.logRoot, initUser, "edge", "logs"));
-      setDefaultDir(adaptPathForUsername(defaultHostDev?.defaultDir, initUser, "edge", "workspace"));
+      const explicitLogRoot =
+        modal.defaultLogRoot !== undefined
+          ? modal.defaultLogRoot.trim()
+          : defaultHostDev
+            ? firstPreset?.logRoot?.trim() || ""
+            : "";
+      const explicitDefaultDir =
+        modal.defaultDefaultDir !== undefined
+          ? modal.defaultDefaultDir.trim()
+          : defaultHostDev
+            ? firstPreset?.defaultDir?.trim() || ""
+            : "";
+      setLogRoot(
+        explicitLogRoot ||
+          adaptPathForUsername(defaultHostDev?.logRoot, initUser, "edge", "logs"),
+      );
+      setDefaultDir(
+        explicitDefaultDir ||
+          adaptPathForUsername(defaultHostDev?.defaultDir, initUser, "edge", "workspace"),
+      );
+      setLogRootEdited(Boolean(explicitLogRoot));
+      setDefaultDirEdited(Boolean(explicitDefaultDir));
       setWebPort("");
     }
   }, [
@@ -182,7 +250,13 @@ export function DeviceModal() {
     modal.defaultBoardRole,
     modal.defaultName,
     modal.defaultHost,
+    modal.defaultPort,
+    modal.defaultUsername,
+    modal.defaultPassword,
+    modal.defaultLogRoot,
+    modal.defaultDefaultDir,
     modal.openRoutes,
+    modal.openAdvanced,
     editing?.id,
     cloning?.id,
   ]);
@@ -218,6 +292,51 @@ export function DeviceModal() {
     () => (editing ? devices.filter((d) => d.hostDeviceId === editing.id) : []),
     [devices, editing],
   );
+
+  const companionPresets = useMemo(() => {
+    if (!hostDevice || editing || cloning) return [];
+    const existingCompanions = devices.filter((d) => d.hostDeviceId === hostDevice.id);
+    return rankBoardPresetsForHost(hostDevice, existingCompanions, boardPresets);
+  }, [boardPresets, cloning, devices, editing, hostDevice]);
+
+  const activeCompanionPreset = useMemo(() => {
+    if (!companionPresets.length) return null;
+    return findMatchingBoardPreset(companionPresets, {
+      role: boardRole,
+      host,
+      port: Number(port) || 22,
+      username,
+    });
+  }, [boardRole, companionPresets, host, port, username]);
+
+  const applyCompanionPreset = (preset: QuickBoardPreset) => {
+    setBoardRole(preset.role);
+    setHost(preset.host);
+    setPort(String(preset.port || 22));
+    setUsername(preset.username);
+    setPassword(preset.password || "");
+    if (preset.password) {
+      setAuthType("password");
+    }
+    const presetLogRoot = preset.logRoot?.trim();
+    if (presetLogRoot) {
+      setLogRoot(presetLogRoot);
+      setLogRootEdited(true);
+    } else if (!logRootEdited) {
+      setLogRoot(
+        adaptPathForUsername(hostDevice?.logRoot, preset.username, "edge", "logs"),
+      );
+    }
+    const presetDefaultDir = preset.defaultDir?.trim();
+    if (presetDefaultDir) {
+      setDefaultDir(presetDefaultDir);
+      setDefaultDirEdited(true);
+    } else if (!defaultDirEdited) {
+      setDefaultDir(
+        adaptPathForUsername(hostDevice?.defaultDir, preset.username, "edge", "workspace"),
+      );
+    }
+  };
 
   const companionCanonicalPreview = useMemo(() => {
     if (!hostDevice) return name.trim();
@@ -445,6 +564,48 @@ export function DeviceModal() {
               <span>已解除机内归属，保存后将成为独立设备（现可自由修改跳板与分组）。</span>
               <button type="button" className="btn xs ghost" onClick={handleUndoDetach}>
                 <Undo2 className="ic xs" /> 撤销
+              </button>
+            </div>
+          )}
+
+          {/* Quick board preset strip when attaching a new companion board */}
+          {isCompanionMode && hostDevice && !editing && !cloning && (
+            <div className="dm-preset-bar">
+              <span className="dm-preset-lbl">预置板卡</span>
+              <div className="dm-preset-chips">
+                {companionPresets.length > 0 ? (
+                  companionPresets.map((p) => {
+                    const isOn = activeCompanionPreset?.id === p.id;
+                    const ep = formatPresetEndpoint(p.host, p.port);
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`tp-preset-chip ${isOn ? "is-on" : ""} ${
+                          p.alreadyUsed ? "is-used" : ""
+                        }`}
+                        title={`${p.username}@${ep}${p.password ? " · 含默认密码" : ""}${p.note ? ` · ${p.note}` : ""}`}
+                        onClick={() => applyCompanionPreset(p)}
+                      >
+                        <span>{p.label}</span>
+                        {p.password && <KeyRound className="tp-preset-key" aria-hidden="true" />}
+                      </button>
+                    );
+                  })
+                ) : (
+                  <span className="muted small">暂无预置，可点击右侧管理添加</span>
+                )}
+              </div>
+              <button
+                type="button"
+                className="tp-qadd-icon"
+                title="管理板卡预置模板"
+                onClick={() => {
+                  setModal({ open: false });
+                  setSettingsOpen(true, "boardPresets");
+                }}
+              >
+                <Settings2 className="ic xs" />
               </button>
             </div>
           )}
@@ -689,7 +850,9 @@ export function DeviceModal() {
                         <span>设备类型</span>
                         <select value={kind} onChange={(e) => handleKindChange(e.target.value)}>
                           <option value="edge">远端设备 (SSH)</option>
-                          <option value="jump">跳板机 (常用跳板置顶)</option>
+                          {(ownedCompanions.length === 0 || kind === "jump") && (
+                            <option value="jump">跳板机 (常用跳板置顶)</option>
+                          )}
                           {ownedCompanions.length === 0 && (
                             <option value="local">本机调试 (免 SSH)</option>
                           )}

@@ -203,6 +203,23 @@ UPDATE mqtt_brokers
    AND NOT EXISTS (SELECT 1 FROM mqtt_brokers WHERE is_default != 0);
 "#;
 
+const MIGRATION_010: &str = r#"
+CREATE TABLE IF NOT EXISTS board_presets (
+    id TEXT PRIMARY KEY,
+    role TEXT NOT NULL,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL DEFAULT 22,
+    username TEXT NOT NULL DEFAULT 'root',
+    log_root TEXT NOT NULL DEFAULT '',
+    default_dir TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_board_presets_order ON board_presets(sort_order, created_at);
+"#;
+
 pub fn run_migrations(conn: &Connection) -> AppResult<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -227,8 +244,10 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
     apply_once(conn, "007_v2_mqtt_broker_options", MIGRATION_007)?;
     apply_once(conn, "008_v2_web_shortcuts", MIGRATION_008)?;
     apply_once(conn, "009_v2_mqtt_default_broker", MIGRATION_009)?;
+    apply_once(conn, "010_v2_board_presets", MIGRATION_010)?;
     seed_defaults(conn)?;
     seed_default_highlights(conn)?;
+    seed_default_board_presets(conn)?;
     Ok(())
 }
 
@@ -270,6 +289,58 @@ pub fn insert_default_highlight_rules(conn: &Connection) -> AppResult<()> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             rusqlite::params![id, kw, tone, enabled, is_regex, case_sensitive, whole_word, order],
         )?;
+    }
+    Ok(())
+}
+
+pub fn seed_default_board_presets(conn: &Connection) -> AppResult<()> {
+    let seeded: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM app_prefs WHERE key = 'default_board_presets_seeded')",
+        [],
+        |r| r.get(0),
+    )?;
+    if seeded {
+        return Ok(());
+    }
+
+    let existing_count: i64 =
+        conn.query_row("SELECT COUNT(*) FROM board_presets", [], |r| r.get(0))?;
+    if existing_count == 0 {
+        insert_default_board_presets(conn)?;
+    }
+
+    let now = chrono::Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT OR REPLACE INTO app_prefs (key, value_json, updated_at) VALUES ('default_board_presets_seeded', 'true', ?1)",
+        [&now],
+    )?;
+    Ok(())
+}
+
+pub fn insert_default_board_presets(conn: &Connection) -> AppResult<()> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut next_order: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM board_presets",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let defaults = [
+        ("bp-def-unitree", "Unitree", "192.168.123.18", 22_i64, "unitree"),
+        ("bp-def-orin", "Orin", "192.168.123.161", 22_i64, "unitree"),
+        ("bp-def-erc", "ERC", "192.168.123.162", 22_i64, "erc"),
+    ];
+    for (id, role, host, port, username) in defaults {
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO board_presets
+                (id, role, host, port, username, log_root, default_dir, note, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, '', '', '', ?6, ?7, ?7)",
+            rusqlite::params![id, role, host, port, username, next_order, &now],
+        )?;
+        if changed > 0 {
+            next_order += 1;
+        }
     }
     Ok(())
 }

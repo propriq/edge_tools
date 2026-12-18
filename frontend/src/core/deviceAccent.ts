@@ -30,31 +30,49 @@ export function getDeviceHue(deviceId: string | null | undefined): number {
 }
 
 /**
- * Parses a quick-edit endpoint string (`host` or `host:port`) into validated fields.
+ * Parses a quick-edit endpoint string (`host`, `host:port`, `[ipv6]`, or `[ipv6]:port`)
+ * into validated fields. Returns `null` for whitespace, empty hosts, or invalid ports.
  */
 export function parseQuickHostInput(
   raw: string,
 ): { host: string; port?: number } | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (!trimmed || /\s/.test(trimmed)) return null;
 
-  // Match trailing :port (ignoring IPv6 bracketed or multi-colon addresses)
-  const colonIdx = trimmed.lastIndexOf(":");
-  if (colonIdx > 0 && trimmed.indexOf(":") === colonIdx) {
-    const hostPart = trimmed.slice(0, colonIdx).trim();
-    const portStr = trimmed.slice(colonIdx + 1).trim();
+  const parsePort = (portStr: string): number | null => {
+    if (!/^\d+$/.test(portStr)) return null;
     const portNum = Number(portStr);
-    if (
-      hostPart &&
-      /^\d+$/.test(portStr) &&
-      Number.isInteger(portNum) &&
-      portNum >= 1 &&
-      portNum <= 65535
-    ) {
-      return { host: hostPart, port: portNum };
-    }
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+    return portNum;
+  };
+
+  // Bracketed IPv6: `[2001:db8::1]` or `[2001:db8::1]:2222`
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx <= 1) return null;
+    const hostPart = trimmed.slice(1, closeIdx);
+    const rest = trimmed.slice(closeIdx + 1);
+    if (!rest) return { host: hostPart };
+    if (!rest.startsWith(":")) return null;
+    const port = parsePort(rest.slice(1));
+    if (port === null) return null;
+    return { host: hostPart, port };
   }
 
+  // Reject stray closing bracket
+  if (trimmed.includes("]")) return null;
+
+  const firstColon = trimmed.indexOf(":");
+  const lastColon = trimmed.lastIndexOf(":");
+  if (firstColon !== -1 && firstColon === lastColon) {
+    // Single colon: must be `host:port` with both valid host and valid port
+    const hostPart = trimmed.slice(0, lastColon);
+    const port = parsePort(trimmed.slice(lastColon + 1));
+    if (!hostPart || port === null) return null;
+    return { host: hostPart, port };
+  }
+
+  // Hostname, IPv4, or bare IPv6 (multiple colons without port)
   return { host: trimmed };
 }
 

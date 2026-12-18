@@ -49,6 +49,7 @@ export const createDeviceSlice: WorkbenchSliceCreator<DeviceSlice> = (set, get) 
           webShortcuts: boot.webShortcuts ?? [],
           snippets: boot.snippets,
           highlightRules: boot.highlightRules,
+          boardPresets: boot.boardPresets ?? [],
           runtimes: { ...s.runtimes, ...rtMap },
           poolStats: boot.poolStats,
           activeDeviceId: keepActive,

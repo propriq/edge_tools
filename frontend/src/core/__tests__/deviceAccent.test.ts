@@ -253,4 +253,28 @@ describe("deviceAccent helpers", () => {
       { id: "solo", depth: 0, ext: null },
     ]);
   });
+
+  it("validates ports, whitespace, and IPv6 addresses strictly in parseQuickHostInput", () => {
+    expect(parseQuickHostInput("192.168.123.18")).toEqual({ host: "192.168.123.18" });
+    expect(parseQuickHostInput("192.168.123.18:2222")).toEqual({
+      host: "192.168.123.18",
+      port: 2222,
+    });
+    expect(parseQuickHostInput("[2001:db8::1]:2222")).toEqual({
+      host: "2001:db8::1",
+      port: 2222,
+    });
+    expect(parseQuickHostInput("[::1]")).toEqual({ host: "::1" });
+    expect(parseQuickHostInput("fe80::1")).toEqual({ host: "fe80::1" });
+
+    // Invalid ports, missing hosts, or whitespace must return null instead of falling through
+    expect(parseQuickHostInput("192.168.123.18:99999")).toBeNull();
+    expect(parseQuickHostInput("192.168.123.18:0")).toBeNull();
+    expect(parseQuickHostInput("192.168.123.18:abc")).toBeNull();
+    expect(parseQuickHostInput("192.168.123.18:")).toBeNull();
+    expect(parseQuickHostInput(":22")).toBeNull();
+    expect(parseQuickHostInput("[2001:db8::1]:99999")).toBeNull();
+    expect(parseQuickHostInput("192.168.123.18 22")).toBeNull();
+    expect(parseQuickHostInput("   ")).toBeNull();
+  });
 });

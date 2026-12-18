@@ -15,6 +15,8 @@ import {
   type WorkbenchSliceCreator,
 } from "../types";
 
+let boardPresetReorderSeq = 0;
+
 export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
   booted: false,
   tauriMode: isTauriRuntime(),
@@ -36,6 +38,7 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
   webShortcuts: [],
   snippets: [],
   highlightRules: [],
+  boardPresets: [],
   prefs: DEFAULT_PREFS,
 
   dockDensity: clientStorage.getDockDensity(),
@@ -220,6 +223,80 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
       get().toast("已恢复默认高亮规则", "ERROR / WARN / INFO / DEBUG", "ok");
     } catch (err) {
       get().toast("恢复默认规则失败", extractErrorMessage(err), "warn");
+    }
+  },
+
+  upsertBoardPreset: async (input) => {
+    try {
+      const saved = await api.upsertBoardPreset(input);
+      set((s) => {
+        const exists = s.boardPresets.some((p) => p.id === saved.id);
+        const next = exists
+          ? s.boardPresets.map((p) => (p.id === saved.id ? saved : p))
+          : [...s.boardPresets, saved];
+        next.sort(
+          (a, b) =>
+            a.sortOrder - b.sortOrder ||
+            a.createdAt.localeCompare(b.createdAt) ||
+            a.role.localeCompare(b.role),
+        );
+        return { boardPresets: next };
+      });
+      return saved;
+    } catch (err) {
+      get().toast("保存板卡预置失败", extractErrorMessage(err), "warn");
+      return null;
+    }
+  },
+
+  deleteBoardPreset: async (id) => {
+    try {
+      await api.deleteBoardPreset(id);
+      set((s) => ({ boardPresets: s.boardPresets.filter((p) => p.id !== id) }));
+    } catch (err) {
+      get().toast("删除板卡预置失败", extractErrorMessage(err), "warn");
+    }
+  },
+
+  reorderBoardPresets: async (ids) => {
+    const reqSeq = ++boardPresetReorderSeq;
+    const prev = get().boardPresets;
+    const byId = new Map(prev.map((p) => [p.id, p]));
+    const optimistic = ids
+      .map((id, idx) => {
+        const found = byId.get(id);
+        return found ? { ...found, sortOrder: idx } : null;
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    if (optimistic.length === prev.length) {
+      set({ boardPresets: optimistic });
+    }
+    try {
+      const saved = await api.reorderBoardPresets(ids);
+      if (reqSeq === boardPresetReorderSeq) {
+        set({ boardPresets: saved });
+      }
+    } catch (err) {
+      if (reqSeq === boardPresetReorderSeq) {
+        set({ boardPresets: prev });
+      }
+      get().toast("调整预置顺序失败", extractErrorMessage(err), "warn");
+    }
+  },
+
+  resetDefaultBoardPresets: async () => {
+    const beforeCount = get().boardPresets.length;
+    try {
+      const list = await api.resetDefaultBoardPresets();
+      set({ boardPresets: list });
+      const added = Math.max(0, list.length - beforeCount);
+      if (added > 0) {
+        get().toast("已补回默认板卡预置", `新增 ${added} 项（Unitree / Orin / ERC）`, "ok");
+      } else {
+        get().toast("默认板卡预置均已存在", "未改动现有配置", "info");
+      }
+    } catch (err) {
+      get().toast("恢复默认预置失败", extractErrorMessage(err), "warn");
     }
   },
 

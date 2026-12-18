@@ -22,6 +22,7 @@ describe("TeamBundleSection selective bundle helpers", () => {
     if (parsed.ok) {
       expect(parsed.preview.counts).toEqual({
         devices: 1,
+        boardPresets: 0,
         bookmarks: 0,
         webShortcuts: 0,
         snippets: 0,
@@ -50,13 +51,33 @@ describe("TeamBundleSection selective bundle helpers", () => {
         mqttBrokersImported: 1,
         mqttSubscriptionsImported: 2,
         webShortcutsImported: 2,
+        boardPresetsImported: 3,
       },
       "overwrite",
     );
     expect(summary).toContain("新增设备 1 台");
     expect(summary).toContain("更新设备 2 台");
     expect(summary).toContain("网页收藏 2 项");
+    expect(summary).toContain("板卡预置 3 项");
     expect(summary).toContain("终端命令 3 条");
     expect(summary).toContain("MQTT 3 项");
+  });
+
+  it("detects boardPresets section presence accurately", () => {
+    const raw = JSON.stringify({
+      version: 2,
+      exportedAt: "2026-12-18T00:00:00Z",
+      includedSections: ["boardPresets"],
+      boardPresets: [
+        { id: "bp-1", role: "RK3588", host: "192.168.10.20", port: 22, username: "firefly" },
+      ],
+    });
+    const parsed = inspectBundleJson(raw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.preview.counts.boardPresets).toBe(1);
+      expect(parsed.preview.available.boardPresets).toBe(true);
+      expect(parsed.preview.available.devices).toBe(false);
+    }
   });
 });
