@@ -149,26 +149,34 @@ pub fn classify_by_name(name: &str) -> FileClassification {
         ".xz" => archive_class("application/x-xz", "XZ"),
         ".zst" => archive_class("application/zstd", "ZST"),
 
-        // Point clouds & 3D meshes (Phase 2 roadmap with explicit friendly note)
-        ".pcd" | ".ply" | ".las" | ".laz" => FileClassification {
+        // Point clouds supported natively by the built-in Rust parser + WebGL2 viewer
+        ".pcd" | ".ply" | ".xyz" | ".xyzi" | ".pts" => FileClassification {
             category: PreviewCategory::PointCloud,
             mime: "application/octet-stream".into(),
             format_badge: format!("{} · 3D 点云", ext[1..].to_ascii_uppercase()),
             is_raw_pcm: false,
             is_pnm_image: false,
+            unsupported_reason: None,
+        },
+        ".las" | ".laz" => FileClassification {
+            category: PreviewCategory::Unsupported,
+            mime: "application/octet-stream".into(),
+            format_badge: format!("{} · 3D 点云", ext[1..].to_ascii_uppercase()),
+            is_raw_pcm: false,
+            is_pnm_image: false,
             unsupported_reason: Some(
-                "内置 WebGL 3D 点云交互预览（高程/强度着色、Z 轴切片、测距）将在下一阶段上线；当前可点击「用本机应用打开」或转存查看。"
+                "当前内置 3D 点云预览支持 .pcd / .ply / .xyz / .pts，LAS/LAZ 测绘点云可先用本机专业软件打开或转存。"
                     .into(),
             ),
         },
         ".stl" | ".obj" | ".glb" | ".gltf" => FileClassification {
-            category: PreviewCategory::PointCloud,
+            category: PreviewCategory::Unsupported,
             mime: "application/octet-stream".into(),
             format_badge: format!("{} · 3D 模型", ext[1..].to_ascii_uppercase()),
             is_raw_pcm: false,
             is_pnm_image: false,
             unsupported_reason: Some(
-                "3D 模型交互预览将在下一阶段上线；当前可使用本机 3D 查看器临时打开或转存。"
+                "三角网格 3D 模型暂不支持内置渲染，当前可使用本机 3D 查看器临时打开或转存。"
                     .into(),
             ),
         },

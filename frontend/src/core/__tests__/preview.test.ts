@@ -12,6 +12,15 @@ import {
   renderDepth16Turbo,
   wrapPcmAsWav,
 } from "../../features/preview/previewHelpers";
+import {
+  buildViewProjectionMatrix,
+  createInitialCamera,
+  EPC1_HEADER_BYTES,
+  EPC1_POINT_STRIDE,
+  orbitCameraRotate,
+  parseEpc1Buffer,
+  pickNearestPoint,
+} from "../../features/preview/pointCloudMath";
 
 describe("File Visual Classification & Quick Look Routing", () => {
   it("classifies robotics, media, archives, and code into distinct visual kinds", () => {
@@ -157,5 +166,93 @@ negate: 0
     expect(mapTransformedScreenToPixel(0.999, 0.999, 100, 50, 180, false)).toEqual({ px: 0, py: 0 });
     // After 270deg CW (90deg CCW), original top-left moves to bottom-left (nx=0, ny=1)
     expect(mapTransformedScreenToPixel(0.001, 0.999, 100, 50, 270, false)).toEqual({ px: 0, py: 0 });
+  });
+});
+
+describe("3D Point Cloud EPC1 Parsing, Inverted Orbit & Picking", () => {
+  it("parses EPC1 buffer, applies inverted drag direction, and picks unclipped 3D points", () => {
+    const buf = new ArrayBuffer(EPC1_HEADER_BYTES + 2 * EPC1_POINT_STRIDE);
+    const dv = new DataView(buf);
+    new Uint8Array(buf, 0, 4).set(new TextEncoder().encode("EPC1"));
+    dv.setUint32(4, 2, true); // totalPoints
+    dv.setUint32(8, 2, true); // pointCount
+    dv.setUint32(12, 3, true); // hasIntensity | hasRgb
+    dv.setFloat32(16, 0, true); dv.setFloat32(20, 4, true); // x bounds
+    dv.setFloat32(24, 0, true); dv.setFloat32(28, 2, true); // y bounds
+    dv.setFloat32(32, 0, true); dv.setFloat32(36, 2, true); // z bounds
+    dv.setFloat32(40, 0, true); dv.setFloat32(44, 100, true);
+
+    // Point 0 at center (2, 1, 1)
+    dv.setFloat32(64, 2, true);
+    dv.setFloat32(68, 1, true);
+    dv.setFloat32(72, 1, true);
+    dv.setFloat32(76, 50, true);
+    dv.setUint32(80, 0x00ff8800, true);
+
+    // Point 1 at high Z (2, 1, 2)
+    dv.setFloat32(84, 2, true);
+    dv.setFloat32(88, 1, true);
+    dv.setFloat32(92, 2, true);
+    dv.setFloat32(96, 90, true);
+    dv.setUint32(100, 0x00112233, true);
+
+    const epc = parseEpc1Buffer(buf);
+    expect(epc.pointCount).toBe(2);
+    expect(epc.hasIntensity).toBe(true);
+    expect(epc.hasRgb).toBe(true);
+
+    // Dragging right (`dx > 0`) decreases yaw for natural inverted orbit feel
+    const cam0 = createInitialCamera(epc.bounds);
+    const cam1 = orbitCameraRotate(cam0, 50, 20);
+    expect(cam1.yaw).toBeLessThan(cam0.yaw);
+    expect(cam1.pitch).toBeGreaterThan(cam0.pitch);
+
+    // Point 0 sits right at camera target -> projects to center of viewport (400, 300)
+    const mvp = buildViewProjectionMatrix(cam0, 800 / 600);
+    const picked = pickNearestPoint(epc, mvp, 400, 300, 800, 600, -1, 1.5, 20);
+    expect(picked).toEqual({ x: 2, y: 1, z: 1 });
+    // Clipped out by zMaxClip < 1.0 -> should not be picked
+    const clipped = pickNearestPoint(epc, mvp, 400, 300, 800, 600, -1, 0.5, 20);
+    expect(clipped).toBeNull();
+  });
+
+  it("keeps consistent right-vector sign at bottom-up pitch singularity, scales ortho depth by sceneRadius, and ranks perspective picks by linear depth", () => {
+    // 1. Verify bottom-up pitch singularity (-1.535 rad) does NOT flip camera right vector vs -1.40 rad
+    const camNearPole = { target: { x: 0, y: 0, z: 0 }, yaw: 0.4, pitch: -1.4, distance: 10, ortho: false };
+    const camAtPole = { target: { x: 0, y: 0, z: 0 }, yaw: 0.4, pitch: -1.535, distance: 10, ortho: false };
+    const mvpNear = buildViewProjectionMatrix(camNearPole, 1, 10);
+    const mvpPole = buildViewProjectionMatrix(camAtPole, 1, 10);
+    // Point offset along camera right direction (-sin(yaw), cos(yaw), 0) must project to positive X in BOTH!
+    const rx = -Math.sin(0.4);
+    const ry = Math.cos(0.4);
+    const xNear = mvpNear[0] * rx + mvpNear[4] * ry + mvpNear[12];
+    const xPole = mvpPole[0] * rx + mvpPole[4] * ry + mvpPole[12];
+    expect(xNear).toBeGreaterThan(0);
+    expect(xPole).toBeGreaterThan(0);
+
+    // 2. Ortho zoom-in on a large 100m cloud must NOT clip points at z = +20m
+    const camOrthoZoomed = { target: { x: 0, y: 0, z: 0 }, yaw: 0, pitch: 1.535, distance: 0.5, ortho: true };
+    const mvpOrtho = buildViewProjectionMatrix(camOrthoZoomed, 1, 100);
+    const ndcZ = mvpOrtho[2] * 0 + mvpOrtho[6] * 0 + mvpOrtho[10] * 20 + mvpOrtho[14];
+    expect(Math.abs(ndcZ)).toBeLessThan(1);
+
+    // 3. Perspective picking selects closer foreground point (linear `cw`) over background point along same ray
+    const buf = new ArrayBuffer(EPC1_HEADER_BYTES + 2 * EPC1_POINT_STRIDE);
+    const dv = new DataView(buf);
+    new Uint8Array(buf, 0, 4).set(new TextEncoder().encode("EPC1"));
+    dv.setUint32(4, 2, true);
+    dv.setUint32(8, 2, true);
+    dv.setUint32(12, 0, true);
+    dv.setFloat32(16, -20, true); dv.setFloat32(20, 20, true);
+    dv.setFloat32(24, -1, true); dv.setFloat32(28, 1, true);
+    dv.setFloat32(32, -1, true); dv.setFloat32(36, 1, true);
+    // Far point at (-15, 0, 0) (index 0) and near point at (5, 0, 0) (index 1); camera at (+15, 0, 0) looking at (0,0,0)
+    dv.setFloat32(64, -15, true); dv.setFloat32(68, 0, true); dv.setFloat32(72, 0, true);
+    dv.setFloat32(84, 5, true); dv.setFloat32(88, 0, true); dv.setFloat32(92, 0, true);
+    const epc = parseEpc1Buffer(buf);
+    const camFront = { target: { x: 0, y: 0, z: 0 }, yaw: 0, pitch: 0, distance: 15, ortho: false };
+    const mvpFront = buildViewProjectionMatrix(camFront, 800 / 600, 20);
+    const picked = pickNearestPoint(epc, mvpFront, 400, 300, 800, 600, -10, 10, 14);
+    expect(picked).toEqual({ x: 5, y: 0, z: 0 });
   });
 });

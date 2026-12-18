@@ -2,6 +2,8 @@ use super::cache::PreviewCache;
 use crate::error::AppError;
 use crate::files::service::FileEndpoint;
 use crate::runtime::{DeviceRuntimeManager, DeviceTransport};
+use crate::ssh::{shell_quote, SshConnection};
+use russh::ChannelMsg;
 use russh_sftp::protocol::OpenFlags;
 use std::collections::HashMap;
 use std::io::SeekFrom;
@@ -13,18 +15,21 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
 
 /// Maximum full-file size eligible for automatic write-through into the local LRU cache.
 const MAX_CACHEABLE_BYTES: u64 = 32 * 1024 * 1024;
-/// Open-ended `Range: bytes=N-` responses over remote SSH are bounded per request so
-/// `<video>` / `<audio>` elements never burn WAN bandwidth while paused or probing metadata.
-const REMOTE_RANGE_WINDOW_LAN: u64 = 1024 * 1024; // 1 MiB
-const REMOTE_RANGE_WINDOW_WAN: u64 = 512 * 1024; // 512 KiB
-const LOCAL_RANGE_WINDOW: u64 = 2 * 1024 * 1024; // 2 MiB
+/// Remote byte ranges larger than this threshold stream over a dedicated SSH exec channel
+/// (full SSH window pipelining, zero SFTP contention) instead of single-handle SFTP reads.
+const REMOTE_EXEC_STREAM_THRESHOLD: u64 = 256 * 1024;
 const STREAM_BUF_SIZE: usize = 64 * 1024;
-const MAX_CONCURRENT_STREAMS: usize = 6;
+const MAX_CONCURRENT_STREAMS: usize = 8;
 const MAX_ACTIVE_SESSIONS: usize = 24;
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const CHANNEL_CLOSE_TIMEOUT: Duration = Duration::from_millis(800);
+const REMOTE_FIRST_CHUNK_TIMEOUT: Duration = Duration::from_secs(15);
+const REMOTE_IDLE_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+const SYNC_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct PreviewSessionEntry {
@@ -36,6 +41,7 @@ pub struct PreviewSessionEntry {
     pub mtime: i64,
     pub mime: String,
     pub cache_key: String,
+    #[allow(dead_code)]
     pub metered_hint: bool,
     pub created_at: Instant,
     pub cancel: CancellationToken,
@@ -313,8 +319,9 @@ async fn serve_local_file(
         Err(_) => return write_simple_error(stream, 404, "File not found", cors_origin).await,
     };
     let total = file.metadata().await.map(|m| m.len()).unwrap_or(session.size);
+    let etag = format!("\"{}-{}\"", session.mtime, total);
     let parsed_range = match range_header {
-        Some(hdr) => match parse_byte_range(hdr, total, LOCAL_RANGE_WINDOW) {
+        Some(hdr) => match parse_byte_range(hdr, total) {
             RangeOutcome::Valid(start, end) => Some((start, end)),
             RangeOutcome::Unsatisfiable => {
                 return write_range_unsatisfiable(stream, total, cors_origin).await;
@@ -333,6 +340,7 @@ async fn serve_local_file(
             &session.mime,
             len,
             Some((start, end, total)),
+            &etag,
             cors_origin,
         )
         .await?;
@@ -342,7 +350,17 @@ async fn serve_local_file(
         file.seek(SeekFrom::Start(start)).await?;
         stream_local_chunks(stream, &mut file, len, &session.cancel, shutdown).await
     } else {
-        write_response_headers(stream, 200, "OK", &session.mime, total, None, cors_origin).await?;
+        write_response_headers(
+            stream,
+            200,
+            "OK",
+            &session.mime,
+            total,
+            None,
+            &etag,
+            cors_origin,
+        )
+        .await?;
         if method == "HEAD" {
             return Ok(());
         }
@@ -397,13 +415,9 @@ async fn serve_remote_file(
     };
 
     let total = session.size;
-    let window = if session.metered_hint {
-        REMOTE_RANGE_WINDOW_WAN
-    } else {
-        REMOTE_RANGE_WINDOW_LAN
-    };
+    let etag = format!("\"{}-{}\"", session.mtime, total);
     let parsed_range = match range_header {
-        Some(hdr) => match parse_byte_range(hdr, total, window) {
+        Some(hdr) => match parse_byte_range(hdr, total) {
             RangeOutcome::Valid(start, end) => Some((start, end)),
             RangeOutcome::Unsatisfiable => {
                 return write_range_unsatisfiable(stream, total, cors_origin).await;
@@ -423,17 +437,584 @@ async fn serve_remote_file(
                 &session.mime,
                 len,
                 Some((start, end, total)),
+                &etag,
                 cors_origin,
             )
             .await
         } else {
-            write_response_headers(stream, 200, "OK", &session.mime, total, None, cors_origin).await
+            write_response_headers(
+                stream,
+                200,
+                "OK",
+                &session.mime,
+                total,
+                None,
+                &etag,
+                cors_origin,
+            )
+            .await
         };
     }
 
+    if let Some((start, end)) = parsed_range {
+        let len = end - start + 1;
+        let use_exec = len > REMOTE_EXEC_STREAM_THRESHOLD;
+        info!(
+            device = %device_id,
+            file = %session.file_name,
+            start,
+            end,
+            len,
+            total,
+            via_exec = use_exec,
+            "preview remote range request"
+        );
+        // Large ranges stream over a dedicated SSH exec channel (pipelined SSH flow control,
+        // zero shared SFTP contention); transparently falls back to SFTP before headers if exec fails.
+        if use_exec {
+            match try_stream_remote_range_via_exec(
+                stream,
+                &conn,
+                runtime,
+                device_id,
+                epoch,
+                session,
+                start,
+                end,
+                total,
+                &etag,
+                cors_origin,
+                shutdown,
+            )
+            .await
+            {
+                ExecRangeResult::Handled(res) => return res,
+                ExecRangeResult::FallbackToSftp => {
+                    debug!(
+                        device = %device_id,
+                        file = %session.file_name,
+                        "remote exec range unavailable; falling back to SFTP"
+                    );
+                }
+            }
+        }
+        return serve_remote_range_via_sftp(
+            stream,
+            &conn,
+            runtime,
+            device_id,
+            epoch,
+            session,
+            start,
+            end,
+            total,
+            &etag,
+            cors_origin,
+            shutdown,
+        )
+        .await;
+    }
+
+    // Full-file GET: prefer fast SSH exec stream when > 256 KiB; write-through to LRU cache
+    // ONLY when completed cleanly with exact byte count.
+    if total > REMOTE_EXEC_STREAM_THRESHOLD {
+        match try_stream_remote_full_via_exec(
+            stream,
+            &conn,
+            runtime,
+            device_id,
+            epoch,
+            session,
+            cache,
+            total,
+            &etag,
+            cors_origin,
+            shutdown,
+        )
+        .await
+        {
+            ExecRangeResult::Handled(res) => return res,
+            ExecRangeResult::FallbackToSftp => {
+                debug!(
+                    device = %device_id,
+                    file = %session.file_name,
+                    "remote exec full stream unavailable; falling back to SFTP"
+                );
+            }
+        }
+    }
+
+    serve_remote_full_via_sftp(
+        stream,
+        &conn,
+        runtime,
+        device_id,
+        epoch,
+        session,
+        cache,
+        total,
+        &etag,
+        cors_origin,
+        shutdown,
+    )
+    .await
+}
+
+enum ExecRangeResult {
+    Handled(std::io::Result<()>),
+    FallbackToSftp,
+}
+
+fn build_remote_range_cmd(path: &str, start: u64, len: u64, total: u64) -> String {
+    let qp = shell_quote(path);
+    if start == 0 && len >= total {
+        return format!("cat -- {qp}");
+    }
+    let tail_start = start.saturating_add(1);
+    format!(
+        "if command -v python3 >/dev/null 2>&1; then \
+         python3 -c 'import sys\nf=open(sys.argv[1],\"rb\")\nf.seek(int(sys.argv[2]))\nrem=int(sys.argv[3])\nout=sys.stdout.buffer\nwhile rem>0:\n b=f.read(min(131072,rem))\n if not b: break\n out.write(b)\n rem-=len(b)\n' {qp} {start} {len}; \
+         elif dd if=/dev/null of=/dev/null iflag=skip_bytes,count_bytes count=0 2>/dev/null; then \
+         dd if={qp} bs=131072 iflag=skip_bytes,count_bytes skip={start} count={len} status=none; \
+         else tail -c +{tail_start} -- {qp} | head -c {len}; fi"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_stream_remote_range_via_exec(
+    stream: &mut TcpStream,
+    conn: &Arc<SshConnection>,
+    runtime: &DeviceRuntimeManager,
+    device_id: &str,
+    epoch: u64,
+    session: &PreviewSessionEntry,
+    start: u64,
+    end: u64,
+    total: u64,
+    etag: &str,
+    cors_origin: Option<&str>,
+    shutdown: &CancellationToken,
+) -> ExecRangeResult {
+    let len = end - start + 1;
+    let cmd = build_remote_range_cmd(&session.resolved_path, start, len, total);
+    let mut channel = match conn.open_exec_channel(&cmd).await {
+        Ok(ch) => ch,
+        Err(_) => return ExecRangeResult::FallbackToSftp,
+    };
+
+    // Wait for first payload chunk BEFORE emitting HTTP 206 so any remote error cleanly falls back.
+    let first_chunk = loop {
+        let msg = tokio::select! {
+            _ = session.cancel.cancelled() => {
+                let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                return ExecRangeResult::Handled(Ok(()));
+            }
+            _ = shutdown.cancelled() => {
+                let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                return ExecRangeResult::Handled(Ok(()));
+            }
+            _ = conn.wait_closed() => {
+                runtime.report_transport_drop(device_id, epoch, "SSH 连接已断开".into());
+                return ExecRangeResult::Handled(
+                    write_simple_error(stream, 502, "SSH disconnected", cors_origin).await,
+                );
+            }
+            m = tokio::time::timeout(REMOTE_FIRST_CHUNK_TIMEOUT, channel.wait()) => {
+                match m {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                        return ExecRangeResult::FallbackToSftp;
+                    }
+                }
+            }
+        };
+        let Some(msg) = msg else {
+            return ExecRangeResult::FallbackToSftp;
+        };
+        match msg {
+            ChannelMsg::Data { data } if !data.is_empty() => break data,
+            ChannelMsg::Eof | ChannelMsg::Close => return ExecRangeResult::FallbackToSftp,
+            ChannelMsg::ExitStatus { exit_status } if exit_status != 0 => {
+                return ExecRangeResult::FallbackToSftp;
+            }
+            _ => {}
+        }
+    };
+
+    if let Err(e) = write_response_headers(
+        stream,
+        206,
+        "Partial Content",
+        &session.mime,
+        len,
+        Some((start, end, total)),
+        etag,
+        cors_origin,
+    )
+    .await
+    {
+        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+        return ExecRangeResult::Handled(Err(e));
+    }
+
+    let mut remaining = len;
+    let first_take = (first_chunk.len() as u64).min(remaining) as usize;
+    if !write_chunk_cancellable(stream, &first_chunk[..first_take], &session.cancel, shutdown).await {
+        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+        return ExecRangeResult::Handled(Ok(()));
+    }
+    session.bytes_sent.fetch_add(first_take as u64, Ordering::Relaxed);
+    remaining -= first_take as u64;
+    let mut last_sync = Instant::now();
+
+    while remaining > 0 {
+        let msg = tokio::select! {
+            _ = session.cancel.cancelled() => {
+                let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                return ExecRangeResult::Handled(Ok(()));
+            }
+            _ = shutdown.cancelled() => {
+                let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                return ExecRangeResult::Handled(Ok(()));
+            }
+            _ = conn.wait_closed() => {
+                runtime.report_transport_drop(device_id, epoch, "SSH 连接已断开".into());
+                return ExecRangeResult::Handled(Ok(()));
+            }
+            m = tokio::time::timeout(REMOTE_IDLE_CHUNK_TIMEOUT, channel.wait()) => {
+                match m {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        warn!(device = %device_id, file = %session.file_name, "preview exec range idle timeout");
+                        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                        return ExecRangeResult::Handled(Ok(()));
+                    }
+                }
+            }
+        };
+        let Some(msg) = msg else { break };
+        match msg {
+            ChannelMsg::Data { data } if !data.is_empty() => {
+                let take = (data.len() as u64).min(remaining) as usize;
+                if !write_chunk_cancellable(stream, &data[..take], &session.cancel, shutdown).await {
+                    let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                    return ExecRangeResult::Handled(Ok(()));
+                }
+                session.bytes_sent.fetch_add(take as u64, Ordering::Relaxed);
+                remaining -= take as u64;
+                if last_sync.elapsed() >= SYNC_HEARTBEAT_INTERVAL {
+                    runtime.mark_synced(device_id, epoch);
+                    last_sync = Instant::now();
+                }
+            }
+            ChannelMsg::Eof | ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+    let _ = stream.flush().await;
+    runtime.mark_synced(device_id, epoch);
+    ExecRangeResult::Handled(Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_stream_remote_full_via_exec(
+    stream: &mut TcpStream,
+    conn: &Arc<SshConnection>,
+    runtime: &DeviceRuntimeManager,
+    device_id: &str,
+    epoch: u64,
+    session: &PreviewSessionEntry,
+    cache: &Arc<PreviewCache>,
+    total: u64,
+    etag: &str,
+    cors_origin: Option<&str>,
+    shutdown: &CancellationToken,
+) -> ExecRangeResult {
+    let cmd = format!("cat -- {}", shell_quote(&session.resolved_path));
+    let mut channel = match conn.open_exec_channel(&cmd).await {
+        Ok(ch) => ch,
+        Err(_) => return ExecRangeResult::FallbackToSftp,
+    };
+
+    let first_chunk = loop {
+        let msg = tokio::select! {
+            _ = session.cancel.cancelled() => {
+                let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                return ExecRangeResult::Handled(Ok(()));
+            }
+            _ = shutdown.cancelled() => {
+                let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                return ExecRangeResult::Handled(Ok(()));
+            }
+            _ = conn.wait_closed() => {
+                runtime.report_transport_drop(device_id, epoch, "SSH 连接已断开".into());
+                return ExecRangeResult::Handled(
+                    write_simple_error(stream, 502, "SSH disconnected", cors_origin).await,
+                );
+            }
+            m = tokio::time::timeout(REMOTE_FIRST_CHUNK_TIMEOUT, channel.wait()) => {
+                match m {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+                        return ExecRangeResult::FallbackToSftp;
+                    }
+                }
+            }
+        };
+        let Some(msg) = msg else {
+            return ExecRangeResult::FallbackToSftp;
+        };
+        match msg {
+            ChannelMsg::Data { data } if !data.is_empty() => break data,
+            ChannelMsg::Eof | ChannelMsg::Close => return ExecRangeResult::FallbackToSftp,
+            ChannelMsg::ExitStatus { exit_status } if exit_status != 0 => {
+                return ExecRangeResult::FallbackToSftp;
+            }
+            _ => {}
+        }
+    };
+
+    if let Err(e) = write_response_headers(
+        stream,
+        200,
+        "OK",
+        &session.mime,
+        total,
+        None,
+        etag,
+        cors_origin,
+    )
+    .await
+    {
+        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+        return ExecRangeResult::Handled(Err(e));
+    }
+
+    let mut tmp_cache = if total > 0 && total <= MAX_CACHEABLE_BYTES {
+        let p = cache.temp_path("stream");
+        tokio::fs::File::create(&p).await.ok().map(|f| (p, f))
+    } else {
+        None
+    };
+
+    let mut remaining = total;
+    let mut tee_ok = true;
+    let first_take = (first_chunk.len() as u64).min(remaining) as usize;
+    if !write_chunk_cancellable(stream, &first_chunk[..first_take], &session.cancel, shutdown).await {
+        let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+        if let Some((p, f)) = tmp_cache {
+            drop(f);
+            let _ = tokio::fs::remove_file(p).await;
+        }
+        return ExecRangeResult::Handled(Ok(()));
+    }
+    if let Some((_, f)) = tmp_cache.as_mut() {
+        if f.write_all(&first_chunk[..first_take]).await.is_err() {
+            tee_ok = false;
+        }
+    }
+    session.bytes_sent.fetch_add(first_take as u64, Ordering::Relaxed);
+    remaining -= first_take as u64;
+    let mut last_sync = Instant::now();
+    let mut aborted = false;
+
+    while remaining > 0 {
+        let msg = tokio::select! {
+            _ = session.cancel.cancelled() => {
+                aborted = true;
+                break;
+            }
+            _ = shutdown.cancelled() => {
+                aborted = true;
+                break;
+            }
+            _ = conn.wait_closed() => {
+                runtime.report_transport_drop(device_id, epoch, "SSH 连接已断开".into());
+                aborted = true;
+                break;
+            }
+            m = tokio::time::timeout(REMOTE_IDLE_CHUNK_TIMEOUT, channel.wait()) => {
+                match m {
+                    Ok(msg) => msg,
+                    Err(_) => {
+                        warn!(device = %device_id, file = %session.file_name, "preview exec full stream idle timeout");
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+        };
+        let Some(msg) = msg else { break };
+        match msg {
+            ChannelMsg::Data { data } if !data.is_empty() => {
+                let take = (data.len() as u64).min(remaining) as usize;
+                if !write_chunk_cancellable(stream, &data[..take], &session.cancel, shutdown).await {
+                    aborted = true;
+                    break;
+                }
+                if tee_ok {
+                    if let Some((_, f)) = tmp_cache.as_mut() {
+                        if f.write_all(&data[..take]).await.is_err() {
+                            tee_ok = false;
+                        }
+                    }
+                }
+                session.bytes_sent.fetch_add(take as u64, Ordering::Relaxed);
+                remaining -= take as u64;
+                if last_sync.elapsed() >= SYNC_HEARTBEAT_INTERVAL {
+                    runtime.mark_synced(device_id, epoch);
+                    last_sync = Instant::now();
+                }
+            }
+            ChannelMsg::Eof | ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    let _ = tokio::time::timeout(CHANNEL_CLOSE_TIMEOUT, channel.close()).await;
+    let _ = stream.flush().await;
+
+    if !aborted && remaining == 0 && tee_ok {
+        if let Some((tmp_path, mut tmp_file)) = tmp_cache {
+            if tmp_file.flush().await.is_ok() {
+                drop(tmp_file);
+                let _ = cache.commit(
+                    session.cache_key.clone(),
+                    &tmp_path,
+                    &session.file_name,
+                    total,
+                    false,
+                );
+            } else {
+                drop(tmp_file);
+                let _ = tokio::fs::remove_file(tmp_path).await;
+            }
+        }
+        runtime.mark_synced(device_id, epoch);
+    } else if let Some((tmp_path, tmp_file)) = tmp_cache {
+        drop(tmp_file);
+        let _ = tokio::fs::remove_file(tmp_path).await;
+    }
+
+    ExecRangeResult::Handled(Ok(()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_remote_range_via_sftp(
+    stream: &mut TcpStream,
+    conn: &Arc<SshConnection>,
+    runtime: &DeviceRuntimeManager,
+    device_id: &str,
+    epoch: u64,
+    session: &PreviewSessionEntry,
+    start: u64,
+    end: u64,
+    total: u64,
+    etag: &str,
+    cors_origin: Option<&str>,
+    shutdown: &CancellationToken,
+) -> std::io::Result<()> {
     let sftp = match conn.sftp().await {
         Ok(s) => s,
         Err(e) => {
+            warn!(device = %device_id, error = %e, "preview SFTP open failed");
+            conn.maybe_reset_sftp_on_error(&e).await;
+            if conn.is_closed() {
+                runtime.report_transport_drop(device_id, epoch, e.to_string());
+            }
+            return write_simple_error(stream, 502, "SFTP open failed", cors_origin).await;
+        }
+    };
+    let mut rf = match sftp.open_with_flags(&session.resolved_path, OpenFlags::READ).await {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = e.to_string();
+            warn!(device = %device_id, file = %session.file_name, error = %msg, "preview SFTP file open failed");
+            let app_err = AppError::Io(msg.clone());
+            conn.maybe_reset_sftp_on_error(&app_err).await;
+            if conn.is_closed() {
+                runtime.report_transport_drop(device_id, epoch, msg.clone());
+            }
+            let status = if msg.to_ascii_lowercase().contains("permission") {
+                403
+            } else {
+                404
+            };
+            return write_simple_error(stream, status, "Remote file open failed", cors_origin)
+                .await;
+        }
+    };
+
+    let len = end - start + 1;
+    if start > 0 {
+        if let Err(e) = rf.seek(SeekFrom::Start(start)).await {
+            let app_err = AppError::Io(e.to_string());
+            conn.maybe_reset_sftp_on_error(&app_err).await;
+            if conn.is_closed() {
+                runtime.report_transport_drop(device_id, epoch, app_err.to_string());
+            }
+            return write_simple_error(stream, 502, "SFTP seek failed", cors_origin).await;
+        }
+    }
+    write_response_headers(
+        stream,
+        206,
+        "Partial Content",
+        &session.mime,
+        len,
+        Some((start, end, total)),
+        etag,
+        cors_origin,
+    )
+    .await?;
+    let outcome = stream_remote_chunks(
+        stream,
+        &mut rf,
+        len,
+        &session.cancel,
+        shutdown,
+        &session.bytes_sent,
+        None,
+    )
+    .await;
+    match outcome {
+        StreamOutcome::Complete { .. } => {
+            runtime.mark_synced(device_id, epoch);
+            Ok(())
+        }
+        StreamOutcome::RemoteReadError(msg) => {
+            warn!(device = %device_id, file = %session.file_name, error = %msg, "preview SFTP range read failed");
+            let app_err = AppError::Io(msg.clone());
+            conn.maybe_reset_sftp_on_error(&app_err).await;
+            if conn.is_closed() {
+                runtime.report_transport_drop(device_id, epoch, msg);
+            }
+            Ok(())
+        }
+        StreamOutcome::ClientOrCancelled => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_remote_full_via_sftp(
+    stream: &mut TcpStream,
+    conn: &Arc<SshConnection>,
+    runtime: &DeviceRuntimeManager,
+    device_id: &str,
+    epoch: u64,
+    session: &PreviewSessionEntry,
+    cache: &Arc<PreviewCache>,
+    total: u64,
+    etag: &str,
+    cors_origin: Option<&str>,
+    shutdown: &CancellationToken,
+) -> std::io::Result<()> {
+    let sftp = match conn.sftp().await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!(device = %device_id, error = %e, "preview SFTP open failed");
             conn.maybe_reset_sftp_on_error(&e).await;
             if conn.is_closed() {
                 runtime.report_transport_drop(device_id, epoch, e.to_string());
@@ -460,57 +1041,17 @@ async fn serve_remote_file(
         }
     };
 
-    if let Some((start, end)) = parsed_range {
-        let len = end - start + 1;
-        if start > 0 {
-            if let Err(e) = rf.seek(SeekFrom::Start(start)).await {
-                let app_err = AppError::Io(e.to_string());
-                conn.maybe_reset_sftp_on_error(&app_err).await;
-                if conn.is_closed() {
-                    runtime.report_transport_drop(device_id, epoch, app_err.to_string());
-                }
-                return write_simple_error(stream, 502, "SFTP seek failed", cors_origin).await;
-            }
-        }
-        write_response_headers(
-            stream,
-            206,
-            "Partial Content",
-            &session.mime,
-            len,
-            Some((start, end, total)),
-            cors_origin,
-        )
-        .await?;
-        let outcome = stream_remote_chunks(
-            stream,
-            &mut rf,
-            len,
-            &session.cancel,
-            shutdown,
-            &session.bytes_sent,
-            None,
-        )
-        .await;
-        match outcome {
-            StreamOutcome::Complete { .. } => {
-                runtime.mark_synced(device_id, epoch);
-                return Ok(());
-            }
-            StreamOutcome::RemoteReadError(msg) => {
-                let app_err = AppError::Io(msg.clone());
-                conn.maybe_reset_sftp_on_error(&app_err).await;
-                if conn.is_closed() {
-                    runtime.report_transport_drop(device_id, epoch, msg);
-                }
-                return Ok(());
-            }
-            StreamOutcome::ClientOrCancelled => return Ok(()),
-        }
-    }
-
-    // Full-file GET: write-through to LRU cache ONLY when completed cleanly without truncation.
-    write_response_headers(stream, 200, "OK", &session.mime, total, None, cors_origin).await?;
+    write_response_headers(
+        stream,
+        200,
+        "OK",
+        &session.mime,
+        total,
+        None,
+        etag,
+        cors_origin,
+    )
+    .await?;
     let mut tmp_cache = if total > 0 && total <= MAX_CACHEABLE_BYTES {
         let p = cache.temp_path("stream");
         tokio::fs::File::create(&p).await.ok().map(|f| (p, f))
@@ -564,6 +1105,7 @@ async fn serve_remote_file(
             Ok(())
         }
         (StreamOutcome::RemoteReadError(msg), tmp) => {
+            warn!(device = %device_id, file = %session.file_name, error = %msg, "preview SFTP full read failed");
             if let Some((tmp_path, tmp_file)) = tmp {
                 drop(tmp_file);
                 let _ = tokio::fs::remove_file(tmp_path).await;
@@ -686,17 +1228,23 @@ fn allowed_cors_origin(origin: Option<&str>) -> Option<&str> {
     if raw == "tauri://localhost"
         || raw == "http://tauri.localhost"
         || raw == "https://tauri.localhost"
-        || raw.starts_with("http://127.0.0.1:")
-        || raw.starts_with("http://localhost:")
         || raw == "http://127.0.0.1"
         || raw == "http://localhost"
     {
-        Some(raw)
-    } else {
-        None
+        return Some(raw);
     }
+    if let Some(port) = raw
+        .strip_prefix("http://127.0.0.1:")
+        .or_else(|| raw.strip_prefix("http://localhost:"))
+    {
+        if !port.is_empty() && port.len() <= 5 && port.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(raw);
+        }
+    }
+    None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_response_headers(
     stream: &mut TcpStream,
     status: u16,
@@ -704,6 +1252,7 @@ async fn write_response_headers(
     mime: &str,
     content_length: u64,
     content_range: Option<(u64, u64, u64)>,
+    etag: &str,
     cors_origin: Option<&str>,
 ) -> std::io::Result<()> {
     let mut headers = format!(
@@ -711,10 +1260,11 @@ async fn write_response_headers(
         Content-Type: {mime}\r\n\
         Content-Length: {content_length}\r\n\
         Accept-Ranges: bytes\r\n\
+        ETag: {etag}\r\n\
         Access-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\n\
         X-Content-Type-Options: nosniff\r\n\
         Referrer-Policy: no-referrer\r\n\
-        Cache-Control: private, max-age=300\r\n\
+        Cache-Control: private, no-cache\r\n\
         Connection: close\r\n"
     );
     if let Some(origin) = cors_origin {
@@ -800,9 +1350,11 @@ pub enum RangeOutcome {
     Ignore,
 }
 
-/// Parses HTTP `Range: bytes=...` header with a bounded maximum window for open-ended
-/// requests (`bytes=start-`) to prevent media tags from over-fetching over metered WAN links.
-pub fn parse_byte_range(header: &str, total: u64, max_open_window: u64) -> RangeOutcome {
+/// Parses HTTP `Range: bytes=...` strictly per RFC 9110 §14.1.2 without truncating
+/// explicit or open-ended ranges (macOS CoreMedia / AVFoundation stalls if a `206`
+/// response returns a shorter range than requested; WAN bandwidth is bounded instead by
+/// TCP write backpressure, client disconnect, and session cancellation).
+pub fn parse_byte_range(header: &str, total: u64) -> RangeOutcome {
     if total == 0 {
         return RangeOutcome::Unsatisfiable;
     }
@@ -835,9 +1387,7 @@ pub fn parse_byte_range(header: &str, total: u64, max_open_window: u64) -> Range
     }
 
     let end = if end_s.is_empty() {
-        start
-            .saturating_add(max_open_window.saturating_sub(1))
-            .min(total - 1)
+        total - 1
     } else {
         let Ok(parsed_end) = end_s.parse::<u64>() else {
             return RangeOutcome::Ignore;
@@ -845,15 +1395,7 @@ pub fn parse_byte_range(header: &str, total: u64, max_open_window: u64) -> Range
         if parsed_end < start {
             return RangeOutcome::Unsatisfiable;
         }
-        // Also bound huge explicit ranges from media players (e.g. CoreMedia requesting `0-<size-1>`)
-        // to `max_open_window * 2` so paused videos never over-fetch across metered links.
-        let clamped_end = parsed_end.min(total - 1);
-        let max_span = max_open_window.saturating_mul(2);
-        if clamped_end - start + 1 > max_span {
-            start.saturating_add(max_span - 1).min(total - 1)
-        } else {
-            clamped_end
-        }
+        parsed_end.min(total - 1)
     };
 
     RangeOutcome::Valid(start, end)
@@ -898,39 +1440,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clamps_open_and_huge_explicit_ranges_to_wan_window() {
-        let total = 100 * 1024 * 1024;
-        // Open-ended `bytes=0-` clamped to 512 KiB
+    fn honors_rfc9110_explicit_and_open_ranges_without_truncation() {
+        let total = 200 * 1024 * 1024;
+        // Open-ended `bytes=0-` spans full remainder per RFC 9110 §14.1.2
+        assert_eq!(parse_byte_range("bytes=0-", total), RangeOutcome::Valid(0, total - 1));
+        // Explicit CoreMedia `BYTES=261120-<total-1>` MUST NOT be truncated
         assert_eq!(
-            parse_byte_range("bytes=0-", total, REMOTE_RANGE_WINDOW_WAN),
-            RangeOutcome::Valid(0, REMOTE_RANGE_WINDOW_WAN - 1)
-        );
-        // Case-insensitive `BYTES=` and CoreMedia huge explicit `0-<total-1>` clamped to 2x window
-        assert_eq!(
-            parse_byte_range(&format!("BYTES=0-{}", total - 1), total, REMOTE_RANGE_WINDOW_WAN),
-            RangeOutcome::Valid(0, REMOTE_RANGE_WINDOW_WAN * 2 - 1)
+            parse_byte_range(&format!("BYTES=261120-{}", total - 1), total),
+            RangeOutcome::Valid(261120, total - 1)
         );
         // Normal small explicit range preserved exactly
-        assert_eq!(
-            parse_byte_range("bytes=1024-2047", total, REMOTE_RANGE_WINDOW_WAN),
-            RangeOutcome::Valid(1024, 2047)
-        );
+        assert_eq!(parse_byte_range("bytes=1024-2047", total), RangeOutcome::Valid(1024, 2047));
         // Suffix range
         assert_eq!(
-            parse_byte_range("bytes=-1024", total, REMOTE_RANGE_WINDOW_WAN),
+            parse_byte_range("bytes=-1024", total),
             RangeOutcome::Valid(total - 1024, total - 1)
         );
         // Out of bounds
-        assert_eq!(
-            parse_byte_range("bytes=999999999-", total, REMOTE_RANGE_WINDOW_WAN),
-            RangeOutcome::Unsatisfiable
-        );
+        assert_eq!(parse_byte_range("bytes=999999999-", total), RangeOutcome::Unsatisfiable);
     }
 
     #[test]
-    fn cors_origin_whitelist_rejects_external_sites() {
+    fn cors_origin_whitelist_rejects_external_sites_and_crafted_ports() {
         assert_eq!(allowed_cors_origin(Some("tauri://localhost")), Some("tauri://localhost"));
         assert_eq!(allowed_cors_origin(Some("http://127.0.0.1:5173")), Some("http://127.0.0.1:5173"));
+        assert_eq!(allowed_cors_origin(Some("http://localhost:80.evil.com")), None);
+        assert_eq!(allowed_cors_origin(Some("http://127.0.0.1:")), None);
         assert_eq!(allowed_cors_origin(Some("https://evil.example")), None);
         assert_eq!(allowed_cors_origin(Some("http://127.0.0.1:5173\r\nX: y")), None);
     }

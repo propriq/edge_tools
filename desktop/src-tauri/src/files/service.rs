@@ -656,7 +656,7 @@ pub fn is_probably_editable(name: &str, size: u64) -> bool {
         ".bz2", ".zst", ".7z", ".rar", ".jar", ".so", ".a", ".o", ".bin", ".exe", ".dll", ".dylib",
         ".deb", ".rpm", ".mp4", ".m4v", ".avi", ".mov", ".mkv", ".webm", ".mp3", ".wav", ".flac",
         ".ogg", ".opus", ".m4a", ".aac", ".pcm", ".db", ".sqlite", ".sqlite3", ".bag", ".mcap",
-        ".pcd", ".ply", ".las", ".laz", ".stl", ".obj", ".glb", ".gltf", ".onnx", ".rknn", ".pt",
+        ".pcd", ".ply", ".xyz", ".xyzi", ".pts", ".las", ".laz", ".stl", ".obj", ".glb", ".gltf", ".onnx", ".rknn", ".pt",
         ".pth", ".trt", ".engine", ".tflite", ".whl", ".pyc", ".class", ".wasm", ".ttf", ".otf",
         ".woff", ".woff2",
     ];

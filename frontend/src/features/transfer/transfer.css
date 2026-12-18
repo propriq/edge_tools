@@ -247,6 +247,7 @@
   padding: 0 12px;
   border-bottom: 1px solid var(--line);
   background: color-mix(in srgb, var(--bg-panel) 58%, transparent);
+  -webkit-user-select: none;
   user-select: none;
 }
 .fs-thead-cb {
@@ -265,9 +266,11 @@
 .fs-sort-btn.is-on { color: var(--fg); font-weight: 600; }
 .fs-sort-ic { width: 11px !important; height: 11px !important; color: var(--accent); flex-shrink: 0; }
 
-.flist { flex: 1; overflow-y: auto; padding: 5px 6px 8px; user-select: none; }
+.flist { flex: 1; overflow-y: auto; padding: 5px 6px 8px; -webkit-user-select: none; user-select: none; }
 .fs-row {
   display: grid; grid-template-columns: 24px 1fr 74px 104px; align-items: center; gap: 6px; height: 34px; padding: 0 6px;
+  -webkit-user-select: none;
+  user-select: none;
   border-radius: 8px; font-size: 12.5px; position: relative; cursor: default;
   transition: background var(--dur-fast) var(--ease-out),
               color var(--dur-fast) var(--ease-out),
@@ -372,6 +375,7 @@
   background: var(--bg-panel);
   font-size: 11.5px;
   color: var(--fg-2);
+  -webkit-user-select: none;
   user-select: none;
 }
 .fs-status b { color: var(--accent); font-family: var(--font-mono); font-weight: 600; }

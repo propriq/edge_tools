@@ -252,6 +252,7 @@ pub fn run() {
             commands::preview_inspect,
             commands::preview_list_archive,
             commands::preview_inspect_archive_member,
+            commands::preview_prepare_pointcloud,
             commands::preview_cancel,
             commands::preview_stats,
             commands::preview_open_external,

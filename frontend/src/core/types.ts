@@ -553,6 +553,29 @@ export interface PreviewStreamStats {
   fromCache: boolean;
 }
 
+export interface PointCloudBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+}
+
+export interface PointCloudPrepareResult {
+  sessionId: string;
+  streamUrl: string;
+  totalPoints: number;
+  renderedPoints: number;
+  hasIntensity: boolean;
+  hasRgb: boolean;
+  bounds: PointCloudBounds;
+  intensityMin: number;
+  intensityMax: number;
+  fromCache: boolean;
+  bytesDownloaded: number;
+}
+
 export interface FileFingerprint {
   path: string;
   size: number;

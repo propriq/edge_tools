@@ -398,7 +398,7 @@ export function ImageViewer({
             className="ql-img-el"
             style={{ aspectRatio: `${decoded.width} / ${decoded.height}` }}
           />
-        ) : imgSrc ? (
+        ) : !error && imgSrc ? (
           <img
             ref={imgRef}
             src={imgSrc}
@@ -441,6 +441,7 @@ export function ImageViewer({
         </div>
       )}
 
+      {!error && (
       <div className="ql-dock" onPointerDown={(e) => e.stopPropagation()}>
         {decoded?.raw16 && (
           <>
@@ -524,6 +525,7 @@ export function ImageViewer({
           <Grid className="ic xs" />
         </button>
       </div>
+      )}
     </div>
   );
 }

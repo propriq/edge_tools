@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const MAX_CACHE_BYTES: u64 = 150 * 1024 * 1024;
+const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 64;
+const MAX_EPHEMERAL_FILES: usize = 4;
+const MAX_EPHEMERAL_BYTES: u64 = 512 * 1024 * 1024;
 /// Grace period during which files opened in an external OS application cannot be
 /// evicted by subsequent small Quick Look previews.
 const EXTERNAL_PROTECT_WINDOW: Duration = Duration::from_secs(5 * 60);
@@ -17,11 +19,18 @@ struct CacheRecord {
     protected_until: Option<Instant>,
 }
 
+struct EphemeralRecord {
+    path: PathBuf,
+    size: u64,
+    created_at: Instant,
+}
+
 /// Bounded on-disk LRU cache for remote previewed files so re-opening the same
 /// unchanged file (`endpoint + path + size + mtime`) consumes zero WAN traffic.
 pub struct PreviewCache {
     dir: PathBuf,
     entries: Mutex<HashMap<String, CacheRecord>>,
+    ephemeral: Mutex<Vec<EphemeralRecord>>,
 }
 
 impl PreviewCache {
@@ -36,6 +45,7 @@ impl PreviewCache {
         Self {
             dir,
             entries: Mutex::new(HashMap::new()),
+            ephemeral: Mutex::new(Vec::new()),
         }
     }
 
@@ -128,15 +138,30 @@ impl PreviewCache {
 
         let safe_name = sanitize_filename(original_name);
         let final_path = self.dir.join(format!("{key}_{safe_name}"));
+        let now = Instant::now();
         if std::fs::rename(tmp_file, &final_path).is_err() {
-            let _ = std::fs::remove_file(tmp_file);
+            // On Windows, `rename` fails when target already exists; keep existing file if intact
+            // AND register it in `map` so LRU eviction always tracks it cleanly.
             if final_path.is_file() {
+                let _ = std::fs::remove_file(tmp_file);
+                let disk_size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(size);
+                map.insert(
+                    key,
+                    CacheRecord {
+                        path: final_path.clone(),
+                        size: disk_size,
+                        last_used: now,
+                        protected_until: protect_for_external
+                            .then_some(now + EXTERNAL_PROTECT_WINDOW),
+                    },
+                );
+                evict_if_needed(&mut map);
                 return Some(final_path);
             }
+            let _ = std::fs::remove_file(tmp_file);
             return None;
         }
 
-        let now = Instant::now();
         map.insert(
             key,
             CacheRecord {
@@ -151,7 +176,8 @@ impl PreviewCache {
     }
 
     /// Commits an oversized external-open temp file (> cache budget) under its own
-    /// extension-preserving path so it never flushes the regular Quick Look cache.
+    /// extension-preserving path with bounded retention so repeated external opens never
+    /// leak gigabytes of temp disk.
     pub fn commit_ephemeral_external(&self, tmp_file: &Path, original_name: &str) -> Option<PathBuf> {
         let id = uuid::Uuid::new_v4().simple();
         let safe_name = sanitize_filename(original_name);
@@ -160,12 +186,33 @@ impl PreviewCache {
             let _ = std::fs::remove_file(tmp_file);
             return None;
         }
+        let size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        let mut list = self.ephemeral.lock().unwrap_or_else(|e| e.into_inner());
+        list.push(EphemeralRecord {
+            path: final_path.clone(),
+            size,
+            created_at: Instant::now(),
+        });
+        let mut total: u64 = list.iter().map(|r| r.size).sum();
+        while (list.len() > MAX_EPHEMERAL_FILES || total > MAX_EPHEMERAL_BYTES) && list.len() > 1 {
+            // Prefer evicting records older than the external protection window first
+            let now = Instant::now();
+            let idx = list
+                .iter()
+                .position(|r| now.duration_since(r.created_at) >= EXTERNAL_PROTECT_WINDOW)
+                .unwrap_or(0);
+            let removed = list.remove(idx);
+            total = total.saturating_sub(removed.size);
+            let _ = std::fs::remove_file(removed.path);
+        }
         Some(final_path)
     }
 
     pub fn clear_all(&self) {
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         map.clear();
+        let mut eph = self.ephemeral.lock().unwrap_or_else(|e| e.into_inner());
+        eph.clear();
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for ent in rd.flatten() {
                 let _ = std::fs::remove_file(ent.path());

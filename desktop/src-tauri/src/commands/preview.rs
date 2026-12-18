@@ -1,8 +1,8 @@
 use super::{require_main, AppCoreState};
 use crate::error::{AppError, AppResult};
 use crate::files::{
-    ArchiveListResult, FileEndpoint, PreviewInspectResult, PreviewOpenExternalResult,
-    PreviewStreamStats,
+    ArchiveListResult, FileEndpoint, PointCloudPrepareResult, PreviewInspectResult,
+    PreviewOpenExternalResult, PreviewStreamStats,
 };
 use tauri::{AppHandle, State, Webview};
 use tauri_plugin_opener::OpenerExt;
@@ -45,6 +45,23 @@ pub async fn preview_inspect_archive_member(
     state
         .preview
         .inspect_archive_member(&endpoint, &archive_path, &member_path)
+        .await
+}
+
+/// Parses & decimates a point cloud (`.pcd` / `.ply` / `.xyz` / `.pts`) into a compact GPU-ready
+/// `EPC1` binary served over the loopback preview server.
+#[tauri::command]
+pub async fn preview_prepare_pointcloud(
+    caller: Webview,
+    state: State<'_, AppCoreState>,
+    endpoint: FileEndpoint,
+    path: String,
+    session_id: Option<String>,
+) -> AppResult<PointCloudPrepareResult> {
+    require_main(&caller)?;
+    state
+        .preview
+        .prepare_pointcloud(&endpoint, &path, session_id.as_deref())
         .await
 }
 

@@ -44,6 +44,21 @@ export function AudioViewer({ inspect, streamUrl, onLoaded }: AudioViewerProps) 
   const [analyzingWave, setAnalyzingWave] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const manualWaveCtrlRef = useRef<AbortController | null>(null);
+  const lastStatsRefreshRef = useRef(0);
+
+  const notifyStatsThrottled = useCallback(
+    (force = false) => {
+      if (!onLoaded) return;
+      const now = Date.now();
+      if (force || now - lastStatsRefreshRef.current >= 1500) {
+        lastStatsRefreshRef.current = now;
+        onLoaded();
+      }
+    },
+    [onLoaded],
+  );
+
   const canAnalyzeStaticWave =
     !inspect.isRawPcm && inspect.size > 0 && inspect.size <= MAX_STATIC_WAVE_BYTES;
 
@@ -185,8 +200,30 @@ export function AudioViewer({ inspect, streamUrl, onLoaded }: AudioViewerProps) 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inspect.sessionId]);
 
+  // StrictMode-safe audio lifecycle: ensure `src` is synced on mount/re-mount and
+  // cleanly abort any in-flight Range fetches on unmount.
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el) return;
+    if (effectiveUrl) {
+      if (el.getAttribute("src") !== effectiveUrl) {
+        el.src = effectiveUrl;
+        el.load();
+      }
+    } else {
+      el.removeAttribute("src");
+    }
+    return () => {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+    };
+  }, [effectiveUrl]);
+
   useEffect(() => {
     return () => {
+      manualWaveCtrlRef.current?.abort();
+      manualWaveCtrlRef.current = null;
       cancelAnimationFrame(rafRef.current);
       if (audioCtxRef.current) {
         void audioCtxRef.current.close();
@@ -369,7 +406,8 @@ export function AudioViewer({ inspect, streamUrl, onLoaded }: AudioViewerProps) 
     if (!el || !Number.isFinite(duration) || duration <= 0) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const padX = 44;
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - padX) / (rect.width - padX * 2)));
+    const span = Math.max(1, rect.width - padX * 2);
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - padX) / span));
     el.currentTime = ratio * duration;
     setCurrentTime(el.currentTime);
   };
@@ -387,9 +425,13 @@ export function AudioViewer({ inspect, streamUrl, onLoaded }: AudioViewerProps) 
           const d = e.currentTarget.duration;
           setDuration(Number.isFinite(d) ? d : 0);
           e.currentTarget.playbackRate = RATES[rateIdx];
-          onLoaded?.();
+          notifyStatsThrottled(true);
         }}
-        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+        onProgress={() => notifyStatsThrottled(false)}
+        onTimeUpdate={(e) => {
+          setCurrentTime(e.currentTarget.currentTime);
+          notifyStatsThrottled(false);
+        }}
         onPlay={() => setPlaying(true)}
         onPause={() => setPlaying(false)}
         onEnded={() => setPlaying(false)}
@@ -462,7 +504,10 @@ export function AudioViewer({ inspect, streamUrl, onLoaded }: AudioViewerProps) 
               title="主动拉取音频并绘制完整静态波形"
               onClick={(e) => {
                 e.currentTarget.blur();
-                void decodeStaticWaveform();
+                manualWaveCtrlRef.current?.abort();
+                const ctrl = new AbortController();
+                manualWaveCtrlRef.current = ctrl;
+                void decodeStaticWaveform(ctrl.signal);
               }}
             >
               <Activity className="ic xs" />

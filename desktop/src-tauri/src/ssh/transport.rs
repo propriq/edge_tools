@@ -522,9 +522,18 @@ impl SshConnection {
             .map_err(|_| AppError::Timeout("启动 SFTP 子系统超时".into()))?
             .map_err(|e| AppError::Connection(format!("启动 SFTP 子系统失败: {e}")))?;
 
+        // Bound SFTP pipelining so `russh-sftp` 4.0.0 does not fire 16 × 255 KiB (4.08 MiB)
+        // read-ahead packets simultaneously under its default 10s packet timeout on WAN/multi-hop links.
+        let sftp_cfg = russh_sftp::client::Config {
+            max_packet_len: 64 * 1024,
+            max_concurrent_reads: 4,
+            max_concurrent_writes: 8,
+            max_write_packet_len: 32 * 1024,
+            request_timeout_secs: 30,
+        };
         let session = tokio::time::timeout(
-            Duration::from_secs(10),
-            SftpSession::new(channel.into_stream()),
+            Duration::from_secs(15),
+            SftpSession::new_with_config(channel.into_stream(), sftp_cfg),
         )
         .await
         .map_err(|_| AppError::Timeout("初始化 SFTP 会话超时".into()))?

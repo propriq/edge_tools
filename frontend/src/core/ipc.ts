@@ -256,6 +256,12 @@ export const api = {
       archivePath,
       memberPath,
     }),
+  previewPreparePointCloud: (endpoint: FileEndpoint, path: string, sessionId?: string) =>
+    call<import("./types").PointCloudPrepareResult>("preview_prepare_pointcloud", {
+      endpoint,
+      path,
+      sessionId: sessionId ?? null,
+    }),
   previewCancel: (sessionId: string) => call<void>("preview_cancel", { sessionId }),
   previewStats: (sessionId: string) =>
     call<import("./types").PreviewStreamStats>("preview_stats", { sessionId }),

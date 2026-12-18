@@ -66,6 +66,8 @@
   background: color-mix(in srgb, var(--bg-panel) 86%, transparent);
   border-bottom: 1px solid var(--line);
   flex-shrink: 0;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .ql-title-wrap {
   display: flex;
@@ -354,6 +356,7 @@
   align-items: center;
   justify-content: center;
   cursor: grab;
+  -webkit-user-select: none;
   user-select: none;
 }
 .ql-img-stage:active {
@@ -642,6 +645,7 @@
   font-size: 12.5px;
   color: var(--fg);
   cursor: pointer;
+  -webkit-user-select: none;
   user-select: none;
   transition: background 110ms ease;
 }
@@ -769,4 +773,110 @@
   flex-wrap: wrap;
   justify-content: center;
   gap: 8px;
+}
+
+/* 3D Point Cloud WebGL2 Viewer */
+.ql-pcd-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Keep Quick Look chrome & non-document stages non-selectable on WKWebView while
+   preserving text selection on Markdown, raw text snippets, and file header diagnostics. */
+.ql-dock,
+.ql-hud,
+.ql-nav,
+.ql-archive-bar,
+.ql-archive-note,
+.ql-video-stage,
+.ql-audio-stage,
+.ql-info-card {
+  -webkit-user-select: none;
+  user-select: none;
+}
+.ql-md-body,
+.ql-text-pre,
+.ql-info-magic {
+  -webkit-user-select: text;
+  user-select: text;
+}
+.ql-pcd-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  transition: opacity 160ms var(--ease-out);
+}
+.ql-pcd-canvas:active {
+  cursor: grabbing;
+}
+.ql-pcd-canvas.is-measure {
+  cursor: crosshair;
+}
+.ql-pcd-tune {
+  position: absolute;
+  bottom: 58px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 276px;
+  padding: 12px 14px 10px;
+  border-radius: var(--r);
+  background: var(--bg-surface);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-2);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  z-index: 10;
+}
+.ql-pcd-tune-row {
+  display: grid;
+  grid-template-columns: 44px 1fr 48px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--fg-2);
+}
+.ql-pcd-tune-row input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.ql-pcd-tune-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--fg);
+  text-align: right;
+}
+.ql-pcd-tune-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+}
+.ql-pcd-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-2);
+  cursor: pointer;
+}
+.ql-pcd-reset-link {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.ql-pcd-reset-link:hover {
+  background: var(--accent-soft);
 }

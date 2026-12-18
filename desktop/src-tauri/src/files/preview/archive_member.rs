@@ -20,8 +20,13 @@ use tokio_util::sync::CancellationToken;
 
 /// Hard upper bound for single-member extraction into local preview cache (guards against zip/tar bombs).
 const MAX_MEMBER_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
+/// Point cloud files inside archives (e.g. SLAM `map.pcd`) may be up to 128 MiB uncompressed.
+const MAX_MEMBER_POINTCLOUD_BYTES: u64 = 128 * 1024 * 1024;
+/// Small solid TAR/TAR.GZ archives can fall back to pure-Rust local unpack if remote `tar` is absent.
+const SMALL_LOCAL_FALLBACK_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
 const HEADER_PROBE_BYTES: usize = 4096;
 const MAX_TEXT_FALLBACK_BYTES: u64 = 4 * 1024 * 1024;
+const REMOTE_MEMBER_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub fn validate_member_path(raw: &str) -> AppResult<&str> {
     if raw.is_empty() || raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
@@ -180,6 +185,12 @@ pub async fn inspect_archive_member(
         .and_then(|s| s.to_str())
         .unwrap_or(&member_path)
         .to_string();
+    let max_member_bytes = if classify_by_name(&member_name).category == PreviewCategory::PointCloud
+    {
+        MAX_MEMBER_POINTCLOUD_BYTES
+    } else {
+        MAX_MEMBER_PREVIEW_BYTES
+    };
 
     let cache_key = PreviewCache::make_key(
         &endpoint_key,
@@ -197,9 +208,11 @@ pub async fn inspect_archive_member(
             let arc_pb = PathBuf::from(&resolved_archive);
             let mem_clone = member_path.clone();
             let dst_pb = tmp_path.clone();
-            tokio::task::spawn_blocking(move || extract_local_member(&arc_pb, &mem_clone, &dst_pb))
-                .await
-                .map_err(|e| AppError::Io(format!("读取压缩包内文件任务失败: {e}")))??
+            tokio::task::spawn_blocking(move || {
+                extract_local_member(&arc_pb, &mem_clone, &dst_pb, max_member_bytes)
+            })
+            .await
+            .map_err(|e| AppError::Io(format!("读取压缩包内文件任务失败: {e}")))??
         } else {
             let FileEndpoint::Device { device_id } = endpoint else {
                 return Err(AppError::InvalidInput("无效设备端点".into()));
@@ -210,14 +223,26 @@ pub async fn inspect_archive_member(
             let DeviceTransport::Ssh(conn) = transport else {
                 return Err(AppError::Io("远端连接不可用".into()));
             };
-            match extract_remote_member(&conn, &resolved_archive, &member_path, &tmp_path, shutdown)
-                .await
+            match extract_remote_member(
+                &conn,
+                cache,
+                device_id,
+                &resolved_archive,
+                archive_size,
+                archive_mtime,
+                &member_path,
+                &tmp_path,
+                max_member_bytes,
+                shutdown,
+            )
+            .await
             {
                 Ok(n) => {
                     runtime.mark_synced(device_id, epoch);
                     n
                 }
                 Err(err) => {
+                    conn.maybe_reset_sftp_on_error(&err).await;
                     if conn.is_closed() {
                         runtime.report_transport_drop(device_id, epoch, err.to_string());
                     }
@@ -333,7 +358,7 @@ pub async fn inspect_archive_member(
     })
 }
 
-fn copy_bounded_sync<R: Read>(mut reader: R, dst: &Path) -> AppResult<u64> {
+fn copy_bounded_sync<R: Read>(mut reader: R, dst: &Path, max_bytes: u64) -> AppResult<u64> {
     let mut out = std::fs::File::create(dst)?;
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
@@ -345,10 +370,10 @@ fn copy_bounded_sync<R: Read>(mut reader: R, dst: &Path) -> AppResult<u64> {
             break;
         }
         total += n as u64;
-        if total > MAX_MEMBER_PREVIEW_BYTES {
+        if total > max_bytes {
             return Err(AppError::InvalidInput(format!(
                 "该压缩包内文件超过单文件预览上限（{} MB），建议先就地解压再查看。",
-                MAX_MEMBER_PREVIEW_BYTES / (1024 * 1024)
+                max_bytes / (1024 * 1024)
             )));
         }
         std::io::Write::write_all(&mut out, &buf[..n])?;
@@ -357,7 +382,12 @@ fn copy_bounded_sync<R: Read>(mut reader: R, dst: &Path) -> AppResult<u64> {
     Ok(total)
 }
 
-fn extract_local_member(archive_path: &Path, member_path: &str, dst: &Path) -> AppResult<u64> {
+fn extract_local_member(
+    archive_path: &Path,
+    member_path: &str,
+    dst: &Path,
+    max_bytes: u64,
+) -> AppResult<u64> {
     let name = archive_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -371,12 +401,12 @@ fn extract_local_member(archive_path: &Path, member_path: &str, dst: &Path) -> A
             let mut za = zip::ZipArchive::new(file)
                 .map_err(|e| AppError::Io(format!("打开 ZIP 失败: {e}")))?;
             if let Ok(entry) = za.by_name(member_path) {
-                return copy_bounded_sync(entry, dst);
+                return copy_bounded_sync(entry, dst, max_bytes);
             }
             for i in 0..za.len() {
                 if let Ok(entry) = za.by_index(i) {
                     if normalize_member_match(entry.name()) == target_norm {
-                        return copy_bounded_sync(entry, dst);
+                        return copy_bounded_sync(entry, dst, max_bytes);
                     }
                 }
             }
@@ -400,7 +430,7 @@ fn extract_local_member(archive_path: &Path, member_path: &str, dst: &Path) -> A
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 if p == member_path || normalize_member_match(&p) == target_norm {
-                    return copy_bounded_sync(entry, dst);
+                    return copy_bounded_sync(entry, dst, max_bytes);
                 }
             }
             Err(AppError::NotFound(format!("压缩包内未找到条目: {member_path}")))
@@ -408,7 +438,7 @@ fn extract_local_member(archive_path: &Path, member_path: &str, dst: &Path) -> A
         "gz" => {
             let file = std::fs::File::open(archive_path)?;
             let gz = flate2::read::GzDecoder::new(file);
-            copy_bounded_sync(gz, dst)
+            copy_bounded_sync(gz, dst, max_bytes)
         }
         "tar.bz2" | "tar.xz" | "tar.zst" => {
             let mut cmd = std::process::Command::new("tar");
@@ -422,21 +452,24 @@ fn extract_local_member(archive_path: &Path, member_path: &str, dst: &Path) -> A
                 .arg(member_path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| AppError::Io(format!("调用本机 tar 抽取单文件失败: {e}")))?;
             let stdout = child
                 .stdout
                 .take()
                 .ok_or_else(|| AppError::Io("读取 tar 输出流失败".into()))?;
-            let res = copy_bounded_sync(stdout, dst);
+            let res = copy_bounded_sync(stdout, dst, max_bytes);
             if res.is_err() {
                 let _ = child.kill();
             }
             let status = child.wait()?;
             let bytes = res?;
-            if !status.success() && bytes == 0 {
-                return Err(AppError::Io("本机 tar 抽取该包内文件失败".into()));
+            if !status.success() {
+                return Err(AppError::Io(format!(
+                    "本机 tar 抽取该包内文件失败（退出码 {:?}）",
+                    status.code()
+                )));
             }
             Ok(bytes)
         }
@@ -446,11 +479,17 @@ fn extract_local_member(archive_path: &Path, member_path: &str, dst: &Path) -> A
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn extract_remote_member(
-    conn: &SshConnection,
+    conn: &Arc<SshConnection>,
+    cache: &Arc<PreviewCache>,
+    device_id: &str,
     resolved_archive: &str,
+    archive_size: u64,
+    archive_mtime: i64,
     member_path: &str,
     dst: &Path,
+    max_bytes: u64,
     shutdown: &CancellationToken,
 ) -> AppResult<u64> {
     let name = Path::new(resolved_archive)
@@ -458,6 +497,69 @@ async fn extract_remote_member(
         .and_then(|s| s.to_str())
         .unwrap_or("");
     let kind = detect_archive_type(name);
+
+    // 1. ZIP / WHL / JAR: 100% pure-Rust compressed-range fetch + local inflate + CRC32 verify!
+    // Zero remote tools (`python3`/`unzip`) required; zero full-ZIP download.
+    if kind == "zip" {
+        let sftp = conn.sftp().await?;
+        let tmp_comp = cache.temp_path("zcomp");
+        let _comp_guard = TempFileGuard::new(tmp_comp.clone());
+        let (written, _wire) = super::remote_zip::extract_remote_zip_member_pure(
+            conn,
+            &sftp,
+            device_id,
+            resolved_archive,
+            archive_size,
+            archive_mtime,
+            member_path,
+            dst,
+            &tmp_comp,
+            max_bytes,
+            shutdown,
+        )
+        .await?;
+        return Ok(written);
+    }
+
+    // 2. Single-file `.gz`: pure-Rust local gunzip (zero remote `gzip` tool required!)
+    if kind == "gz" {
+        if archive_size > max_bytes.saturating_add(4 * 1024 * 1024) {
+            return Err(AppError::InvalidInput(format!(
+                "该 GZIP 文件超过预览上限（{} MB），请先转存到本地查看。",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+        let tmp_gz = cache.temp_path("gzraw");
+        let _gz_guard = TempFileGuard::new(tmp_gz.clone());
+        super::stream_remote_file_to_local(
+            conn,
+            resolved_archive,
+            archive_size,
+            &tmp_gz,
+            false,
+            shutdown,
+        )
+        .await?;
+        let gz_pb = tmp_gz.clone();
+        let dst_pb = dst.to_path_buf();
+        let written = tokio::task::spawn_blocking(move || {
+            let f = std::fs::File::open(&gz_pb)?;
+            let gz = flate2::read::GzDecoder::new(f);
+            copy_bounded_sync(gz, &dst_pb, max_bytes)
+        })
+        .await
+        .map_err(|e| AppError::Io(format!("本机解压 GZIP 任务失败: {e}")))??;
+        return Ok(written);
+    }
+
+    // 3. Solid TAR formats: prefer remote `tar -xOf` for large archives to save WAN bandwidth,
+    // properly waiting for `ExitStatus` + capturing stderr (never breaking early on `Eof`!).
+    if !matches!(kind, "tar" | "tar.gz" | "tar.bz2" | "tar.xz" | "tar.zst") {
+        return Err(AppError::InvalidInput(format!(
+            "远端 {kind} 暂不支持免解压单文件预览，可先点击底部「就地解压」后查看。"
+        )));
+    }
+
     let safe_arc = if resolved_archive.starts_with('/') {
         resolved_archive.to_string()
     } else {
@@ -465,39 +567,28 @@ async fn extract_remote_member(
     };
     let qp_arc = shell_quote(&safe_arc);
     let qp_mem = shell_quote(member_path);
-    let to = "TMO=''; if command -v timeout >/dev/null 2>&1; then TMO='timeout 20'; fi;";
-
-    let cmd = match kind {
-        "zip" => format!(
-            "{to} if command -v python3 >/dev/null 2>&1; then \
-             $TMO python3 -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); \
-             f=z.open(sys.argv[2]); \
-             import shutil; shutil.copyfileobj(f, sys.stdout.buffer)' {qp_arc} {qp_mem}; \
-             elif command -v unzip >/dev/null 2>&1; then $TMO unzip -p -- {qp_arc} {qp_mem}; \
-             else exit 127; fi"
-        ),
-        "tar" | "tar.gz" | "tar.bz2" | "tar.xz" | "tar.zst" => {
-            let zstd_flag = if kind == "tar.zst" { "--zstd " } else { "" };
-            format!(
-                "{to} if tar --help 2>/dev/null | grep -q -- '--force-local'; then \
-                 $TMO tar --force-local {zstd_flag}-xOf {qp_arc} -- {qp_mem}; \
-                 else $TMO tar {zstd_flag}-xOf {qp_arc} -- {qp_mem}; fi"
-            )
-        }
-        "gz" => format!("{to} $TMO gzip -dc -- {qp_arc}"),
-        _ => {
-            return Err(AppError::InvalidInput(format!(
-                "远端 {kind} 暂不支持免解压单文件预览，可先点击底部「就地解压」后查看。"
-            )));
-        }
-    };
+    let to = "TMO=''; if timeout 1 true 2>/dev/null; then TMO='timeout 90'; elif timeout -t 1 true 2>/dev/null; then TMO='timeout -t 90'; fi;";
+    let zstd_flag = if kind == "tar.zst" { "--zstd " } else { "" };
+    let cmd = format!(
+        "{to} if ! command -v tar >/dev/null 2>&1; then exit 127; fi; \
+         if tar --help 2>/dev/null | grep -q -- '--force-local'; then \
+         $TMO tar --force-local {zstd_flag}-xOf {qp_arc} -- {qp_mem}; \
+         else $TMO tar {zstd_flag}-xOf {qp_arc} -- {qp_mem}; fi"
+    );
 
     let mut channel = conn.open_exec_channel(&cmd).await?;
     let mut out = tokio::fs::File::create(dst).await?;
     let mut total = 0u64;
     let mut exit_code: Option<u32> = None;
+    let mut saw_exit = false;
+    let mut stderr_buf = Vec::new();
 
     loop {
+        let wait_timeout = if saw_exit {
+            Duration::from_millis(500)
+        } else {
+            REMOTE_MEMBER_IDLE_TIMEOUT
+        };
         let msg = tokio::select! {
             _ = shutdown.cancelled() => {
                 let _ = channel.close().await;
@@ -506,12 +597,13 @@ async fn extract_remote_member(
             _ = conn.wait_closed() => {
                 return Err(AppError::Offline("SSH 连接已断开".into()));
             }
-            m = tokio::time::timeout(Duration::from_secs(22), channel.wait()) => {
+            m = tokio::time::timeout(wait_timeout, channel.wait()) => {
                 match m {
                     Ok(msg) => msg,
+                    Err(_) if saw_exit => break,
                     Err(_) => {
                         let _ = channel.close().await;
-                        return Err(AppError::Io("抽取包内单文件超时（压缩包可能较大）".into()));
+                        return Err(AppError::Timeout("抽取包内单文件超时（压缩包可能较大）".into()));
                     }
                 }
             }
@@ -520,33 +612,74 @@ async fn extract_remote_member(
         match msg {
             ChannelMsg::Data { data } => {
                 total += data.len() as u64;
-                if total > MAX_MEMBER_PREVIEW_BYTES {
+                if total > max_bytes {
                     let _ = channel.close().await;
                     return Err(AppError::InvalidInput(format!(
                         "该包内单文件超过预览上限（{} MB），请先就地解压再查看。",
-                        MAX_MEMBER_PREVIEW_BYTES / (1024 * 1024)
+                        max_bytes / (1024 * 1024)
                     )));
                 }
                 out.write_all(&data).await?;
             }
+            ChannelMsg::ExtendedData { data, .. } => {
+                if stderr_buf.len() < 1024 {
+                    let room = 1024 - stderr_buf.len();
+                    stderr_buf.extend_from_slice(&data[..data.len().min(room)]);
+                }
+            }
             ChannelMsg::ExitStatus { exit_status } => {
                 exit_code = Some(exit_status);
+                saw_exit = true;
             }
-            ChannelMsg::Eof => break,
+            ChannelMsg::Close => break,
+            ChannelMsg::Eof => {
+                // NEVER break on Eof! OpenSSH sends Eof BEFORE ExitStatus.
+            }
             _ => {}
         }
     }
     out.flush().await?;
     drop(out);
 
-    if let Some(code) = exit_code {
-        if code != 0 && total == 0 {
-            return Err(AppError::Io(if code == 127 {
-                "远端设备未安装 python3/unzip，无法免解压读取包内单文件".into()
-            } else {
-                format!("远端抽取该包内文件失败（退出码 {code}）")
-            }));
+    let code = exit_code.unwrap_or(0);
+    if code != 0 {
+        // Hybrid pure-Rust fallback for small `.tar` / `.tar.gz` when remote lacks `tar`
+        if code == 127
+            && matches!(kind, "tar" | "tar.gz")
+            && archive_size > 0
+            && archive_size <= SMALL_LOCAL_FALLBACK_ARCHIVE_BYTES
+        {
+            let tmp_arc = cache.temp_path("tarfallback");
+            let _arc_guard = TempFileGuard::new(tmp_arc.clone());
+            super::stream_remote_file_to_local(
+                conn,
+                resolved_archive,
+                archive_size,
+                &tmp_arc,
+                false,
+                shutdown,
+            )
+            .await?;
+            let arc_pb = tmp_arc.clone();
+            let mem = member_path.to_string();
+            let dst_pb = dst.to_path_buf();
+            return tokio::task::spawn_blocking(move || {
+                extract_local_member(&arc_pb, &mem, &dst_pb, max_bytes)
+            })
+            .await
+            .map_err(|e| AppError::Io(format!("本机解析 TAR 失败: {e}")))?;
         }
+
+        let stderr_str = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+        return Err(AppError::Io(if code == 127 {
+            "远端设备未安装 tar，无法免解压读取该大压缩包，可先转存到本地再查看".into()
+        } else if code == 124 {
+            "远端抽取该包内文件超时（流式压缩包可能较大），建议先就地解压后查看".into()
+        } else if !stderr_str.is_empty() {
+            format!("远端抽取该包内文件失败（退出码 {code}）: {stderr_str}")
+        } else {
+            format!("远端抽取该包内文件失败（退出码 {code}）")
+        }));
     }
     Ok(total)
 }
@@ -577,7 +710,7 @@ mod tests {
             zw.finish().unwrap();
         }
         let dst = tmp.path().join("out.pgm");
-        let n = extract_local_member(&zip_path, "images/test.pgm", &dst).unwrap();
+        let n = extract_local_member(&zip_path, "images/test.pgm", &dst, MAX_MEMBER_PREVIEW_BYTES).unwrap();
         assert_eq!(n, 12);
         assert_eq!(std::fs::read(&dst).unwrap(), b"P5\n1 1\n255\n\x80");
     }

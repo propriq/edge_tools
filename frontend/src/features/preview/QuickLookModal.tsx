@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ChevronLeft,
@@ -17,6 +17,7 @@ import { usePresence } from "../../core/usePresence";
 import type {
   ArchiveEntryItem,
   ArchiveListResult,
+  FileEndpoint,
   PreviewInspectResult,
 } from "../../core/types";
 import { useWorkbenchStore } from "../../store/useWorkbenchStore";
@@ -29,6 +30,12 @@ import { DocumentViewer } from "./viewers/DocumentViewer";
 import { ImageViewer } from "./viewers/ImageViewer";
 import { UnsupportedCard } from "./viewers/UnsupportedCard";
 import { VideoViewer } from "./viewers/VideoViewer";
+
+const PointCloudViewer = lazy(() =>
+  import("./viewers/PointCloudViewer").then((m) => ({ default: m.PointCloudViewer })),
+);
+
+const LOCAL_ENDPOINT: FileEndpoint = { kind: "local" };
 
 interface ArchiveDrillState {
   member: ArchiveEntryItem;
@@ -211,7 +218,7 @@ export function QuickLookModal() {
   }, [open, endpoint, entry, archiveDrill, cancelSessionRef, registerCopy]);
 
   const activeInspect = archiveDrill ? memberInspect : inspect;
-  const activeEndpoint = archiveDrill ? ({ kind: "local" } as const) : endpoint;
+  const activeEndpoint = archiveDrill ? LOCAL_ENDPOINT : endpoint;
 
   // Lightweight text preview (works uniformly for both external text files and drilled archive members)
   useEffect(() => {
@@ -610,6 +617,20 @@ export function QuickLookModal() {
                   onRegisterCopy={registerCopy}
                   onLoaded={refreshTransferStats}
                 />
+              ) : activeInspect.category === "pointCloud" ? (
+                <Suspense fallback={<div className="ql-center-state muted">正在初始化 3D 视图…</div>}>
+                  <PointCloudViewer
+                    key={activeInspect.sessionId}
+                    endpoint={activeEndpoint}
+                    inspect={activeInspect}
+                    onRegisterCopy={registerCopy}
+                    onLoaded={({ bytesDownloaded, fromCache }) => {
+                      if (!isDrilled) {
+                        setTransferredBytes(fromCache ? 0 : bytesDownloaded);
+                      }
+                    }}
+                  />
+                </Suspense>
               ) : (activeInspect.category === "pdf" || activeInspect.category === "markdown") &&
                 activeInspect.streamUrl ? (
                 <DocumentViewer

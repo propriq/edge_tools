@@ -20,13 +20,35 @@ export function VideoViewer({ inspect, streamUrl, onRegisterCopy, onLoaded }: Vi
   const [duration, setDuration] = useState(0);
   const [rateIdx, setRateIdx] = useState(1);
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
+  const [buffering, setBuffering] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const lastStatsRefreshRef = useRef(0);
+
+  const notifyStatsThrottled = useCallback(
+    (force = false) => {
+      if (!onLoaded) return;
+      const now = Date.now();
+      if (force || now - lastStatsRefreshRef.current >= 1500) {
+        lastStatsRefreshRef.current = now;
+        onLoaded();
+      }
+    },
+    [onLoaded],
+  );
 
   const togglePlay = useCallback(() => {
     const v = videoRef.current;
     if (!v) return;
-    if (v.paused) void v.play().catch(() => {});
-    else v.pause();
+    if (v.paused) {
+      setError(null);
+      void v.play().catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setError(`无法开始播放：${msg}（可点右上角「⋯ → 用本机应用打开」）`);
+      });
+    } else {
+      v.pause();
+    }
   }, []);
 
   const stepFrame = useCallback((dir: -1 | 1) => {
@@ -58,22 +80,42 @@ export function VideoViewer({ inspect, streamUrl, onRegisterCopy, onLoaded }: Vi
     return () => window.removeEventListener("keydown", onKey);
   }, [stepFrame, togglePlay]);
 
+  // StrictMode-safe media lifecycle: ensure `src` is attached on mount/re-mount and
+  // cleanly release WKWebView AVFoundation decoder & in-flight Range fetches on unmount.
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.getAttribute("src") !== streamUrl) {
+      v.src = streamUrl;
+      v.load();
+    }
+    return () => {
+      v.pause();
+      v.removeAttribute("src");
+      v.load();
+    };
+  }, [streamUrl]);
+
   useEffect(() => {
     onRegisterCopy(async () => {
       const v = videoRef.current;
       if (!v || v.videoWidth === 0 || typeof ClipboardItem === "undefined" || !navigator.clipboard?.write) {
         return false;
       }
-      const c = document.createElement("canvas");
-      c.width = v.videoWidth;
-      c.height = v.videoHeight;
-      const ctx = c.getContext("2d");
-      if (!ctx) return false;
-      ctx.drawImage(v, 0, 0);
-      const blob = await new Promise<Blob | null>((r) => c.toBlob((b) => r(b), "image/png"));
-      if (!blob) return false;
-      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-      return true;
+      try {
+        const c = document.createElement("canvas");
+        c.width = v.videoWidth;
+        c.height = v.videoHeight;
+        const ctx = c.getContext("2d");
+        if (!ctx) return false;
+        ctx.drawImage(v, 0, 0);
+        const blob = await new Promise<Blob | null>((r) => c.toBlob((b) => r(b), "image/png"));
+        if (!blob) return false;
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        return true;
+      } catch {
+        return false;
+      }
     });
     return () => onRegisterCopy(null);
   }, [onRegisterCopy]);
@@ -81,27 +123,59 @@ export function VideoViewer({ inspect, streamUrl, onRegisterCopy, onLoaded }: Vi
   return (
     <div className="ql-video-stage">
       {error && <div className="ql-center-state ql-err">{error}</div>}
+      {!error && buffering && <div className="ql-center-state muted">正在缓冲视频分片…</div>}
       <video
         ref={videoRef}
         src={streamUrl}
         preload="metadata"
-        crossOrigin="anonymous"
         playsInline
         className="ql-video-el"
+        style={{ opacity: error ? 0 : 1 }}
         onClick={togglePlay}
         onLoadedMetadata={(e) => {
           const v = e.currentTarget;
           setDuration(Number.isFinite(v.duration) ? v.duration : 0);
           if (v.videoWidth > 0) setDims({ w: v.videoWidth, h: v.videoHeight });
-          onLoaded?.();
+          setBuffering(false);
+          notifyStatsThrottled(true);
         }}
-        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+        onCanPlay={() => {
+          setBuffering(false);
+          notifyStatsThrottled(false);
+        }}
+        onWaiting={() => setBuffering(true)}
+        onStalled={() => notifyStatsThrottled(false)}
+        onProgress={() => notifyStatsThrottled(false)}
+        onTimeUpdate={(e) => {
+          setCurrentTime(e.currentTarget.currentTime);
+          notifyStatsThrottled(false);
+        }}
+        onPlaying={() => {
+          setPlaying(true);
+          setBuffering(false);
+          notifyStatsThrottled(false);
+        }}
         onPlay={() => setPlaying(true)}
-        onPause={() => setPlaying(false)}
-        onEnded={() => setPlaying(false)}
-        onError={() =>
-          setError("浏览器内核不支持该视频编码（例如 HEVC/H.265），可点右上角「⋯ → 用本机应用打开」")
-        }
+        onPause={() => {
+          setPlaying(false);
+          setBuffering(false);
+        }}
+        onEnded={() => {
+          setPlaying(false);
+          setBuffering(false);
+        }}
+        onError={(e) => {
+          setBuffering(false);
+          const code = e.currentTarget.error?.code;
+          if (code === 1) return;
+          if (code === 2) {
+            setError("视频流传输中断（设备连接抖动或超时），可重新打开或点右上角「⋯ → 用本机应用打开」");
+          } else if (code === 3) {
+            setError("浏览器内核无法解码该视频编码（例如 HEVC/H.265 或 OpenCV mp4v），可点右上角「⋯ → 用本机应用打开」");
+          } else {
+            setError("浏览器内核不支持该视频封装或编码格式，可点右上角「⋯ → 用本机应用打开」");
+          }
+        }}
       />
 
       <div className="ql-hud">

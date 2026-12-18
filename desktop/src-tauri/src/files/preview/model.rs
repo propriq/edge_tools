@@ -100,3 +100,19 @@ pub struct PreviewStreamStats {
     pub bytes_transferred: u64,
     pub from_cache: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PointCloudPrepareResult {
+    pub session_id: String,
+    pub stream_url: String,
+    pub total_points: u32,
+    pub rendered_points: u32,
+    pub has_intensity: bool,
+    pub has_rgb: bool,
+    pub bounds: super::pointcloud::PointCloudBounds,
+    pub intensity_min: f32,
+    pub intensity_max: f32,
+    pub from_cache: bool,
+    pub bytes_downloaded: u64,
+}

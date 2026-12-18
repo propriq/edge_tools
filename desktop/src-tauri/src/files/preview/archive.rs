@@ -3,15 +3,12 @@ use crate::error::{AppError, AppResult};
 use crate::files::service::{resolve_local, resolve_remote, FileEndpoint};
 use crate::runtime::{DeviceRuntimeManager, DeviceTransport};
 use crate::ssh::{shell_quote, SshConnection};
-use russh_sftp::protocol::OpenFlags;
-use std::io::{BufRead, BufReader, Read, SeekFrom};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const MAX_ARCHIVE_ENTRIES: usize = 2000;
-const ZIP_TAIL_PROBE_BYTES: u64 = 64 * 1024;
 /// Compressed TAR archives have no central directory; scanning >128 MiB on an embedded board
 /// would decompress the whole archive and peg remote CPU.
 const REMOTE_COMPRESSED_TAR_MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -73,7 +70,7 @@ pub async fn list_archive_entries(
                         .map_err(|e| AppError::Io(format!("读取压缩包目录任务失败: {e}")))?
                 }
                 DeviceTransport::Ssh(conn) => {
-                    let res = list_remote_archive(&conn, path).await;
+                    let res = list_remote_archive(&conn, device_id, path).await;
                     match res {
                         Ok(ok) => {
                             runtime.mark_synced(device_id, epoch);
@@ -364,7 +361,11 @@ fn safe_cli_path(resolved: &str) -> String {
     }
 }
 
-async fn list_remote_archive(conn: &SshConnection, raw_path: &str) -> AppResult<ArchiveListResult> {
+async fn list_remote_archive(
+    conn: &SshConnection,
+    device_id: &str,
+    raw_path: &str,
+) -> AppResult<ArchiveListResult> {
     let sftp = conn.sftp().await?;
     let resolved = resolve_remote(&sftp, raw_path).await?;
     let name = Path::new(&resolved)
@@ -372,35 +373,17 @@ async fn list_remote_archive(conn: &SshConnection, raw_path: &str) -> AppResult<
         .and_then(|s| s.to_str())
         .unwrap_or("");
     let kind = detect_archive_type(name);
-    let file_size = sftp
-        .metadata(&resolved)
-        .await
-        .ok()
-        .and_then(|m| m.size)
-        .unwrap_or(0);
+    let meta = sftp.metadata(&resolved).await.ok();
+    let file_size = meta.as_ref().and_then(|m| m.size).unwrap_or(0);
+    let mtime = meta.as_ref().and_then(|m| m.mtime).unwrap_or(0) as i64;
 
-    // 1. For ZIP files: try zero-command SFTP tail-seek Central Directory probe first!
-    // Consumes at most 64 KiB even for multi-gigabyte ZIP archives over WAN jump hosts.
-    if kind == "zip" && file_size >= 22 {
-        let probe_len = file_size.min(ZIP_TAIL_PROBE_BYTES);
-        let tail_offset = file_size - probe_len;
-        if let Ok(mut rf) = sftp.open_with_flags(&resolved, OpenFlags::READ).await {
-            if rf.seek(SeekFrom::Start(tail_offset)).await.is_ok() {
-                let mut tail = vec![0u8; probe_len as usize];
-                let mut read_total = 0usize;
-                while read_total < tail.len() {
-                    match rf.read(&mut tail[read_total..]).await {
-                        Ok(0) => break,
-                        Ok(n) => read_total += n,
-                        Err(_) => break,
-                    }
-                }
-                tail.truncate(read_total);
-                if let Some(parsed) = parse_zip_tail_central_dir(&tail, tail_offset) {
-                    return Ok(parsed);
-                }
-            }
-        }
+    // 1. For ZIP/WHL/JAR: 100% pure-Rust SFTP Central Directory reader (supports ZIP64,
+    // arbitrary CD sizes up to 16 MiB, Info-ZIP Unicode paths, zero remote tools!).
+    if kind == "zip" {
+        return super::remote_zip::list_remote_zip_pure(
+            &sftp, device_id, &resolved, file_size, mtime,
+        )
+        .await;
     }
 
     // Single-file gzip (.log.gz etc.)
@@ -418,7 +401,7 @@ async fn list_remote_archive(conn: &SshConnection, raw_path: &str) -> AppResult<
             total_count: 1,
             truncated: false,
             total_uncompressed_bytes: file_size,
-            note: Some("单文件 GZIP 压缩包（远端日志类 .gz 可直接在主日志区预览）".into()),
+            note: Some("单文件 GZIP 压缩包（双击免解压纯 Rust 本机预览）".into()),
         });
     }
 
@@ -439,22 +422,14 @@ async fn list_remote_archive(conn: &SshConnection, raw_path: &str) -> AppResult<
         });
     }
 
-    // 2. Remote lightweight command listing wrapped in `timeout 15` (if installed) to prevent
-    // runaway processes on embedded boards, and emitting explicit error markers instead of letting
-    // `| head` mask non-zero exit codes.
+    // 2. Remote lightweight command listing wrapped in BusyBox-compatible `timeout` (if installed)
+    // and emitting explicit error markers instead of letting `| head` mask non-zero exit codes.
     let safe_path = safe_cli_path(&resolved);
     let qp = shell_quote(&safe_path);
     let max_lines = MAX_ARCHIVE_ENTRIES + 2;
-    let to = "TMO=''; if command -v timeout >/dev/null 2>&1; then TMO='timeout 15'; fi;";
+    let to = "TMO=''; if timeout 1 true 2>/dev/null; then TMO='timeout 20'; elif timeout -t 1 true 2>/dev/null; then TMO='timeout -t 20'; fi;";
 
     let cmd = match kind {
-        "zip" => format!(
-            "{to} if command -v python3 >/dev/null 2>&1; then \
-             $TMO python3 -c 'import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); infos=z.infolist(); print(f\"__TOTAL__\\t{{len(infos)}}\"); [print(f\"{{i.file_size}}\\t{{i.compress_size}}\\t{{1 if i.is_dir() else 0}}\\t{{i.filename}}\") for i in infos[:{max_lines}]]' {qp} || echo '__LIST_ERR__'; \
-             elif command -v unzip >/dev/null 2>&1; then \
-             ($TMO unzip -Z1 -- {qp} || echo '__LIST_ERR__') | head -n {max_lines}; \
-             else echo '__NO_TOOL__'; fi"
-        ),
         "tar" | "tar.gz" | "tar.bz2" | "tar.xz" | "tar.zst" => {
             let zstd_flag = if kind == "tar.zst" { "--zstd " } else { "" };
             format!(

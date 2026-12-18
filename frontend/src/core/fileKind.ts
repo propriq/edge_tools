@@ -62,6 +62,9 @@ const BINARY_EXTS = new Set([
   ".mcap",
   ".pcd",
   ".ply",
+  ".xyz",
+  ".xyzi",
+  ".pts",
   ".las",
   ".laz",
   ".stl",
@@ -111,7 +114,7 @@ const IMAGE_EXTS = new Set([
 ]);
 const AUDIO_EXTS = new Set([".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".pcm"]);
 const VIDEO_EXTS = new Set([".mp4", ".m4v", ".webm", ".mov", ".mkv", ".avi"]);
-const POINTCLOUD_EXTS = new Set([".pcd", ".ply", ".las", ".laz", ".stl", ".obj", ".glb", ".gltf"]);
+const POINTCLOUD_EXTS = new Set([".pcd", ".ply", ".xyz", ".xyzi", ".pts", ".las", ".laz", ".stl", ".obj", ".glb", ".gltf"]);
 const ARCHIVE_EXTS = new Set([".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst", ".7z", ".rar", ".deb", ".rpm", ".whl", ".jar"]);
 const CONFIG_EXTS = new Set([".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".env", ".xml", ".urdf", ".xacro", ".launch"]);
 const CODE_EXTS = new Set([

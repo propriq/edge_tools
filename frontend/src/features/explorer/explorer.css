@@ -259,6 +259,7 @@ body.resizing .ex-sidebar {
   font-weight: 630;
   color: var(--fg-3);
   cursor: pointer;
+  -webkit-user-select: none;
   user-select: none;
   transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
@@ -307,6 +308,7 @@ body.resizing .ex-sidebar {
   border-radius: 7px;
   font-size: 12.5px;
   cursor: pointer;
+  -webkit-user-select: none;
   user-select: none;
   color: var(--fg-2);
   transition: background var(--dur-fast) var(--ease-out),
