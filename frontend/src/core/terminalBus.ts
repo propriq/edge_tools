@@ -1,8 +1,10 @@
 type DataListener = (bytes: Uint8Array, seq: number) => void;
 type ExitListener = (reason: string, recoverable: boolean) => void;
+type ActivityListener = (sessionId: string) => void;
 
 const dataListeners = new Map<string, Set<DataListener>>();
 const exitListeners = new Map<string, Set<ExitListener>>();
+const activityListeners = new Set<ActivityListener>();
 
 interface PendingChunk {
   bytes: Uint8Array;
@@ -162,7 +164,23 @@ export function subscribeTerminalExit(sessionId: string, fn: ExitListener): () =
   };
 }
 
+export function subscribeTerminalActivity(fn: ActivityListener): () => void {
+  activityListeners.add(fn);
+  return () => {
+    activityListeners.delete(fn);
+  };
+}
+
 export function dispatchTerminalData(sessionId: string, dataB64: string, seq = 0): void {
+  if (dataB64 && activityListeners.size > 0) {
+    for (const fn of activityListeners) {
+      try {
+        fn(sessionId);
+      } catch {
+        // ignore activity observer error
+      }
+    }
+  }
   const set = dataListeners.get(sessionId);
   if (!set || set.size === 0) return;
   const bytes = decodeBase64ToBytes(dataB64);

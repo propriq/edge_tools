@@ -220,6 +220,110 @@ CREATE TABLE IF NOT EXISTS board_presets (
 CREATE INDEX IF NOT EXISTS idx_board_presets_order ON board_presets(sort_order, created_at);
 "#;
 
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> AppResult<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, alter_sql: &str) -> AppResult<()> {
+    if !table_has_column(conn, table, column)? {
+        conn.execute_batch(alter_sql)?;
+    }
+    Ok(())
+}
+
+fn apply_migration_011_terminal_powerup(conn: &Connection) -> AppResult<()> {
+    const VERSION: &str = "011_v2_terminal_powerup";
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+        [VERSION],
+        |row| row.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+
+    // Idempotent column checks so dev databases that previously ran 010_v2_terminal_powerup upgrade cleanly.
+    ensure_column(
+        conn,
+        "devices",
+        "term_init_cmd",
+        "ALTER TABLE devices ADD COLUMN term_init_cmd TEXT NOT NULL DEFAULT '';",
+    )?;
+    ensure_column(
+        conn,
+        "devices",
+        "term_auto_cd_default",
+        "ALTER TABLE devices ADD COLUMN term_auto_cd_default INTEGER NOT NULL DEFAULT 0;",
+    )?;
+    ensure_column(
+        conn,
+        "devices",
+        "term_reinit_on_reconnect",
+        "ALTER TABLE devices ADD COLUMN term_reinit_on_reconnect INTEGER NOT NULL DEFAULT 1;",
+    )?;
+    ensure_column(
+        conn,
+        "terminal_snippets",
+        "scope_type",
+        "ALTER TABLE terminal_snippets ADD COLUMN scope_type TEXT NOT NULL DEFAULT 'global';",
+    )?;
+    ensure_column(
+        conn,
+        "terminal_snippets",
+        "scope_id",
+        "ALTER TABLE terminal_snippets ADD COLUMN scope_id TEXT DEFAULT NULL;",
+    )?;
+    ensure_column(
+        conn,
+        "terminal_snippets",
+        "category",
+        "ALTER TABLE terminal_snippets ADD COLUMN category TEXT NOT NULL DEFAULT '';",
+    )?;
+    ensure_column(
+        conn,
+        "terminal_snippets",
+        "exec_mode",
+        "ALTER TABLE terminal_snippets ADD COLUMN exec_mode TEXT NOT NULL DEFAULT 'run';",
+    )?;
+    ensure_column(
+        conn,
+        "terminal_snippets",
+        "cwd",
+        "ALTER TABLE terminal_snippets ADD COLUMN cwd TEXT NOT NULL DEFAULT '';",
+    )?;
+    ensure_column(
+        conn,
+        "terminal_snippets",
+        "skip_device_init",
+        "ALTER TABLE terminal_snippets ADD COLUMN skip_device_init INTEGER NOT NULL DEFAULT 0;",
+    )?;
+    ensure_column(
+        conn,
+        "terminal_snippets",
+        "confirm_before_run",
+        "ALTER TABLE terminal_snippets ADD COLUMN confirm_before_run INTEGER NOT NULL DEFAULT 0;",
+    )?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_terminal_snippets_scope
+             ON terminal_snippets(scope_type, scope_id, sort_order);",
+    )?;
+
+    let now = chrono::Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+        [VERSION, &now],
+    )?;
+    Ok(())
+}
+
 pub fn run_migrations(conn: &Connection) -> AppResult<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -245,6 +349,7 @@ pub fn run_migrations(conn: &Connection) -> AppResult<()> {
     apply_once(conn, "008_v2_web_shortcuts", MIGRATION_008)?;
     apply_once(conn, "009_v2_mqtt_default_broker", MIGRATION_009)?;
     apply_once(conn, "010_v2_board_presets", MIGRATION_010)?;
+    apply_migration_011_terminal_powerup(conn)?;
     seed_defaults(conn)?;
     seed_default_highlights(conn)?;
     seed_default_board_presets(conn)?;

@@ -166,9 +166,9 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
     }
   },
 
-  upsertSnippet: async (label, command, description = "", id) => {
+  upsertSnippet: async (input) => {
     try {
-      const saved = await api.upsertSnippet(label, command, description, id);
+      const saved = await api.upsertSnippet(input);
       set((s) => {
         const exists = s.snippets.some((x) => x.id === saved.id);
         return {
@@ -177,8 +177,10 @@ export const createUiSlice: WorkbenchSliceCreator<UiSlice> = (set, get) => ({
             : [...s.snippets, saved],
         };
       });
+      return saved;
     } catch (err) {
       get().toast("保存常用命令失败", extractErrorMessage(err), "warn");
+      return null;
     }
   },
 

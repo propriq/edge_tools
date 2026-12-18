@@ -54,6 +54,9 @@ function mkDevice(id: string, name: string): DeviceRecord {
     boardRole: "",
     logRoot: "~/workspace/logs",
     defaultDir: "~/workspace",
+    termInitCmd: "",
+    termAutoCdDefault: false,
+    termReinitOnReconnect: true,
     webPort: 8080,
     notes: "",
     sortOrder: 0,
@@ -310,5 +313,21 @@ describe("Unified Client Storage & Backward-Compatible Keys", () => {
     expect(clientStorage.getTermPinned()).toBe(true);
     clientStorage.setTermPinned(false);
     expect(clientStorage.getTermPinned()).toBe(false);
+  });
+
+  it("records per-device recent terminal commands and cleans them up on device purge", () => {
+    clientStorage.recordTermRecentCommand("dev-a", "ros2 topic list", "ROS 话题");
+    clientStorage.recordTermRecentCommand("dev-b", "df -h", "看磁盘");
+    expect(clientStorage.getTermRecentCommands("dev-a")[0]?.command).toBe("ros2 topic list");
+
+    clientStorage.saveTermTemplateVarValues({ service: "robot-core" });
+    expect(clientStorage.getTermTemplateVarValues().service).toBe("robot-core");
+
+    clientStorage.purgeDeviceClientStorage("dev-a");
+    const raw = JSON.parse(
+      window.localStorage.getItem(clientStorage.keys.termRecentCommands) || "{}",
+    ) as Record<string, unknown>;
+    expect(raw["dev-a"]).toBeUndefined();
+    expect(raw["dev-b"]).toBeDefined();
   });
 });

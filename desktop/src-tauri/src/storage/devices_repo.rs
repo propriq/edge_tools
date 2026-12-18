@@ -163,6 +163,10 @@ impl Storage {
             "UPDATE devices SET group_id = 'ungrouped', updated_at = ?1 WHERE group_id = ?2",
             params![chrono::Utc::now().to_rfc3339(), id],
         )?;
+        tx.execute(
+            "UPDATE terminal_snippets SET scope_type = 'global', scope_id = NULL WHERE scope_type = 'group' AND scope_id = ?1",
+            [id],
+        )?;
         let deleted = tx.execute("DELETE FROM device_groups WHERE id = ?1", [id])?;
         if deleted == 0 {
             return Err(AppError::NotFound(format!("分组 {id} 不存在")));
@@ -183,7 +187,8 @@ impl Storage {
         let mut stmt = conn.prepare(
             "SELECT id, name, short_code, kind, group_id, favorite, host, port, username,
                     auth_type, key_path, jump_device_id, is_jump_host, host_device_id, board_role,
-                    log_root, default_dir, web_port, notes, sort_order, created_at, updated_at
+                    log_root, default_dir, term_init_cmd, term_auto_cd_default, term_reinit_on_reconnect,
+                    web_port, notes, sort_order, created_at, updated_at
              FROM devices
              ORDER BY sort_order ASC, name ASC",
         )?;
@@ -216,13 +221,16 @@ impl Storage {
                     board_role: row.get(14)?,
                     log_root: row.get(15)?,
                     default_dir: row.get(16)?,
-                    web_port: row.get::<_, Option<i64>>(17)?.map(|p| p as u16),
-                    notes: row.get(18)?,
-                    sort_order: row.get(19)?,
+                    term_init_cmd: row.get(17)?,
+                    term_auto_cd_default: row.get::<_, i64>(18)? != 0,
+                    term_reinit_on_reconnect: row.get::<_, i64>(19)? != 0,
+                    web_port: row.get::<_, Option<i64>>(20)?.map(|p| p as u16),
+                    notes: row.get(21)?,
+                    sort_order: row.get(22)?,
                     has_secret,
                     routes,
-                    created_at: row.get(20)?,
-                    updated_at: row.get(21)?,
+                    created_at: row.get(23)?,
+                    updated_at: row.get(24)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -246,7 +254,8 @@ impl Storage {
         let device = conn.query_row(
             "SELECT id, name, short_code, kind, group_id, favorite, host, port, username,
                     auth_type, key_path, jump_device_id, is_jump_host, host_device_id, board_role,
-                    log_root, default_dir, web_port, notes, sort_order, created_at, updated_at
+                    log_root, default_dir, term_init_cmd, term_auto_cd_default, term_reinit_on_reconnect,
+                    web_port, notes, sort_order, created_at, updated_at
              FROM devices WHERE id = ?1",
             [id],
             |row| {
@@ -271,13 +280,16 @@ impl Storage {
                     board_role: row.get(14)?,
                     log_root: row.get(15)?,
                     default_dir: row.get(16)?,
-                    web_port: row.get::<_, Option<i64>>(17)?.map(|p| p as u16),
-                    notes: row.get(18)?,
-                    sort_order: row.get(19)?,
+                    term_init_cmd: row.get(17)?,
+                    term_auto_cd_default: row.get::<_, i64>(18)? != 0,
+                    term_reinit_on_reconnect: row.get::<_, i64>(19)? != 0,
+                    web_port: row.get::<_, Option<i64>>(20)?.map(|p| p as u16),
+                    notes: row.get(21)?,
+                    sort_order: row.get(22)?,
                     has_secret,
                     routes,
-                    created_at: row.get(20)?,
-                    updated_at: row.get(21)?,
+                    created_at: row.get(23)?,
+                    updated_at: row.get(24)?,
                 })
             },
         )?;
@@ -386,12 +398,22 @@ impl Storage {
             .map(str::to_string)
             .unwrap_or_else(|| default_work_dir_for_user(&kind, username));
 
+        let term_init_cmd = input
+            .term_init_cmd
+            .unwrap_or_default()
+            .replace("\r\n", "\n")
+            .trim()
+            .to_string();
+        let term_auto_cd_default = input.term_auto_cd_default.unwrap_or(false);
+        let term_reinit_on_reconnect = input.term_reinit_on_reconnect.unwrap_or(true);
+
         tx.execute(
             "INSERT INTO devices (
                 id, name, short_code, kind, group_id, favorite, host, port, username,
                 auth_type, key_path, jump_device_id, is_jump_host, host_device_id, board_role,
-                log_root, default_dir, web_port, notes, sort_order, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                log_root, default_dir, term_init_cmd, term_auto_cd_default, term_reinit_on_reconnect,
+                web_port, notes, sort_order, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 id,
                 name,
@@ -410,6 +432,9 @@ impl Storage {
                 board_role,
                 log_root,
                 default_dir,
+                term_init_cmd,
+                i64::from(term_auto_cd_default),
+                i64::from(term_reinit_on_reconnect),
                 input.web_port.map(i64::from),
                 input.notes.unwrap_or_default(),
                 max_order + 1,
@@ -503,6 +528,16 @@ impl Storage {
         };
         let log_root = input.log_root.unwrap_or(existing.log_root);
         let default_dir = input.default_dir.unwrap_or(existing.default_dir);
+        let term_init_cmd = match input.term_init_cmd {
+            Some(cmd) => cmd.replace("\r\n", "\n").trim().to_string(),
+            None => existing.term_init_cmd,
+        };
+        let term_auto_cd_default = input
+            .term_auto_cd_default
+            .unwrap_or(existing.term_auto_cd_default);
+        let term_reinit_on_reconnect = input
+            .term_reinit_on_reconnect
+            .unwrap_or(existing.term_reinit_on_reconnect);
         let web_port = match input.web_port {
             Some(explicit) => explicit,
             None => existing.web_port,
@@ -561,8 +596,9 @@ impl Storage {
                 name = ?1, short_code = ?2, kind = ?3, group_id = ?4, favorite = ?5,
                 host = ?6, port = ?7, username = ?8, auth_type = ?9, key_path = ?10,
                 jump_device_id = ?11, is_jump_host = ?12, host_device_id = ?13, board_role = ?14,
-                log_root = ?15, default_dir = ?16, web_port = ?17, notes = ?18, sort_order = ?19, updated_at = ?20
-             WHERE id = ?21",
+                log_root = ?15, default_dir = ?16, term_init_cmd = ?17, term_auto_cd_default = ?18,
+                term_reinit_on_reconnect = ?19, web_port = ?20, notes = ?21, sort_order = ?22, updated_at = ?23
+             WHERE id = ?24",
             params![
                 name,
                 short_code,
@@ -580,6 +616,9 @@ impl Storage {
                 board_role,
                 log_root,
                 default_dir,
+                term_init_cmd,
+                i64::from(term_auto_cd_default),
+                i64::from(term_reinit_on_reconnect),
                 web_port.map(i64::from),
                 notes,
                 sort_order,
@@ -673,6 +712,10 @@ impl Storage {
         tx.execute(
             "DELETE FROM device_secrets WHERE secret_key LIKE ?1",
             [format!("device:{id}:%")],
+        )?;
+        tx.execute(
+            "DELETE FROM terminal_snippets WHERE scope_type = 'device' AND scope_id = ?1",
+            [id],
         )?;
         let deleted = tx.execute("DELETE FROM devices WHERE id = ?1", [id])?;
         if deleted == 0 {
@@ -1111,6 +1154,8 @@ mod tests {
                 default_dir: None,
                 web_port: Some(8080),
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
 
@@ -1156,6 +1201,8 @@ mod tests {
                 default_dir: None,
                 web_port: None,
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
 
@@ -1182,6 +1229,8 @@ mod tests {
                 default_dir: None,
                 web_port: None,
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
 
@@ -1225,6 +1274,8 @@ mod tests {
                 default_dir: None,
                 web_port: None,
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
 
@@ -1301,6 +1352,8 @@ mod tests {
                 default_dir: None,
                 web_port: None,
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
 
@@ -1327,6 +1380,8 @@ mod tests {
                 default_dir: None,
                 web_port: None,
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
 
@@ -1354,6 +1409,8 @@ mod tests {
                 default_dir: None,
                 web_port: None,
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
 
@@ -1387,6 +1444,8 @@ mod tests {
                 default_dir: None,
                 web_port: None,
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap_err();
         assert_eq!(nested_err.code(), "INVALID_INPUT");
@@ -1444,6 +1503,8 @@ mod tests {
                 default_dir: None,
                 web_port: None,
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap_err();
         assert_eq!(bad_jump_err.code(), "INVALID_INPUT");
@@ -1554,6 +1615,8 @@ mod tests {
                 default_dir: None,
                 web_port: None,
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(unitree.log_root, "/home/unitree/workspace/logs");

@@ -141,6 +141,7 @@ export const api = {
     rows: number,
     cwd?: string,
     paneId?: string,
+    initCmd?: string,
   ) =>
     call<TerminalSessionInfo>("terminal_open", {
       deviceId,
@@ -148,6 +149,7 @@ export const api = {
       rows,
       cwd: cwd ?? null,
       paneId: paneId ?? null,
+      initCmd: initCmd ?? null,
     }),
   writeTerminal: (sessionId: string, data: string) =>
     call<void>("terminal_write", { sessionId, data }),
@@ -428,8 +430,8 @@ export const api = {
   upsertWebShortcut: (input: import("./types").UpsertWebShortcutInput) =>
     call<import("./types").WebShortcutRecord>("web_shortcut_upsert", { input }),
   deleteWebShortcut: (id: string) => call<void>("web_shortcut_delete", { id }),
-  upsertSnippet: (label: string, command: string, description = "", id?: string) =>
-    call<TerminalSnippet>("snippet_upsert", { id: id ?? null, label, command, description }),
+  upsertSnippet: (input: import("./types").UpsertSnippetInput) =>
+    call<TerminalSnippet>("snippet_upsert", { input }),
   deleteSnippet: (id: string) => call<void>("snippet_delete", { id }),
   upsertHighlightRule: (
     keyword: string,

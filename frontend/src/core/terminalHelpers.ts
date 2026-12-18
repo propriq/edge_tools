@@ -219,6 +219,7 @@ export function classifyTerminalShortcut(
       if (ev.shiftKey && isKey("k", "KeyK")) return "clear";
       if (
         isKey("k", "KeyK") ||
+        isKey("j", "KeyJ") ||
         isKey("b", "KeyB") ||
         key === "\\" ||
         code === "Backslash" ||
@@ -227,7 +228,8 @@ export function classifyTerminalShortcut(
         key === "," ||
         code === "Comma" ||
         isKey("t", "KeyT") ||
-        isKey("d", "KeyD")
+        isKey("d", "KeyD") ||
+        (ev.shiftKey && (key === "enter" || code === "Enter"))
       ) {
         return "bubble-app";
       }
@@ -242,6 +244,8 @@ export function classifyTerminalShortcut(
     if (isKey("f", "KeyF")) return "search";
     if (isKey("k", "KeyK")) return "clear";
     if (isKey("d", "KeyD")) return "bubble-app";
+    if (isKey("j", "KeyJ")) return "bubble-app";
+    if (key === "enter" || code === "Enter") return "bubble-app";
   }
   if (!ev.ctrlKey && ev.shiftKey && !ev.metaKey && !ev.altKey && isInsert) {
     return "paste-async";

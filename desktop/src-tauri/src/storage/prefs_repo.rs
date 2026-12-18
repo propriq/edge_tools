@@ -93,7 +93,8 @@ impl Storage {
     pub fn list_snippets(&self) -> AppResult<Vec<TerminalSnippet>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, label, command, description, sort_order
+            "SELECT id, label, command, description, scope_type, scope_id, category,
+                    exec_mode, cwd, skip_device_init, confirm_before_run, sort_order
              FROM terminal_snippets ORDER BY sort_order ASC, label ASC",
         )?;
         let rows = stmt
@@ -103,7 +104,14 @@ impl Storage {
                     label: r.get(1)?,
                     command: r.get(2)?,
                     description: r.get(3)?,
-                    sort_order: r.get(4)?,
+                    scope_type: r.get(4)?,
+                    scope_id: r.get(5)?,
+                    category: r.get(6)?,
+                    exec_mode: r.get(7)?,
+                    cwd: r.get(8)?,
+                    skip_device_init: r.get::<_, i64>(9)? != 0,
+                    confirm_before_run: r.get::<_, i64>(10)? != 0,
+                    sort_order: r.get(11)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -117,29 +125,142 @@ impl Storage {
         command: &str,
         description: &str,
     ) -> AppResult<TerminalSnippet> {
-        let label = label.trim();
+        self.upsert_snippet_input(UpsertSnippetInput {
+            id,
+            label: label.to_string(),
+            command: command.to_string(),
+            description: Some(description.to_string()),
+            ..Default::default()
+        })
+    }
+
+    pub fn upsert_snippet_input(&self, input: UpsertSnippetInput) -> AppResult<TerminalSnippet> {
+        let label = input.label.trim();
+        let command = input.command.replace("\r\n", "\n");
         let command = command.trim();
         if label.is_empty() || command.is_empty() {
             return Err(AppError::InvalidInput("命令名称和内容不能为空".into()));
         }
+        let scope_type = match input.scope_type.as_deref().unwrap_or("global") {
+            "global" => "global",
+            "group" => "group",
+            "device" => "device",
+            _ => return Err(AppError::InvalidInput("不支持的快捷指令作用域".into())),
+        };
+        let scope_id = if scope_type == "global" {
+            None
+        } else {
+            let trimmed = input
+                .scope_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if trimmed.is_none() {
+                return Err(AppError::InvalidInput("设备或分组作用域必须指定目标 ID".into()));
+            }
+            trimmed
+        };
+        let exec_mode = match input.exec_mode.as_deref().unwrap_or("run") {
+            "run" => "run",
+            "insert" => "insert",
+            "new_tab" => "new_tab",
+            "split_right" => "split_right",
+            _ => return Err(AppError::InvalidInput("不支持的执行方式".into())),
+        };
+        let description_opt = input.description.as_deref().map(|s| s.trim().to_string());
+        let category_opt = input.category.as_deref().map(|s| s.trim().to_string());
+        let cwd = input.cwd.as_deref().unwrap_or("").trim().to_string();
+        let skip_device_init = input.skip_device_init.unwrap_or(false);
+        let confirm_before_run = input.confirm_before_run.unwrap_or(false);
+
         let conn = self.lock_conn()?;
-        let sid = id.unwrap_or_else(|| format!("sn-{}", Uuid::new_v4().simple()));
+        if scope_type == "device" {
+            if let Some(ref did) = scope_id {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM devices WHERE id = ?1)",
+                    [did],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    return Err(AppError::NotFound(format!("关联设备不存在: {did}")));
+                }
+            }
+        } else if scope_type == "group" {
+            if let Some(ref gid) = scope_id {
+                let exists: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM device_groups WHERE id = ?1)",
+                    [gid],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    return Err(AppError::NotFound(format!("关联分组不存在: {gid}")));
+                }
+            }
+        }
+
+        let sid = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("sn-{}", Uuid::new_v4().simple()));
+        let existing_meta: Option<(String, String)> = conn
+            .query_row(
+                "SELECT description, category FROM terminal_snippets WHERE id = ?1",
+                [&sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let effective_description = description_opt
+            .or_else(|| existing_meta.as_ref().map(|m| m.0.clone()))
+            .unwrap_or_default();
+        let effective_category = category_opt
+            .or_else(|| existing_meta.as_ref().map(|m| m.1.clone()))
+            .unwrap_or_default();
+
         let max_order: i32 = conn.query_row(
             "SELECT COALESCE(MAX(sort_order), -1) FROM terminal_snippets",
             [],
             |r| r.get(0),
         )?;
         conn.execute(
-            "INSERT INTO terminal_snippets (id, label, command, description, sort_order)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO terminal_snippets (
+                id, label, command, description, scope_type, scope_id, category,
+                exec_mode, cwd, skip_device_init, confirm_before_run, sort_order
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                 label = excluded.label,
                 command = excluded.command,
-                description = excluded.description",
-            params![sid, label, command, description.trim(), max_order + 1],
+                description = excluded.description,
+                scope_type = excluded.scope_type,
+                scope_id = excluded.scope_id,
+                category = excluded.category,
+                exec_mode = excluded.exec_mode,
+                cwd = excluded.cwd,
+                skip_device_init = excluded.skip_device_init,
+                confirm_before_run = excluded.confirm_before_run",
+            params![
+                sid,
+                label,
+                command,
+                effective_description,
+                scope_type,
+                scope_id,
+                effective_category,
+                exec_mode,
+                cwd,
+                i64::from(skip_device_init),
+                i64::from(confirm_before_run),
+                max_order + 1,
+            ],
         )?;
         let saved = conn.query_row(
-            "SELECT id, label, command, description, sort_order FROM terminal_snippets WHERE id = ?1",
+            "SELECT id, label, command, description, scope_type, scope_id, category,
+                    exec_mode, cwd, skip_device_init, confirm_before_run, sort_order
+             FROM terminal_snippets WHERE id = ?1",
             [&sid],
             |r| {
                 Ok(TerminalSnippet {
@@ -147,7 +268,14 @@ impl Storage {
                     label: r.get(1)?,
                     command: r.get(2)?,
                     description: r.get(3)?,
-                    sort_order: r.get(4)?,
+                    scope_type: r.get(4)?,
+                    scope_id: r.get(5)?,
+                    category: r.get(6)?,
+                    exec_mode: r.get(7)?,
+                    cwd: r.get(8)?,
+                    skip_device_init: r.get::<_, i64>(9)? != 0,
+                    confirm_before_run: r.get::<_, i64>(10)? != 0,
+                    sort_order: r.get(11)?,
                 })
             },
         )?;
@@ -377,5 +505,90 @@ mod tests {
         prefs.terminal_idle_timeout_secs = 200_000;
         let clamped_high = storage.save_preferences(&prefs).expect("clamp high");
         assert_eq!(clamped_high.terminal_idle_timeout_secs, 86_400);
+    }
+
+    #[test]
+    fn scoped_snippets_and_device_startup_fields_persist_and_cleanup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::open(dir.path()).expect("temp db");
+        let grp = storage.create_group("巡检机器人").expect("group");
+        let dev = storage
+            .create_device(CreateDeviceInput {
+                name: "Robot-Init".into(),
+                host: "192.168.10.21".into(),
+                group_id: Some(grp.id.clone()),
+                term_init_cmd: Some("source ~/ws/setup.bash\n#wait 400\nros2 topic list".into()),
+                term_auto_cd_default: Some(true),
+                term_reinit_on_reconnect: Some(false),
+                ..Default::default()
+            })
+            .expect("device");
+        assert!(dev.term_auto_cd_default);
+        assert!(!dev.term_reinit_on_reconnect);
+        assert!(dev.term_init_cmd.contains("#wait 400"));
+
+        let dev_sn = storage
+            .upsert_snippet_input(UpsertSnippetInput {
+                id: None,
+                label: "进主控容器".into(),
+                command: "docker exec -it robot bash".into(),
+                description: Some("容器 shell".into()),
+                scope_type: Some("device".into()),
+                scope_id: Some(dev.id.clone()),
+                category: Some("Docker".into()),
+                exec_mode: Some("new_tab".into()),
+                cwd: Some("~/ws".into()),
+                skip_device_init: Some(true),
+                confirm_before_run: Some(false),
+            })
+            .expect("device snippet");
+        assert_eq!(dev_sn.scope_type, "device");
+        assert_eq!(dev_sn.scope_id.as_deref(), Some(dev.id.as_str()));
+        assert_eq!(dev_sn.exec_mode, "new_tab");
+        assert!(dev_sn.skip_device_init);
+
+        // Editing without specifying description/category preserves existing metadata
+        let edited_sn = storage
+            .upsert_snippet_input(UpsertSnippetInput {
+                id: Some(dev_sn.id.clone()),
+                label: "进主控容器2".into(),
+                command: "docker exec -it robot zsh".into(),
+                description: None,
+                scope_type: Some("device".into()),
+                scope_id: Some(dev.id.clone()),
+                category: None,
+                exec_mode: Some("new_tab".into()),
+                cwd: Some("~/ws".into()),
+                skip_device_init: Some(true),
+                confirm_before_run: Some(false),
+            })
+            .expect("edit snippet");
+        assert_eq!(edited_sn.description, "容器 shell");
+        assert_eq!(edited_sn.category, "Docker");
+
+        let grp_sn = storage
+            .upsert_snippet_input(UpsertSnippetInput {
+                id: None,
+                label: "重启服务".into(),
+                command: "sudo systemctl restart {{service:robot-core}}".into(),
+                scope_type: Some("group".into()),
+                scope_id: Some(grp.id.clone()),
+                confirm_before_run: Some(true),
+                ..Default::default()
+            })
+            .expect("group snippet");
+        assert!(grp_sn.confirm_before_run);
+
+        // Deleting group demotes group-scoped snippet to global; deleting device removes device-scoped snippet
+        storage.delete_group(&grp.id).expect("delete group");
+        storage.delete_device(&dev.id).expect("delete device");
+        let remaining = storage.list_snippets().expect("list snippets");
+        assert!(!remaining.iter().any(|s| s.id == dev_sn.id));
+        let demoted = remaining
+            .iter()
+            .find(|s| s.id == grp_sn.id)
+            .expect("group snippet kept as global");
+        assert_eq!(demoted.scope_type, "global");
+        assert_eq!(demoted.scope_id, None);
     }
 }

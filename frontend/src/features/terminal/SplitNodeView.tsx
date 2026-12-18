@@ -21,6 +21,7 @@ interface SplitNodeViewProps {
   focusPaneId: string;
   zoomedPaneId: string | null;
   isSplitRoot: boolean;
+  isBroadcast?: boolean;
 }
 
 const QUADRANT_LABELS: Record<DropQuadrant, string> = {
@@ -229,6 +230,7 @@ export const SplitNodeView = memo(function SplitNodeView({
   focusPaneId,
   zoomedPaneId,
   isSplitRoot,
+  isBroadcast = false,
 }: SplitNodeViewProps) {
   const setTerminalSplitRatio = useWorkbenchStore((s) => s.setTerminalSplitRatio);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -325,7 +327,7 @@ export const SplitNodeView = memo(function SplitNodeView({
   );
 
   return (
-    <div ref={stageRef} className="tsplit-stage">
+    <div ref={stageRef} className={`tsplit-stage ${isBroadcast ? "is-broadcast" : ""}`}>
       {orderedPanes.map(({ leaf, rect }) => {
         const isZoomed = hasValidZoom && leaf.id === zoomedPaneId;
         const isHidden = hasValidZoom && !isZoomed;

@@ -200,6 +200,50 @@ export function App() {
         return;
       }
 
+      // Terminal command palette: Cmd+J (macOS) / Ctrl+Shift+J (Win/Linux)
+      const isKeyJ = key === "j" || e.code === "KeyJ";
+      if (
+        isKeyJ &&
+        state.activeDeviceId &&
+        (mac ? !e.shiftKey && !e.altKey : e.shiftKey && !e.altKey) &&
+        !state.settingsOpen &&
+        !state.deviceModal.open &&
+        !state.fleetHubOpen &&
+        !state.editorTarget
+      ) {
+        e.preventDefault();
+        if (state.termPalette.open) {
+          state.closeTerminalPalette();
+        } else {
+          state.openTerminalPalette({ draftMode: "search" });
+        }
+        return;
+      }
+
+      // Zoom/unzoom focused terminal split pane: Cmd+Shift+Enter (macOS) / Ctrl+Shift+Enter (Win/Linux)
+      const isKeyEnter = key === "enter" || e.code === "Enter";
+      if (
+        isKeyEnter &&
+        e.shiftKey &&
+        !e.altKey &&
+        inTerminal &&
+        state.activeDeviceId &&
+        !state.termPalette.open &&
+        !state.editorTarget &&
+        !state.settingsOpen &&
+        !state.deviceModal.open
+      ) {
+        const tw = state.termWorkspaces[state.activeDeviceId];
+        if (tw?.open && tw.activeTabId) {
+          const tab = tw.tabs.find((t) => t.id === tw.activeTabId);
+          if (tab && collectLeaves(tab.root).length > 1) {
+            e.preventDefault();
+            state.toggleZoomTerminalPane(state.activeDeviceId, tab.id, tab.focusPaneId);
+            return;
+          }
+        }
+      }
+
       // Split terminal shortcuts:
       // - macOS: Cmd+D (right) / Cmd+Shift+D (bottom) — never steals Ctrl+D from Vim/shell!
       // - Win/Linux: Ctrl+Shift+D (right) / Ctrl+Alt+D (bottom) — never steals Ctrl+D!

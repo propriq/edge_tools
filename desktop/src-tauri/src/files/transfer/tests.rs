@@ -819,6 +819,8 @@ async fn cancelling_connecting_remote_jobs_never_leaves_next_job_stuck_queued() 
             default_dir: Some("/tmp".into()),
             web_port: None,
             notes: None,
+
+            ..Default::default()
         })
         .unwrap();
 

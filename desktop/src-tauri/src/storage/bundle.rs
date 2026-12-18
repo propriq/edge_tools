@@ -130,23 +130,22 @@ impl Storage {
             }
         }
         let mut device_id_remap: HashMap<String, String> = HashMap::new();
+        let mut existing_groups_by_name: HashMap<String, String> = HashMap::new();
+        let mut valid_group_ids: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = tx.prepare("SELECT id, name FROM device_groups")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows.flatten() {
+                valid_group_ids.insert(row.0.clone());
+                existing_groups_by_name.insert(row.1, row.0);
+            }
+        }
+        let mut group_id_remap: HashMap<String, String> = HashMap::new();
 
         if sections.devices {
             // Build group ID remapping so name collisions reuse existing group IDs
             // instead of leaving imported devices orphaned in a missing group_id.
-            let mut existing_groups_by_name: HashMap<String, String> = HashMap::new();
-            let mut valid_group_ids: HashSet<String> = HashSet::new();
-            {
-                let mut stmt = tx.prepare("SELECT id, name FROM device_groups")?;
-                let rows =
-                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-                for row in rows.flatten() {
-                    valid_group_ids.insert(row.0.clone());
-                    existing_groups_by_name.insert(row.1, row.0);
-                }
-            }
-
-            let mut group_id_remap: HashMap<String, String> = HashMap::new();
             for g in &bundle.groups {
                 if let Some(existing_id) = existing_groups_by_name.get(&g.name) {
                     if overwrite {
@@ -189,8 +188,9 @@ impl Storage {
                                 name = ?1, short_code = ?2, kind = ?3, group_id = ?4, favorite = ?5,
                                 host = ?6, port = ?7, username = ?8, auth_type = ?9, key_path = ?10,
                                 is_jump_host = ?11, board_role = ?12, log_root = ?13, default_dir = ?14,
-                                web_port = ?15, notes = ?16, sort_order = ?17, updated_at = ?18
-                             WHERE id = ?19",
+                                term_init_cmd = ?15, term_auto_cd_default = ?16, term_reinit_on_reconnect = ?17,
+                                web_port = ?18, notes = ?19, sort_order = ?20, updated_at = ?21
+                             WHERE id = ?22",
                             params![
                                 d.name,
                                 d.short_code,
@@ -206,6 +206,9 @@ impl Storage {
                                 d.board_role,
                                 d.log_root,
                                 d.default_dir,
+                                d.term_init_cmd,
+                                i64::from(d.term_auto_cd_default),
+                                i64::from(d.term_reinit_on_reconnect),
                                 d.web_port.map(i64::from),
                                 d.notes,
                                 d.sort_order,
@@ -222,8 +225,9 @@ impl Storage {
                     "INSERT OR IGNORE INTO devices (
                         id, name, short_code, kind, group_id, favorite, host, port, username,
                         auth_type, key_path, jump_device_id, is_jump_host, host_device_id, board_role,
-                        log_root, default_dir, web_port, notes, sort_order, created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, NULL, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                        log_root, default_dir, term_init_cmd, term_auto_cd_default, term_reinit_on_reconnect,
+                        web_port, notes, sort_order, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, ?12, NULL, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
                     params![
                         d.id,
                         d.name,
@@ -240,6 +244,9 @@ impl Storage {
                         d.board_role,
                         d.log_root,
                         d.default_dir,
+                        d.term_init_cmd,
+                        i64::from(d.term_auto_cd_default),
+                        i64::from(d.term_reinit_on_reconnect),
                         d.web_port.map(i64::from),
                         d.notes,
                         d.sort_order,
@@ -329,7 +336,14 @@ impl Storage {
                 }
             }
         } else {
-            // Even when skipping devices import, remap bundle device IDs by name so MQTT subscriptions match local devices
+            // Even when skipping devices import, remap bundle group & device IDs by name so scoped records match local entities
+            for g in &bundle.groups {
+                if valid_group_ids.contains(&g.id) {
+                    group_id_remap.insert(g.id.clone(), g.id.clone());
+                } else if let Some(existing_id) = existing_groups_by_name.get(&g.name) {
+                    group_id_remap.insert(g.id.clone(), existing_id.clone());
+                }
+            }
             for d in &bundle.devices {
                 if valid_device_ids.contains(&d.id) {
                     device_id_remap.insert(d.id.clone(), d.id.clone());
@@ -357,9 +371,61 @@ impl Storage {
                 tx.execute("DELETE FROM terminal_snippets", [])?;
             }
             for sn in &bundle.snippets {
+                let (resolved_scope_type, resolved_scope_id) = match sn.scope_type.as_str() {
+                    "device" => {
+                        let mapped = sn
+                            .scope_id
+                            .as_deref()
+                            .and_then(|sid| {
+                                device_id_remap
+                                    .get(sid)
+                                    .cloned()
+                                    .or_else(|| valid_device_ids.contains(sid).then(|| sid.to_string()))
+                            });
+                        if let Some(target_dev) = mapped {
+                            ("device", Some(target_dev))
+                        } else {
+                            ("global", None)
+                        }
+                    }
+                    "group" => {
+                        let mapped = sn.scope_id.as_deref().and_then(|gid| {
+                            group_id_remap
+                                .get(gid)
+                                .cloned()
+                                .or_else(|| valid_group_ids.contains(gid).then(|| gid.to_string()))
+                        });
+                        if let Some(target_grp) = mapped {
+                            ("group", Some(target_grp))
+                        } else {
+                            ("global", None)
+                        }
+                    }
+                    _ => ("global", None),
+                };
+                let exec_mode = match sn.exec_mode.as_str() {
+                    "run" | "insert" | "new_tab" | "split_right" => sn.exec_mode.as_str(),
+                    _ => "run",
+                };
                 let changed = tx.execute(
-                    "INSERT OR IGNORE INTO terminal_snippets (id, label, command, description, sort_order) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![sn.id, sn.label, sn.command, sn.description, sn.sort_order],
+                    "INSERT OR IGNORE INTO terminal_snippets (
+                        id, label, command, description, scope_type, scope_id, category,
+                        exec_mode, cwd, skip_device_init, confirm_before_run, sort_order
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        sn.id,
+                        sn.label,
+                        sn.command,
+                        sn.description,
+                        resolved_scope_type,
+                        resolved_scope_id,
+                        sn.category,
+                        exec_mode,
+                        sn.cwd,
+                        i64::from(sn.skip_device_init),
+                        i64::from(sn.confirm_before_run),
+                        sn.sort_order,
+                    ],
                 )?;
                 report.snippets_imported += changed;
             }
@@ -806,6 +872,8 @@ mod tests {
                 default_dir: None,
                 web_port: Some(8080),
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
 
@@ -1013,6 +1081,8 @@ mod tests {
                 default_dir: Some("~/new_ws".into()),
                 web_port: Some(8080),
                 notes: Some("updated from bundle".into()),
+
+                ..Default::default()
             })
             .unwrap();
         src.upsert_snippet(Some("sn-bundle".into()), "远端命令", "echo from-bundle", "")
@@ -1063,6 +1133,8 @@ mod tests {
                 default_dir: None,
                 web_port: None,
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
         dst.upsert_snippet(Some("sn-local".into()), "本机私有命令", "echo keep-local", "")
@@ -1129,6 +1201,8 @@ mod tests {
                 default_dir: Some(src_dev.default_dir),
                 web_port: updated.web_port,
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
         assert!(cloned.has_secret);
@@ -1167,6 +1241,8 @@ mod tests {
                 default_dir: None,
                 web_port: Some(8080),
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
 
@@ -1221,6 +1297,8 @@ mod tests {
                 default_dir: None,
                 web_port: Some(8080),
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
 

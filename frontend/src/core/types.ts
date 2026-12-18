@@ -38,6 +38,9 @@ export interface DeviceRecord {
   boardRole: string;
   logRoot: string;
   defaultDir: string;
+  termInitCmd: string;
+  termAutoCdDefault: boolean;
+  termReinitOnReconnect: boolean;
   webPort: number | null;
   notes: string;
   sortOrder: number;
@@ -67,6 +70,9 @@ export interface CreateDeviceInput {
   boardRole?: string;
   logRoot?: string;
   defaultDir?: string;
+  termInitCmd?: string;
+  termAutoCdDefault?: boolean;
+  termReinitOnReconnect?: boolean;
   webPort?: number | null;
   notes?: string;
 }
@@ -91,6 +97,9 @@ export interface UpdateDeviceInput {
   boardRole?: string;
   logRoot?: string;
   defaultDir?: string;
+  termInitCmd?: string;
+  termAutoCdDefault?: boolean;
+  termReinitOnReconnect?: boolean;
   webPort?: number | null;
   notes?: string;
   sortOrder?: number;
@@ -169,12 +178,36 @@ export interface UpsertWebShortcutInput {
   sortOrder?: number;
 }
 
+export type SnippetScopeType = "global" | "group" | "device";
+export type SnippetExecMode = "run" | "insert" | "new_tab" | "split_right";
+
 export interface TerminalSnippet {
   id: string;
   label: string;
   command: string;
   description: string;
+  scopeType: SnippetScopeType | string;
+  scopeId: string | null;
+  category: string;
+  execMode: SnippetExecMode | string;
+  cwd: string;
+  skipDeviceInit: boolean;
+  confirmBeforeRun: boolean;
   sortOrder: number;
+}
+
+export interface UpsertSnippetInput {
+  id?: string | null;
+  label: string;
+  command: string;
+  description?: string;
+  scopeType?: SnippetScopeType;
+  scopeId?: string | null;
+  category?: string;
+  execMode?: SnippetExecMode;
+  cwd?: string;
+  skipDeviceInit?: boolean;
+  confirmBeforeRun?: boolean;
 }
 
 export type HighlightTone =

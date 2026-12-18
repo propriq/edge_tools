@@ -10,6 +10,7 @@
   --bg-side: #ecebe7;
   --bg-panel: #f7f6f3;
   --bg-surface: #ffffff;
+  --bg-elev: var(--bg-surface);
   --bg-muted: #efeee9;
   --bg-hover: rgba(28, 30, 38, 0.055);
 

@@ -112,6 +112,27 @@ pub async fn device_create(
     Ok(res)
 }
 
+fn has_connection_fields_changed(
+    before: Option<&DeviceRecord>,
+    after: &DeviceRecord,
+    secret_changed: bool,
+) -> bool {
+    if secret_changed {
+        return true;
+    }
+    let Some(prev) = before else {
+        return true;
+    };
+    prev.kind != after.kind
+        || prev.host != after.host
+        || prev.port != after.port
+        || prev.username != after.username
+        || prev.auth_type != after.auth_type
+        || prev.key_path != after.key_path
+        || prev.jump_device_id != after.jump_device_id
+        || prev.host_device_id != after.host_device_id
+}
+
 #[tauri::command]
 pub async fn device_update(
     app: AppHandle,
@@ -122,18 +143,13 @@ pub async fn device_update(
     reconnect_if_changed: Option<bool>,
 ) -> AppResult<DeviceRecord> {
     require_main(&caller)?;
-    let conn_changed = input.host.is_some()
-        || input.port.is_some()
-        || input.username.is_some()
-        || input.auth_type.is_some()
-        || input.password.is_some()
-        || input.passphrase.is_some()
-        || input.clear_secret.is_some()
-        || input.key_path.is_some()
-        || input.jump_device_id.is_some()
-        || input.host_device_id.is_some();
+    let before = state.storage.get_device(&id).ok();
+    let secret_changed = input.password.as_deref().is_some_and(|s| !s.is_empty())
+        || input.passphrase.as_deref().is_some_and(|s| !s.is_empty())
+        || input.clear_secret.unwrap_or(false);
 
     let updated = state.storage.update_device(&id, input)?;
+    let conn_changed = has_connection_fields_changed(before.as_ref(), &updated, secret_changed);
     if conn_changed && reconnect_if_changed.unwrap_or(true) {
         let _ = state.runtime.invalidate_and_reconnect(&id).await;
         invalidate_downstream(&state, &id).await;
@@ -217,4 +233,71 @@ pub async fn device_delete_route(
         invalidate_downstream(&state, &device_id).await;
     }
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_device() -> DeviceRecord {
+        DeviceRecord {
+            id: "dev-1".into(),
+            name: "Robot-01".into(),
+            short_code: "R1".into(),
+            kind: "edge".into(),
+            group_id: "ungrouped".into(),
+            favorite: false,
+            host: "192.168.10.21".into(),
+            port: 22,
+            username: "erc".into(),
+            auth_type: "password".into(),
+            key_path: String::new(),
+            jump_device_id: None,
+            is_jump_host: false,
+            host_device_id: None,
+            board_role: String::new(),
+            log_root: "~/workspace/logs".into(),
+            default_dir: "~/workspace".into(),
+            term_init_cmd: String::new(),
+            term_auto_cd_default: false,
+            term_reinit_on_reconnect: true,
+            web_port: None,
+            notes: String::new(),
+            sort_order: 0,
+            has_secret: true,
+            routes: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn non_connection_edits_do_not_trigger_reconnect() {
+        let before = sample_device();
+        let mut after = before.clone();
+        after.name = "Robot-01 Renamed".into();
+        after.term_init_cmd = "source /opt/ros/humble/setup.bash".into();
+        after.term_auto_cd_default = true;
+        after.term_reinit_on_reconnect = false;
+        after.default_dir = "/opt/robot".into();
+        after.log_root = "/var/log/robot".into();
+        after.web_port = Some(8080);
+        after.notes = "updated notes".into();
+        assert!(!has_connection_fields_changed(Some(&before), &after, false));
+    }
+
+    #[test]
+    fn connection_or_secret_edits_trigger_reconnect() {
+        let before = sample_device();
+
+        let mut host_changed = before.clone();
+        host_changed.host = "192.168.10.99".into();
+        assert!(has_connection_fields_changed(Some(&before), &host_changed, false));
+
+        let mut jump_changed = before.clone();
+        jump_changed.jump_device_id = Some("jump-1".into());
+        assert!(has_connection_fields_changed(Some(&before), &jump_changed, false));
+
+        assert!(has_connection_fields_changed(Some(&before), &before, true));
+    }
 }

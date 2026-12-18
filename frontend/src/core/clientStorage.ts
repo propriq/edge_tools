@@ -10,6 +10,8 @@ export const CLIENT_STORAGE_KEYS = {
   monoFont: "et-mono-font",
   logFontWeight: "et-log-font-weight",
   termPinned: "et-term-pinned",
+  termRecentCommands: "et-term-recent-cmds-v1",
+  termTemplateVars: "et-term-template-vars-v1",
   webShortcuts: "et-web-shortcuts-v1",
   webLastByDevice: "et-web-last-by-device-v1",
   webRecentsByDevice: "et-web-recents-by-device-v1",
@@ -340,6 +342,98 @@ export function setTermPinned(pinned: boolean): void {
   writeRaw(CLIENT_STORAGE_KEYS.termPinned, pinned ? "1" : "0");
 }
 
+export interface TermRecentCommand {
+  command: string;
+  label?: string;
+  usedAt: number;
+}
+
+const MAX_RECENT_TERM_COMMANDS = 16;
+
+function sanitizeRecentCommands(raw: unknown): TermRecentCommand[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TermRecentCommand[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item) || typeof item.command !== "string") continue;
+    const command = item.command.trim();
+    if (!command) continue;
+    out.push({
+      command,
+      label: typeof item.label === "string" && item.label.trim() ? item.label.trim() : undefined,
+      usedAt: typeof item.usedAt === "number" ? item.usedAt : 0,
+    });
+    if (out.length >= MAX_RECENT_TERM_COMMANDS) break;
+  }
+  return out;
+}
+
+export function getTermRecentCommands(deviceId?: string | null): TermRecentCommand[] {
+  const raw = readJson<unknown>(CLIENT_STORAGE_KEYS.termRecentCommands);
+  if (!isPlainRecord(raw)) return [];
+  const devList = deviceId ? sanitizeRecentCommands(raw[deviceId]) : [];
+  const globalList = sanitizeRecentCommands(raw.__global__);
+  const seen = new Set<string>();
+  const merged: TermRecentCommand[] = [];
+  for (const entry of [...devList, ...globalList]) {
+    if (seen.has(entry.command)) continue;
+    seen.add(entry.command);
+    merged.push(entry);
+    if (merged.length >= MAX_RECENT_TERM_COMMANDS) break;
+  }
+  return merged;
+}
+
+export function recordTermRecentCommand(
+  deviceId: string | null | undefined,
+  command: string,
+  label?: string,
+): void {
+  const cleaned = command.trim();
+  if (!cleaned) return;
+  const raw = readJson<unknown>(CLIENT_STORAGE_KEYS.termRecentCommands);
+  const map: Record<string, TermRecentCommand[]> = {};
+  if (isPlainRecord(raw)) {
+    for (const [k, v] of Object.entries(raw)) {
+      map[k] = sanitizeRecentCommands(v);
+    }
+  }
+  const entry: TermRecentCommand = {
+    command: cleaned,
+    label: label?.trim() || undefined,
+    usedAt: Date.now(),
+  };
+  const keys = deviceId ? [deviceId, "__global__"] : ["__global__"];
+  for (const key of keys) {
+    const prev = map[key] ?? [];
+    map[key] = [entry, ...prev.filter((x) => x.command !== cleaned)].slice(
+      0,
+      MAX_RECENT_TERM_COMMANDS,
+    );
+  }
+  writeJson(CLIENT_STORAGE_KEYS.termRecentCommands, map);
+}
+
+export function getTermTemplateVarValues(): Record<string, string> {
+  const raw = readJson<unknown>(CLIENT_STORAGE_KEYS.termTemplateVars);
+  if (!isPlainRecord(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+export function saveTermTemplateVarValues(values: Record<string, string>): void {
+  const prev = getTermTemplateVarValues();
+  const next = { ...prev };
+  for (const [k, v] of Object.entries(values)) {
+    const key = k.trim();
+    if (!key) continue;
+    next[key] = v;
+  }
+  writeJson(CLIENT_STORAGE_KEYS.termTemplateVars, next);
+}
+
 // ---------------------------------------------------------------------------
 // Device Web Browser Popover
 // ---------------------------------------------------------------------------
@@ -665,6 +759,14 @@ export function purgeDeviceClientStorage(deviceId: string): void {
   if (isPlainRecord(mqttGlobal) && mqttGlobal.lastDeviceId === deviceId) {
     writeJson(CLIENT_STORAGE_KEYS.mqttGlobalUi, { ...mqttGlobal, lastDeviceId: null });
   }
+
+  // 7. Terminal per-device recent commands
+  const termRecents = readJson<unknown>(CLIENT_STORAGE_KEYS.termRecentCommands);
+  if (isPlainRecord(termRecents) && Object.prototype.hasOwnProperty.call(termRecents, deviceId)) {
+    const next = { ...termRecents };
+    delete next[deviceId];
+    writeJson(CLIENT_STORAGE_KEYS.termRecentCommands, next);
+  }
 }
 
 export function getDismissedUpdateVersion(): string | null {
@@ -705,6 +807,10 @@ export const clientStorage = {
   setLogFontWeight,
   getTermPinned,
   setTermPinned,
+  getTermRecentCommands,
+  recordTermRecentCommand,
+  getTermTemplateVarValues,
+  saveTermTemplateVarValues,
   getWebShortcuts,
   setWebShortcuts,
   getWebLastTarget,

@@ -151,7 +151,18 @@ export const createDeviceSlice: WorkbenchSliceCreator<DeviceSlice> = (set, get) 
           logRootPath: defTarget.mode === "logs" ? defTarget.path : dev.logRoot,
         };
       }
-      const existingTerm = s.termWorkspaces[deviceId] || emptyTermWorkspace();
+      const existingTermRaw = s.termWorkspaces[deviceId] || emptyTermWorkspace();
+      const existingTerm =
+        existingTermRaw.open && existingTermRaw.activeTabId
+          ? {
+              ...existingTermRaw,
+              tabs: existingTermRaw.tabs.map((t) =>
+                t.id === existingTermRaw.activeTabId && t.hasActivity
+                  ? { ...t, hasActivity: false }
+                  : t,
+              ),
+            }
+          : existingTermRaw;
       let nextDockTabs = s.dockTabOrder;
       if (!fromBoot) {
         const dockEligible = s.devices.filter((d) => !isCompanionBoard(d, s.devices));
@@ -184,6 +195,7 @@ export const createDeviceSlice: WorkbenchSliceCreator<DeviceSlice> = (set, get) 
         activeDeviceId: deviceId,
         dockTabOrder: nextDockTabs,
         fleetHubOpen: fromBoot ? s.fleetHubOpen : false,
+        termPalette: { open: false },
         fileStudioTarget:
           s.fileStudioTarget && s.fileStudioTarget.deviceId !== deviceId
             ? null
@@ -280,6 +292,11 @@ export const createDeviceSlice: WorkbenchSliceCreator<DeviceSlice> = (set, get) 
       set((s) => ({
         groups: s.groups.filter((g) => g.id !== id),
         devices,
+        snippets: s.snippets.map((sn) =>
+          sn.scopeType === "group" && sn.scopeId === id
+            ? { ...sn, scopeType: "global", scopeId: null }
+            : sn,
+        ),
       }));
       get().toast("已删除分组", moved > 0 ? `${moved} 台设备已移至「未分组」` : undefined, "ok");
     } catch (err) {
@@ -453,6 +470,9 @@ export const createDeviceSlice: WorkbenchSliceCreator<DeviceSlice> = (set, get) 
 
         return {
           devices: remaining,
+          snippets: s.snippets.filter(
+            (sn) => !(sn.scopeType === "device" && sn.scopeId === id),
+          ),
           runtimes: nextRt,
           workspaces: nextWorkspaces,
           termWorkspaces: nextTermWorkspaces,

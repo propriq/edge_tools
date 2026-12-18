@@ -38,7 +38,7 @@ function computePopoverPos(
   const spaceBelow = vh - rect.bottom - pad;
   const spaceAbove = rect.top - pad;
   const preferTop =
-    placement === "top" ||
+    (placement === "top" && !(spaceAbove < 180 && spaceBelow > spaceAbove)) ||
     (placement === "bottom" && spaceBelow < 180 && spaceAbove > spaceBelow);
 
   if (preferTop) {

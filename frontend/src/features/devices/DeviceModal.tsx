@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   Copy,
@@ -84,15 +84,30 @@ export function DeviceModal() {
   const [defaultDir, setDefaultDir] = useState("/home/erc2500/workspace");
   const [logRootEdited, setLogRootEdited] = useState(false);
   const [defaultDirEdited, setDefaultDirEdited] = useState(false);
+  const [termInitCmd, setTermInitCmd] = useState("");
+  const [termAutoCdDefault, setTermAutoCdDefault] = useState(false);
+  const [termReinitOnReconnect, setTermReinitOnReconnect] = useState(true);
   const [webPort, setWebPort] = useState("");
   const [advOpen, setAdvOpen] = useState(false);
   const [routesOpen, setRoutesOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const termInitRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!modal.open || !modal.openTerminalInit) return;
+    const timer = window.setTimeout(() => {
+      const el = termInitRef.current;
+      if (!el) return;
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.focus();
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [modal.open, modal.openTerminalInit, modal.editId]);
 
   useEffect(() => {
     if (!modal.open) return;
-    setAdvOpen(Boolean(modal.openAdvanced));
+    setAdvOpen(Boolean(modal.openAdvanced || modal.openTerminalInit));
     setRoutesOpen(Boolean(modal.openRoutes));
     setConfirmDelete(false);
     setConfirmDetach(false);
@@ -126,6 +141,9 @@ export function DeviceModal() {
       setJumpDeviceId(editing.jumpDeviceId || "");
       setLogRoot(editing.logRoot || defaultLogRootForUser(editing.username, editing.kind));
       setDefaultDir(editing.defaultDir || defaultWorkDirForUser(editing.username, editing.kind));
+      setTermInitCmd(editing.termInitCmd || "");
+      setTermAutoCdDefault(Boolean(editing.termAutoCdDefault));
+      setTermReinitOnReconnect(editing.termReinitOnReconnect !== false);
       setWebPort(editing.webPort ? String(editing.webPort) : "");
     } else if (cloning) {
       const parent = cloning.hostDeviceId
@@ -155,6 +173,9 @@ export function DeviceModal() {
       setJumpDeviceId(cloning.jumpDeviceId || "");
       setLogRoot(cloning.logRoot || defaultLogRootForUser(cloning.username, cloning.kind));
       setDefaultDir(cloning.defaultDir || defaultWorkDirForUser(cloning.username, cloning.kind));
+      setTermInitCmd(cloning.termInitCmd || "");
+      setTermAutoCdDefault(Boolean(cloning.termAutoCdDefault));
+      setTermReinitOnReconnect(cloning.termReinitOnReconnect !== false);
       setWebPort(cloning.webPort ? String(cloning.webPort) : "");
     } else {
       const defaultHostDev = modal.defaultHostDeviceId
@@ -240,6 +261,9 @@ export function DeviceModal() {
       );
       setLogRootEdited(Boolean(explicitLogRoot));
       setDefaultDirEdited(Boolean(explicitDefaultDir));
+      setTermInitCmd("");
+      setTermAutoCdDefault(false);
+      setTermReinitOnReconnect(true);
       setWebPort("");
     }
   }, [
@@ -257,6 +281,7 @@ export function DeviceModal() {
     modal.defaultDefaultDir,
     modal.openRoutes,
     modal.openAdvanced,
+    modal.openTerminalInit,
     editing?.id,
     cloning?.id,
   ]);
@@ -366,6 +391,9 @@ export function DeviceModal() {
   if (logRoot && !isDefaultUserLogRoot(logRoot, username, kind)) {
     summaryParts.push(`日志 ${logRoot}`);
   }
+  if (termInitCmd.trim() || termAutoCdDefault) {
+    summaryParts.push("终端自动注入");
+  }
 
   const handleUsernameChange = (nextUser: string) => {
     setUsername(nextUser);
@@ -464,6 +492,9 @@ export function DeviceModal() {
           boardRole: isCompanionMode ? effectiveRole : "",
           logRoot: resolvedLogRoot,
           defaultDir: resolvedDefaultDir,
+          termInitCmd: termInitCmd.replace(/\r\n/g, "\n").trim(),
+          termAutoCdDefault,
+          termReinitOnReconnect,
           webPort: parsedWebPort,
         });
       } else {
@@ -486,6 +517,9 @@ export function DeviceModal() {
           boardRole: isCompanionMode ? effectiveRole : "",
           logRoot: resolvedLogRoot,
           defaultDir: resolvedDefaultDir,
+          termInitCmd: termInitCmd.replace(/\r\n/g, "\n").trim(),
+          termAutoCdDefault,
+          termReinitOnReconnect,
           webPort: parsedWebPort,
         });
       }
@@ -632,7 +666,7 @@ export function DeviceModal() {
                 </span>
                 <input
                   required
-                  autoFocus
+                  autoFocus={!modal.openTerminalInit}
                   value={boardRole}
                   onChange={(e) => setBoardRole(e.target.value)}
                   placeholder="如 Unitree / Orin / ERC"
@@ -646,7 +680,7 @@ export function DeviceModal() {
                 <span>设备名称</span>
                 <input
                   required
-                  autoFocus
+                  autoFocus={!modal.openTerminalInit}
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="如 Robot-01"
@@ -931,6 +965,42 @@ export function DeviceModal() {
                       </div>
                     </>
                   )}
+
+                  <div className="dm-term-init-sec">
+                    <label className="field">
+                      <span>
+                        终端启动自动注入命令 <em>（打开新终端时静默执行，支持多行与 #wait 500 延时）</em>
+                      </span>
+                      <textarea
+                        ref={termInitRef}
+                        className="dm-term-init-ta"
+                        rows={3}
+                        value={termInitCmd}
+                        onChange={(e) => setTermInitCmd(e.target.value)}
+                        placeholder={"如 source /opt/ros/humble/setup.bash\n或 docker exec -it robot_core bash"}
+                      />
+                    </label>
+                    <div className="dm-term-init-opts">
+                      <label className="dm-inline-chk">
+                        <input
+                          type="checkbox"
+                          checked={termAutoCdDefault}
+                          onChange={(e) => setTermAutoCdDefault(e.target.checked)}
+                        />
+                        <span>打开终端自动进入默认文件目录</span>
+                      </label>
+                      {kind !== "local" && (
+                        <label className="dm-inline-chk">
+                          <input
+                            type="checkbox"
+                            checked={termReinitOnReconnect}
+                            onChange={(e) => setTermReinitOnReconnect(e.target.checked)}
+                          />
+                          <span>断线重连后重新注入</span>
+                        </label>
+                      )}
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>

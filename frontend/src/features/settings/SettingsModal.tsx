@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowLeftRight,
@@ -10,8 +10,10 @@ import {
   Highlighter,
   Info,
   Palette,
+  Pencil,
   Plus,
   RotateCcw,
+  ShieldAlert,
   Sliders,
   Terminal,
   Trash2,
@@ -33,6 +35,10 @@ import { useWorkbenchStore } from "../../store/useWorkbenchStore";
 import { AboutUpdateSection } from "./AboutUpdateSection";
 import { BoardPresetsSection } from "./BoardPresetsSection";
 import { TeamBundleSection } from "./TeamBundleSection";
+import {
+  TerminalCommandEditor,
+  type SnippetEditorDraft,
+} from "../terminal/TerminalCommandEditor";
 
 const TONES: Array<{ id: HighlightTone; label: string }> = [
   { id: "err", label: "珊瑚红" },
@@ -80,6 +86,8 @@ export function SettingsModal() {
   const setDockDensity = useWorkbenchStore((s) => s.setDockDensity);
   const poolStats = useWorkbenchStore((s) => s.poolStats);
   const devices = useWorkbenchStore((s) => s.devices);
+  const activeDeviceId = useWorkbenchStore((s) => s.activeDeviceId);
+  const groups = useWorkbenchStore((s) => s.groups);
   const bookmarks = useWorkbenchStore((s) => s.bookmarks);
   const webShortcuts = useWorkbenchStore((s) => s.webShortcuts);
   const snippets = useWorkbenchStore((s) => s.snippets);
@@ -104,6 +112,56 @@ export function SettingsModal() {
 
   const [snLabel, setSnLabel] = useState("");
   const [snCmd, setSnCmd] = useState("");
+  const [editingSnippet, setEditingSnippet] = useState<SnippetEditorDraft | null>(null);
+  const [savingSnippet, setSavingSnippet] = useState(false);
+
+  useEffect(() => {
+    if (!open || tab !== "snippets") {
+      setEditingSnippet(null);
+    }
+  }, [open, tab]);
+
+  const activeDevice = devices.find((d) => d.id === activeDeviceId) ?? null;
+  const editingTargetDevice =
+    editingSnippet?.scopeType === "device" && editingSnippet.scopeId
+      ? devices.find((d) => d.id === editingSnippet.scopeId) ?? activeDevice
+      : activeDevice;
+  const editingTargetGroup =
+    editingSnippet?.scopeType === "group" && editingSnippet.scopeId
+      ? groups.find((g) => g.id === editingSnippet.scopeId) ?? null
+      : editingTargetDevice
+        ? groups.find((g) => g.id === editingTargetDevice.groupId) ?? null
+        : null;
+
+  const handleSaveEditingSnippet = async () => {
+    if (!editingSnippet || savingSnippet) return;
+    if (!editingSnippet.label.trim() || !editingSnippet.command.trim()) return;
+    setSavingSnippet(true);
+    try {
+      const scopeId =
+        editingSnippet.scopeType === "device"
+          ? editingSnippet.scopeId || editingTargetDevice?.id || null
+          : editingSnippet.scopeType === "group"
+            ? editingSnippet.scopeId || editingTargetGroup?.id || null
+            : null;
+      await upsertSnippet({
+        id: editingSnippet.id ?? undefined,
+        label: editingSnippet.label.trim(),
+        command: editingSnippet.command.trim(),
+        description: editingSnippet.description,
+        category: editingSnippet.category,
+        scopeType: scopeId ? editingSnippet.scopeType : "global",
+        scopeId,
+        execMode: editingSnippet.execMode,
+        cwd: editingSnippet.cwd.trim(),
+        skipDeviceInit: editingSnippet.skipDeviceInit,
+        confirmBeforeRun: editingSnippet.confirmBeforeRun,
+      });
+      setEditingSnippet(null);
+    } finally {
+      setSavingSnippet(false);
+    }
+  };
 
   const [hlKeyword, setHlKeyword] = useState("");
   const [hlTone, setHlTone] = useState<HighlightTone>("info");
@@ -423,7 +481,7 @@ export function SettingsModal() {
                 <div className="set-row">
                   <div className="set-row-info">
                     <b>在终端顶栏显示「常用命令」入口</b>
-                    <small>关闭后终端工具栏更简洁，仍可随时在此重新开启</small>
+                    <small>关闭后终端工具栏更简洁，仍可随时用 ⌘J 或在此重新开启</small>
                   </div>
                   <button
                     className={`switch ${prefs.showSnippets ? "is-on" : ""}`}
@@ -433,46 +491,141 @@ export function SettingsModal() {
                   </button>
                 </div>
 
-                <div className="bm-list">
-                  {snippets.map((sn) => (
-                    <div key={sn.id} className="bm-row">
-                      <b>{sn.label}</b>
-                      <code>{sn.command}</code>
-                      <span className="grow" />
+                {editingSnippet ? (
+                  <div className="set-snip-editor">
+                    <TerminalCommandEditor
+                      draft={editingSnippet}
+                      device={editingTargetDevice}
+                      group={editingTargetGroup}
+                      saving={savingSnippet}
+                      onChange={setEditingSnippet}
+                      onSave={() => void handleSaveEditingSnippet()}
+                      onCancel={() => setEditingSnippet(null)}
+                    />
+                  </div>
+                ) : (
+                  <>
+                    <div className="bm-list">
+                      {snippets.map((sn) => {
+                        const scopeLabel =
+                          sn.scopeType === "device"
+                            ? devices.find((d) => d.id === sn.scopeId)?.name || "设备专属"
+                            : sn.scopeType === "group"
+                              ? groups.find((g) => g.id === sn.scopeId)?.name || "分组"
+                              : "全局";
+                        const modeLabel =
+                          sn.execMode === "new_tab"
+                            ? "新标签"
+                            : sn.execMode === "split_right"
+                              ? "分屏"
+                              : sn.execMode === "insert"
+                                ? "仅填入"
+                                : null;
+                        return (
+                          <div key={sn.id} className="bm-row">
+                            <b>{sn.label}</b>
+                            <span className="tag">{scopeLabel}</span>
+                            {modeLabel && <span className="tag info">{modeLabel}</span>}
+                            {sn.confirmBeforeRun && (
+                              <span
+                                className="set-snip-warn"
+                                title="高危指令：执行前需要二次确认"
+                              >
+                                <ShieldAlert className="ic xs" />
+                              </span>
+                            )}
+                            <code>{sn.command.split("\n")[0]}</code>
+                            <span className="grow" />
+                            <button
+                              className="mini"
+                              onClick={() =>
+                                setEditingSnippet({
+                                  id: sn.id,
+                                  label: sn.label,
+                                  command: sn.command,
+                                  description: sn.description,
+                                  category: sn.category,
+                                  scopeType:
+                                    sn.scopeType === "device" || sn.scopeType === "group"
+                                      ? sn.scopeType
+                                      : "global",
+                                  scopeId: sn.scopeId ?? null,
+                                  execMode:
+                                    sn.execMode === "insert" ||
+                                    sn.execMode === "new_tab" ||
+                                    sn.execMode === "split_right"
+                                      ? sn.execMode
+                                      : "run",
+                                  cwd: sn.cwd || "",
+                                  skipDeviceInit: Boolean(sn.skipDeviceInit),
+                                  confirmBeforeRun: Boolean(sn.confirmBeforeRun),
+                                })
+                              }
+                              title="编辑指令详情（多行 / 作用域 / 执行方式）"
+                            >
+                              <Pencil className="ic xs" />
+                            </button>
+                            <button
+                              className="mini"
+                              onClick={() => void deleteSnippet(sn.id)}
+                              title="删除命令"
+                            >
+                              <Trash2 className="ic xs" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <div className="bm-add">
+                      <input
+                        placeholder="显示名称（如 看磁盘）"
+                        value={snLabel}
+                        onChange={(e) => setSnLabel(e.target.value)}
+                      />
+                      <input
+                        placeholder="执行命令（支持 {{变量:默认值}}）"
+                        value={snCmd}
+                        onChange={(e) => setSnCmd(e.target.value)}
+                      />
                       <button
-                        className="mini"
-                        onClick={() => void deleteSnippet(sn.id)}
-                        title="删除命令"
+                        className="btn sm primary"
+                        onClick={() => {
+                          if (!snLabel.trim() || !snCmd.trim()) return;
+                          void upsertSnippet({
+                            label: snLabel,
+                            command: snCmd,
+                            scopeType: "global",
+                            execMode: "run",
+                          });
+                          setSnLabel("");
+                          setSnCmd("");
+                        }}
                       >
-                        <Trash2 className="ic xs" />
+                        <Plus className="ic xs" /> 添加
+                      </button>
+                      <button
+                        className="btn sm ghost"
+                        onClick={() =>
+                          setEditingSnippet({
+                            id: null,
+                            label: snLabel.trim(),
+                            command: snCmd.trim(),
+                            scopeType: "global",
+                            scopeId: null,
+                            execMode: "run",
+                            cwd: "",
+                            skipDeviceInit: false,
+                            confirmBeforeRun: false,
+                          })
+                        }
+                        title="打开完整编辑器（多行、#wait、作用域、执行方式）"
+                      >
+                        高级
                       </button>
                     </div>
-                  ))}
-                </div>
-
-                <div className="bm-add">
-                  <input
-                    placeholder="显示名称（如 看磁盘）"
-                    value={snLabel}
-                    onChange={(e) => setSnLabel(e.target.value)}
-                  />
-                  <input
-                    placeholder="执行命令（如 df -h）"
-                    value={snCmd}
-                    onChange={(e) => setSnCmd(e.target.value)}
-                  />
-                  <button
-                    className="btn sm primary"
-                    onClick={() => {
-                      if (!snLabel.trim() || !snCmd.trim()) return;
-                      void upsertSnippet(snLabel, snCmd);
-                      setSnLabel("");
-                      setSnCmd("");
-                    }}
-                  >
-                    <Plus className="ic xs" /> 添加
-                  </button>
-                </div>
+                  </>
+                )}
               </div>
             )}
 

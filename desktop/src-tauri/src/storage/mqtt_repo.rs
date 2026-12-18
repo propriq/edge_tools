@@ -571,6 +571,8 @@ mod tests {
                 default_dir: None,
                 web_port: None,
                 notes: None,
+
+                ..Default::default()
             })
             .unwrap();
 

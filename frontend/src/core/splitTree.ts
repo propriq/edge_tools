@@ -1,6 +1,11 @@
 export type SplitDir = "row" | "col";
 export type DropQuadrant = "left" | "right" | "top" | "bottom";
 
+export interface PendingTerminalCommand {
+  command: string;
+  appendEnter: boolean;
+}
+
 export interface TermPaneLeaf {
   type: "leaf";
   id: string;
@@ -8,6 +13,11 @@ export interface TermPaneLeaf {
   sessionId: string | null;
   title: string;
   cwd?: string;
+  initCmd?: string;
+  skipDeviceInit?: boolean;
+  hasOpenedOnce?: boolean;
+  initCmdConsumed?: boolean;
+  pendingCommand?: PendingTerminalCommand;
 }
 
 export interface TermSplitNode {

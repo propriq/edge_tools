@@ -4,6 +4,7 @@ use crate::terminal::{TerminalScrollback, TerminalSessionInfo};
 use tauri::{State, Webview};
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn terminal_open(
     caller: Webview,
     state: State<'_, AppCoreState>,
@@ -12,11 +13,19 @@ pub async fn terminal_open(
     rows: u32,
     cwd: Option<String>,
     pane_id: Option<String>,
+    init_cmd: Option<String>,
 ) -> AppResult<TerminalSessionInfo> {
     require_main(&caller)?;
     state
         .terminal
-        .open_session(&device_id, cols, rows, cwd.as_deref(), pane_id.as_deref())
+        .open_session(
+            &device_id,
+            cols,
+            rows,
+            cwd.as_deref(),
+            pane_id.as_deref(),
+            init_cmd.as_deref(),
+        )
         .await
 }
 

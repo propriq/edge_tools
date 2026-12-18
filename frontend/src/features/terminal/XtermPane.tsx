@@ -30,6 +30,8 @@ import {
   type TerminalSearchMatch,
 } from "../../core/terminalHelpers";
 import { resolveMonoFontFamily, resolveTermTheme } from "../../core/themes";
+import { resolveDeviceTerminalStartup } from "../../core/terminalTemplates";
+import { dispatchTerminalSteps } from "../../store/slices/terminalSlice";
 import { useWorkbenchStore } from "../../store/useWorkbenchStore";
 import {
   TermContextMenu,
@@ -124,7 +126,11 @@ export const XtermPane = memo(function XtermPane({
     (s) => Boolean(s.runtimes[leaf.deviceId]?.hasTransport),
   );
   const bindPaneSession = useWorkbenchStore((s) => s.bindPaneSession);
+  const markPaneOpened = useWorkbenchStore((s) => s.markPaneOpened);
+  const consumePanePendingCommand = useWorkbenchStore((s) => s.consumePanePendingCommand);
   const splitTerminalPane = useWorkbenchStore((s) => s.splitTerminalPane);
+  const openTerminalPalette = useWorkbenchStore((s) => s.openTerminalPalette);
+  const paletteOpen = useWorkbenchStore((s) => s.termPalette.open);
 
   type DisconnectState =
     | { kind: "none" }
@@ -183,7 +189,8 @@ export const XtermPane = memo(function XtermPane({
       state.fleetHubOpen ||
       state.deviceModal.open ||
       state.browserPopoverOpen ||
-      state.editorTarget
+      state.editorTarget ||
+      state.termPalette.open
     ) {
       return;
     }
@@ -882,6 +889,31 @@ export const XtermPane = memo(function XtermPane({
           }
         }
         focusTerminalIfAllowed();
+
+        // Flush any command queued while the PTY session was opening (e.g. ⌘J on closed drawer)
+        const latestTw = useWorkbenchStore.getState().termWorkspaces[ownerDeviceId];
+        const latestTab = latestTw?.tabs.find((t) => t.id === tabId);
+        const latestLeaf = latestTab
+          ? collectLeaves(latestTab.root).find((l) => l.id === leaf.id)
+          : undefined;
+        if (latestLeaf?.pendingCommand) {
+          const queued = latestLeaf.pendingCommand;
+          consumePanePendingCommand(ownerDeviceId, tabId, leaf.id);
+          const isWinLocal =
+            isLocalDeviceRef.current &&
+            typeof navigator !== "undefined" &&
+            /win/i.test(navigator.platform || navigator.userAgent || "");
+          window.setTimeout(() => {
+            if (sessionIdRef.current === sid) {
+              void dispatchTerminalSteps(
+                [sid],
+                queued.command,
+                queued.appendEnter,
+                isWinLocal ? "\r" : "\n",
+              );
+            }
+          }, 180);
+        }
       };
 
       let wrotePreExit = false;
@@ -949,11 +981,30 @@ export const XtermPane = memo(function XtermPane({
       try {
         const cols = termRef.current?.cols || 96;
         const rows = termRef.current?.rows || 24;
-        const info = await api.openTerminal(leaf.deviceId, cols, rows, leaf.cwd, leaf.id);
+        const targetDevice = useWorkbenchStore
+          .getState()
+          .devices.find((d) => d.id === leaf.deviceId);
+        const isReconnect = Boolean(leaf.hasOpenedOnce);
+        const startup = resolveDeviceTerminalStartup({
+          device: targetDevice,
+          explicitCwd: leaf.cwd,
+          explicitInitCmd: leaf.initCmdConsumed ? undefined : leaf.initCmd,
+          skipDeviceInit: leaf.skipDeviceInit,
+          isReconnect,
+        });
+        const info = await api.openTerminal(
+          leaf.deviceId,
+          cols,
+          rows,
+          startup.cwd,
+          leaf.id,
+          startup.initCmd,
+        );
         if (cancelled) {
           void api.closeTerminal(info.sessionId, leaf.id, false);
           return;
         }
+        markPaneOpened(ownerDeviceId, tabId, leaf.id);
         sessionEpochRef.current = info.connEpoch;
         // Attach & drain preserved history (if reconnecting) + early MOTD/prompt bytes BEFORE
         // binding into store so the subsequent `leaf.sessionId` render hits the early-return guard cleanly.
@@ -1012,12 +1063,28 @@ export const XtermPane = memo(function XtermPane({
     leaf.deviceId,
     leaf.sessionId,
     leaf.cwd,
+    leaf.initCmd,
+    leaf.skipDeviceInit,
     ownerDeviceId,
     tabId,
     bindPaneSession,
+    markPaneOpened,
+    consumePanePendingCommand,
     connectAttempt,
     focusTerminalIfAllowed,
   ]);
+
+  // Return keyboard focus smoothly to the active pane after closing the command palette
+  const prevPaletteOpenRef = useRef(paletteOpen);
+  useEffect(() => {
+    const wasOpen = prevPaletteOpenRef.current;
+    prevPaletteOpenRef.current = paletteOpen;
+    if (wasOpen && !paletteOpen) {
+      const id = requestAnimationFrame(() => focusTerminalIfAllowed());
+      return () => cancelAnimationFrame(id);
+    }
+    return undefined;
+  }, [paletteOpen, focusTerminalIfAllowed]);
 
   // Automatically reopen sessions dropped by network/SSH disconnects once the device reconnects
   useEffect(() => {
@@ -1096,6 +1163,15 @@ export const XtermPane = memo(function XtermPane({
         isDisconnected={isDisconnected}
         onClose={handleCloseCtxMenu}
         onCopy={copySelection}
+        onSaveSnippet={() => {
+          const sel = termRef.current?.getSelection().trim() || "";
+          if (!sel) return;
+          openTerminalPalette({
+            draftCommand: sel,
+            draftMode: "create",
+            targetDeviceId: leaf.deviceId,
+          });
+        }}
         onPaste={pasteClipboard}
         onSelectAll={() => termRef.current?.selectAll()}
         onSearch={openSearchWithSelection}

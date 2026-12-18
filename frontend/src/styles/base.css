@@ -71,6 +71,7 @@ kbd {
 .dot.warn { background: var(--warn); }
 .dot.err { background: var(--err); }
 .dot.connecting { background: var(--warn); animation: pulse 1s ease-in-out infinite; }
+.dot.reconn { background: var(--warn); animation: pulse 1.6s ease-in-out infinite; }
 .dot.idle { background: var(--fg-3); opacity: 0.55; }
 .dot.warm {
   background: transparent;
@@ -106,6 +107,8 @@ kbd {
 .btn:active:not(:disabled) { transform: scale(0.975); }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+.btn.danger { background: var(--err); border-color: var(--err); color: #fff; }
+.btn.danger:hover:not(:disabled) { filter: brightness(0.92); }
 .btn.soft { background: var(--accent-soft); border-color: transparent; color: var(--accent); box-shadow: none; }
 .btn.soft:hover:not(:disabled) { background: var(--accent-soft); filter: brightness(0.97); }
 .btn.ghost { background: transparent; border-color: transparent; box-shadow: none; color: var(--fg-2); }

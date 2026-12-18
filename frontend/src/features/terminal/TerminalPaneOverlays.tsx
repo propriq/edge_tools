@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
+  BookmarkPlus,
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
@@ -131,6 +132,7 @@ interface TermContextMenuProps {
   isDisconnected: boolean;
   onClose: () => void;
   onCopy: () => void;
+  onSaveSnippet?: () => void;
   onPaste: () => void;
   onSelectAll: () => void;
   onSearch: () => void;
@@ -145,6 +147,7 @@ export function TermContextMenu({
   isDisconnected,
   onClose,
   onCopy,
+  onSaveSnippet,
   onPaste,
   onSelectAll,
   onSearch,
@@ -183,7 +186,7 @@ export function TermContextMenu({
   if (!menu) return null;
 
   const menuW = 204;
-  const menuH = isDisconnected ? 286 : 252;
+  const menuH = (isDisconnected ? 286 : 252) + (menu.hasSelection && onSaveSnippet ? 30 : 0);
   const left = Math.max(8, Math.min(menu.x, window.innerWidth - menuW - 8));
   const top = Math.max(8, Math.min(menu.y, window.innerHeight - menuH - 8));
 
@@ -213,6 +216,19 @@ export function TermContextMenu({
         <span>复制</span>
         <kbd>{copyHint}</kbd>
       </button>
+      {menu.hasSelection && onSaveSnippet && (
+        <button
+          type="button"
+          className="term-ctx-item"
+          onClick={() => {
+            onClose();
+            onSaveSnippet();
+          }}
+        >
+          <BookmarkPlus className="ic xs" />
+          <span>存为快捷指令</span>
+        </button>
+      )}
       <button
         type="button"
         className="term-ctx-item"

@@ -13,11 +13,193 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// True 60fps batch window (was 8ms / 125Hz, unnecessarily doubling WKWebView IPC wakes).
 const BATCH_INTERVAL: Duration = Duration::from_millis(16);
 const BATCH_MAX_BYTES: usize = 64 * 1024;
+const PROMPT_READY_IDLE: Duration = Duration::from_millis(180);
+const PROMPT_READY_MAX_WAIT: Duration = Duration::from_millis(1400);
+const INIT_STEP_PACING: Duration = Duration::from_millis(35);
+const MIN_WAIT_DIRECTIVE_MS: u64 = 50;
+const MAX_WAIT_DIRECTIVE_MS: u64 = 15_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InitStep {
+    Write(String),
+    Wait(Duration),
+}
+
+/// Prompt-ready startup injector: waits until the shell emits its initial MOTD/prompt burst
+/// and goes idle for `PROMPT_READY_IDLE` (capped at `PROMPT_READY_MAX_WAIT` from session start)
+/// before sequentially dispatching startup steps into `cmd_tx`.
+/// Cancellable on user input preemption (`Ctrl+C` / manual typing) or session shutdown.
+struct StartupGate {
+    steps: Option<Vec<InitStep>>,
+    cmd_tx: Option<mpsc::UnboundedSender<PtyCommand>>,
+    cancel: CancellationToken,
+    max_deadline: Instant,
+    deadline: Option<Instant>,
+}
+
+impl StartupGate {
+    fn new(
+        steps: Vec<InitStep>,
+        cmd_tx: mpsc::UnboundedSender<PtyCommand>,
+        cancel: CancellationToken,
+    ) -> Self {
+        let now = Instant::now();
+        let max_deadline = now + PROMPT_READY_MAX_WAIT;
+        if steps.is_empty() {
+            Self {
+                steps: None,
+                cmd_tx: None,
+                cancel,
+                max_deadline,
+                deadline: None,
+            }
+        } else {
+            Self {
+                steps: Some(steps),
+                cmd_tx: Some(cmd_tx),
+                cancel,
+                max_deadline,
+                deadline: Some(max_deadline),
+            }
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    fn on_output(&mut self) {
+        if self.steps.is_none() || self.cancel.is_cancelled() {
+            return;
+        }
+        let settled = Instant::now() + PROMPT_READY_IDLE;
+        self.deadline = Some(settled.min(self.max_deadline));
+    }
+
+    fn cancel(&mut self) {
+        self.deadline = None;
+        self.steps = None;
+        self.cmd_tx = None;
+        self.cancel.cancel();
+    }
+
+    fn fire(&mut self) {
+        self.deadline = None;
+        if self.cancel.is_cancelled() {
+            self.steps = None;
+            self.cmd_tx = None;
+            return;
+        }
+        let (Some(steps), Some(cmd_tx)) = (self.steps.take(), self.cmd_tx.take()) else {
+            return;
+        };
+        let cancel = self.cancel.clone();
+        tokio::spawn(async move {
+            let len = steps.len();
+            for (idx, step) in steps.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                match step {
+                    InitStep::Write(line) => {
+                        if cmd_tx
+                            .send(PtyCommand::InitWrite(line.as_bytes().to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if matches!(steps.get(idx + 1), Some(InitStep::Write(_))) && idx + 1 < len {
+                            tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                _ = tokio::time::sleep(INIT_STEP_PACING) => {}
+                            }
+                        }
+                    }
+                    InitStep::Wait(dur) => {
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(*dur) => {}
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn parse_wait_directive(trimmed: &str) -> Option<Duration> {
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("#wait")
+        .or_else(|| lower.strip_prefix("#sleep"))?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let num_str = rest.strip_suffix("ms").unwrap_or(rest).trim();
+    let ms = num_str.parse::<u64>().ok()?;
+    Some(Duration::from_millis(
+        ms.clamp(MIN_WAIT_DIRECTIVE_MS, MAX_WAIT_DIRECTIVE_MS),
+    ))
+}
+
+fn parse_init_steps_with_eol(script: &str, eol: &str) -> Vec<InitStep> {
+    let mut steps = Vec::new();
+    for raw in script.replace("\r\n", "\n").split('\n') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(dur) = parse_wait_directive(trimmed) {
+            steps.push(InitStep::Wait(dur));
+        } else {
+            steps.push(InitStep::Write(format!("{raw}{eol}")));
+        }
+    }
+    steps
+}
+
+fn format_remote_cd_target(dir: &str) -> String {
+    let expanded = expand_remote_tilde(dir);
+    if expanded == "$HOME" {
+        "\"$HOME\"".to_string()
+    } else if let Some(rest) = expanded.strip_prefix("$HOME/") {
+        format!("\"$HOME\"/{}", shell_quote(rest))
+    } else {
+        shell_quote(&expanded)
+    }
+}
+
+fn build_startup_steps(cwd: Option<&str>, init_cmd: Option<&str>, is_local: bool) -> Vec<InitStep> {
+    let eol = if is_local && cfg!(windows) { "\r" } else { "\n" };
+    let init_steps = init_cmd
+        .map(|s| parse_init_steps_with_eol(s, eol))
+        .unwrap_or_default();
+    if is_local {
+        return init_steps;
+    }
+
+    let mut steps = Vec::new();
+    if let Some(dir) = cwd.map(str::trim).filter(|d| !d.is_empty()) {
+        let cd_target = format_remote_cd_target(dir);
+        if init_steps.is_empty() {
+            steps.push(InitStep::Write(format!(
+                " cd {cd_target} 2>/dev/null; clear\n"
+            )));
+        } else {
+            steps.push(InitStep::Write(format!(" cd {cd_target} 2>/dev/null\n")));
+            steps.push(InitStep::Wait(Duration::from_millis(60)));
+        }
+    }
+    steps.extend(init_steps);
+    steps
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,6 +261,7 @@ impl TerminalEventSink for NoopTerminalSink {
 
 enum PtyCommand {
     Write(Vec<u8>),
+    InitWrite(Vec<u8>),
     Resize { cols: u32, rows: u32 },
     Close,
 }
@@ -86,6 +269,7 @@ enum PtyCommand {
 struct TerminalEntry {
     device_id: String,
     cmd_tx: mpsc::UnboundedSender<PtyCommand>,
+    init_cancel: CancellationToken,
     scrollback: Arc<Mutex<ScrollbackState>>,
 }
 
@@ -165,6 +349,7 @@ impl TerminalService {
         rows: u32,
         cwd: Option<&str>,
         pane_id: Option<&str>,
+        init_cmd: Option<&str>,
     ) -> AppResult<TerminalSessionInfo> {
         let session_id = format!("term-{}", Uuid::new_v4().simple());
         let lease = LeaseKind::ActiveTerminal(session_id.clone());
@@ -241,6 +426,8 @@ impl TerminalService {
             };
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let cmd_tx_init = cmd_tx.clone();
+        let init_cancel = CancellationToken::new();
 
         // Register session BEFORE spawning reader/writer tasks so fast-exiting PTYs
         // cannot outrace `insert()` and permanently leak a dead TerminalEntry.
@@ -249,33 +436,43 @@ impl TerminalService {
             TerminalEntry {
                 device_id: device_id.to_string(),
                 cmd_tx,
+                init_cancel: init_cancel.clone(),
                 scrollback: Arc::clone(&scrollback),
             },
         );
 
         let result = match opened {
             OpenedTransport::Ssh(conn, pty) => {
+                let startup_steps = build_startup_steps(cwd, init_cmd, false);
                 self.spawn_ssh_pty(
                     session_id.clone(),
                     device_id.to_string(),
                     epoch,
                     conn,
                     pty,
-                    cwd.map(str::to_string),
+                    startup_steps,
+                    init_cancel,
+                    cmd_tx_init,
                     cmd_rx,
                     Arc::clone(&scrollback),
                 );
                 Ok(())
             }
-            OpenedTransport::Local => self.spawn_local_pty(
-                session_id.clone(),
-                device_id.to_string(),
-                cols.max(20),
-                rows.max(5),
-                cwd.map(str::to_string),
-                cmd_rx,
-                Arc::clone(&scrollback),
-            ),
+            OpenedTransport::Local => {
+                let startup_steps = build_startup_steps(cwd, init_cmd, true);
+                self.spawn_local_pty(
+                    session_id.clone(),
+                    device_id.to_string(),
+                    cols.max(20),
+                    rows.max(5),
+                    cwd.map(str::to_string),
+                    startup_steps,
+                    init_cancel,
+                    cmd_tx_init,
+                    cmd_rx,
+                    Arc::clone(&scrollback),
+                )
+            }
             #[cfg(test)]
             OpenedTransport::Mock => Ok(()),
         };
@@ -301,6 +498,7 @@ impl TerminalService {
         let entry = guard
             .get(session_id)
             .ok_or_else(|| AppError::NotFound("终端会话已关闭".into()))?;
+        entry.init_cancel.cancel();
         entry
             .cmd_tx
             .send(PtyCommand::Write(data.to_vec()))
@@ -313,6 +511,7 @@ impl TerminalService {
         let mut sent = 0usize;
         for sid in session_ids {
             if let Some(entry) = guard.get(sid) {
+                entry.init_cancel.cancel();
                 if entry.cmd_tx.send(PtyCommand::Write(data.to_vec())).is_ok() {
                     sent += 1;
                 }
@@ -389,6 +588,7 @@ impl TerminalService {
         if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
             let entry = self.sessions.lock().unwrap().remove(sid);
             if let Some(e) = entry {
+                e.init_cancel.cancel();
                 let _ = e.cmd_tx.send(PtyCommand::Close);
                 self.runtime
                     .release_lease(&e.device_id, &LeaseKind::ActiveTerminal(sid.to_string()))
@@ -407,6 +607,7 @@ impl TerminalService {
             self.sessions.lock().unwrap().drain().collect();
         self.pane_scrollbacks.lock().unwrap().clear();
         for (sid, e) in drained {
+            e.init_cancel.cancel();
             let _ = e.cmd_tx.send(PtyCommand::Close);
             self.runtime
                 .release_lease(&e.device_id, &LeaseKind::ActiveTerminal(sid))
@@ -422,7 +623,9 @@ impl TerminalService {
         epoch: u64,
         conn: Arc<SshConnection>,
         mut pty: SshPtySession,
-        cwd: Option<String>,
+        startup_steps: Vec<InitStep>,
+        init_cancel: CancellationToken,
+        cmd_tx_init: mpsc::UnboundedSender<PtyCommand>,
         mut cmd_rx: mpsc::UnboundedReceiver<PtyCommand>,
         scrollback: Arc<Mutex<ScrollbackState>>,
     ) {
@@ -444,16 +647,7 @@ impl TerminalService {
                 }
             }
 
-            if let Some(dir) = cwd.filter(|d| !d.trim().is_empty()) {
-                let expanded = expand_remote_tilde(dir.trim());
-                let cd_cmd = if expanded.starts_with("$HOME") {
-                    format!(" cd {expanded} 2>/dev/null; clear\n")
-                } else {
-                    format!(" cd {} 2>/dev/null; clear\n", shell_quote(&expanded))
-                };
-                let _ = pty.channel.data(cd_cmd.as_bytes()).await;
-            }
-
+            let mut startup_gate = StartupGate::new(startup_steps, cmd_tx_init, init_cancel);
             let mut batcher = OutputBatcher::new();
             let mut transport_failed = false;
             let mut recoverable = false;
@@ -462,15 +656,18 @@ impl TerminalService {
 
             loop {
                 let flush_deadline = batcher.deadline();
+                let init_deadline = startup_gate.deadline();
                 tokio::select! {
                     msg = pty.channel.wait() => {
                         match msg {
                             Some(ChannelMsg::Data { data }) => {
+                                startup_gate.on_output();
                                 if let Some(batch) = batcher.push(&data) {
                                     emit_batch(&scrollback, &sink, &session_id, &device_id, &batch);
                                 }
                             }
                             Some(ChannelMsg::ExtendedData { data, .. }) => {
+                                startup_gate.on_output();
                                 if let Some(batch) = batcher.push(&data) {
                                     emit_batch(&scrollback, &sink, &session_id, &device_id, &batch);
                                 }
@@ -503,6 +700,14 @@ impl TerminalService {
                         break;
                     }
                     _ = async {
+                        match init_deadline {
+                            Some(d) => tokio::time::sleep_until(d).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        startup_gate.fire();
+                    }
+                    _ = async {
                         match flush_deadline {
                             Some(d) => tokio::time::sleep_until(d).await,
                             None => std::future::pending::<()>().await,
@@ -515,6 +720,15 @@ impl TerminalService {
                     cmd = cmd_rx.recv() => {
                         match cmd {
                             Some(PtyCommand::Write(bytes)) => {
+                                startup_gate.cancel();
+                                if pty.channel.data(bytes.as_slice()).await.is_err() {
+                                    transport_failed = true;
+                                    recoverable = true;
+                                    exit_reason = "终端写入失败，连接已中断".into();
+                                    break;
+                                }
+                            }
+                            Some(PtyCommand::InitWrite(bytes)) => {
                                 if pty.channel.data(bytes.as_slice()).await.is_err() {
                                     transport_failed = true;
                                     recoverable = true;
@@ -526,6 +740,7 @@ impl TerminalService {
                                 let _ = pty.channel.window_change(cols, rows, 0, 0).await;
                             }
                             Some(PtyCommand::Close) | None => {
+                                startup_gate.cancel();
                                 let _ = pty.channel.eof().await;
                                 let _ = pty.channel.close().await;
                                 exit_reason = "用户关闭".into();
@@ -535,6 +750,8 @@ impl TerminalService {
                     }
                 }
             }
+
+            startup_gate.cancel();
 
             if let Some(batch) = batcher.flush() {
                 emit_batch(&scrollback, &sink, &session_id, &device_id, &batch);
@@ -573,6 +790,9 @@ impl TerminalService {
         cols: u32,
         rows: u32,
         cwd: Option<String>,
+        startup_steps: Vec<InitStep>,
+        init_cancel: CancellationToken,
+        cmd_tx_init: mpsc::UnboundedSender<PtyCommand>,
         cmd_rx: mpsc::UnboundedReceiver<PtyCommand>,
         scrollback: Arc<Mutex<ScrollbackState>>,
     ) -> AppResult<()> {
@@ -690,20 +910,32 @@ impl TerminalService {
         let sessions_r = Arc::clone(&self.sessions);
         let runtime_r = self.runtime.clone();
 
+        let init_cancel_writer = init_cancel.clone();
         tokio::spawn(async move {
+            let mut startup_gate = StartupGate::new(startup_steps, cmd_tx_init, init_cancel);
             let mut batcher = OutputBatcher::new();
             loop {
                 let flush_deadline = batcher.deadline();
+                let init_deadline = startup_gate.deadline();
                 tokio::select! {
                     chunk = out_rx.recv() => {
                         match chunk {
                             Some(bytes) => {
+                                startup_gate.on_output();
                                 if let Some(batch) = batcher.push(&bytes) {
                                     emit_batch(&sb_r, &sink_r, &sid_r, &dev_r, &batch);
                                 }
                             }
                             None => break,
                         }
+                    }
+                    _ = async {
+                        match init_deadline {
+                            Some(d) => tokio::time::sleep_until(d).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        startup_gate.fire();
                     }
                     _ = async {
                         match flush_deadline {
@@ -717,6 +949,8 @@ impl TerminalService {
                     }
                 }
             }
+
+            startup_gate.cancel();
 
             if let Some(batch) = batcher.flush() {
                 emit_batch(&sb_r, &sink_r, &sid_r, &dev_r, &batch);
@@ -742,6 +976,13 @@ impl TerminalService {
             while let Some(cmd) = cmd_rx.blocking_recv() {
                 match cmd {
                     PtyCommand::Write(bytes) => {
+                        init_cancel_writer.cancel();
+                        if writer.write_all(&bytes).is_err() {
+                            break;
+                        }
+                        let _ = writer.flush();
+                    }
+                    PtyCommand::InitWrite(bytes) => {
                         if writer.write_all(&bytes).is_err() {
                             break;
                         }
@@ -756,11 +997,13 @@ impl TerminalService {
                         });
                     }
                     PtyCommand::Close => {
+                        init_cancel_writer.cancel();
                         let _ = killer.kill();
                         break;
                     }
                 }
             }
+            init_cancel_writer.cancel();
         });
 
         Ok(())
@@ -922,6 +1165,8 @@ mod tests {
                 default_dir: None,
                 web_port: None,
                 notes: None,
+
+                ..Default::default()
             })
             .expect("insert dev");
         let mgr = DeviceRuntimeManager::with_connector(
@@ -933,7 +1178,7 @@ mod tests {
 
         // 1. Open first session for pane-1 and write output into its scrollback
         let s1 = svc
-            .open_session(&dev.id, 80, 24, None, Some("pane-1"))
+            .open_session(&dev.id, 80, 24, None, Some("pane-1"), None)
             .await
             .expect("open s1");
         assert!(!s1.inherited_history);
@@ -966,7 +1211,7 @@ mod tests {
 
         // 3. Reconnect on the same pane -> drops stale alt-screen TUI, inherits normal history
         let s2 = svc
-            .open_session(&dev.id, 80, 24, None, Some("pane-1"))
+            .open_session(&dev.id, 80, 24, None, Some("pane-1"), None)
             .await
             .expect("open s2");
         assert!(s2.inherited_history);
@@ -1003,5 +1248,109 @@ mod tests {
         svc.close_session(Some(&s2.session_id), Some("pane-1"), true)
             .await;
         assert!(!svc.pane_scrollbacks.lock().unwrap().contains_key("pane-1"));
+    }
+
+    #[test]
+    fn parse_init_steps_handles_multiline_and_wait_directives() {
+        let script = "source /opt/ros/humble/setup.bash\r\n\n  #wait 500ms  \ndocker exec -it core bash\n#SLEEP 25000\nros2 topic list";
+        let steps = parse_init_steps_with_eol(script, "\n");
+        assert_eq!(
+            steps,
+            vec![
+                InitStep::Write("source /opt/ros/humble/setup.bash\n".into()),
+                InitStep::Wait(Duration::from_millis(500)),
+                InitStep::Write("docker exec -it core bash\n".into()),
+                InitStep::Wait(Duration::from_millis(MAX_WAIT_DIRECTIVE_MS)),
+                InitStep::Write("ros2 topic list\n".into()),
+            ]
+        );
+        let win_steps = parse_init_steps_with_eol("Get-Location\n#wait 100\ndir", "\r");
+        assert_eq!(
+            win_steps,
+            vec![
+                InitStep::Write("Get-Location\r".into()),
+                InitStep::Wait(Duration::from_millis(100)),
+                InitStep::Write("dir\r".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_startup_steps_combines_remote_cwd_and_init_cmd_cleanly() {
+        let cwd_only = build_startup_steps(Some("~/my ws"), None, false);
+        assert_eq!(
+            cwd_only,
+            vec![InitStep::Write(" cd \"$HOME\"/'my ws' 2>/dev/null; clear\n".into())]
+        );
+
+        let with_init = build_startup_steps(Some("/opt/robot"), Some("echo ready"), false);
+        assert_eq!(
+            with_init,
+            vec![
+                InitStep::Write(" cd '/opt/robot' 2>/dev/null\n".into()),
+                InitStep::Wait(Duration::from_millis(60)),
+                InitStep::Write("echo ready\n".into()),
+            ]
+        );
+
+        let local_steps = build_startup_steps(Some("/tmp"), Some("echo hi"), true);
+        let expected_eol = if cfg!(windows) { "\r" } else { "\n" };
+        assert_eq!(
+            local_steps,
+            vec![InitStep::Write(format!("echo hi{expected_eol}"))]
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_gate_fires_steps_in_order_and_respects_cancellation() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let steps = vec![
+            InitStep::Write("echo one\n".into()),
+            InitStep::Wait(Duration::from_millis(50)),
+            InitStep::Write("echo two\n".into()),
+        ];
+        let mut gate = StartupGate::new(steps, tx, cancel.clone());
+        assert!(gate.deadline().is_some());
+        gate.on_output();
+        assert!(gate.deadline().is_some());
+        gate.fire();
+        assert!(gate.deadline().is_none());
+
+        let first = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .expect("first timeout")
+            .expect("first write");
+        let second = tokio::time::timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .expect("second timeout")
+            .expect("second write");
+        match (first, second) {
+            (PtyCommand::InitWrite(a), PtyCommand::InitWrite(b)) => {
+                assert_eq!(a, b"echo one\n");
+                assert_eq!(b, b"echo two\n");
+            }
+            _ => panic!("expected PtyCommand::InitWrite items"),
+        }
+
+        // User preemption cancels remaining #wait steps cleanly
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let cancel2 = CancellationToken::new();
+        let mut gate2 = StartupGate::new(
+            vec![
+                InitStep::Write("docker exec -it core bash\n".into()),
+                InitStep::Wait(Duration::from_millis(500)),
+                InitStep::Write("should-not-run\n".into()),
+            ],
+            tx2,
+            cancel2.clone(),
+        );
+        gate2.fire();
+        let _ = tokio::time::timeout(Duration::from_millis(200), rx2.recv())
+            .await
+            .expect("first step");
+        cancel2.cancel();
+        let none_after = tokio::time::timeout(Duration::from_millis(120), rx2.recv()).await;
+        assert!(none_after.is_err() || none_after.unwrap().is_none());
     }
 }

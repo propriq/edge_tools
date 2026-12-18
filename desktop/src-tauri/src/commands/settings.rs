@@ -3,7 +3,7 @@ use crate::error::{AppError, AppResult};
 use crate::storage::{
     AppPreferences, BoardPresetRecord, Bookmark, BundleImportOptions, BundleImportReport,
     BundleSections, HighlightRule, LegacyImportReport, TeamInventoryBundle, TerminalSnippet,
-    UpsertBoardPresetInput, UpsertWebShortcutInput, WebShortcutRecord,
+    UpsertBoardPresetInput, UpsertSnippetInput, UpsertWebShortcutInput, WebShortcutRecord,
 };
 use tauri::{AppHandle, Emitter, State, Webview};
 
@@ -81,15 +81,10 @@ pub async fn web_shortcut_delete(
 pub async fn snippet_upsert(
     caller: Webview,
     state: State<'_, AppCoreState>,
-    id: Option<String>,
-    label: String,
-    command: String,
-    description: Option<String>,
+    input: UpsertSnippetInput,
 ) -> AppResult<TerminalSnippet> {
     require_main(&caller)?;
-    state
-        .storage
-        .upsert_snippet(id, &label, &command, description.as_deref().unwrap_or(""))
+    state.storage.upsert_snippet_input(input)
 }
 
 #[tauri::command]

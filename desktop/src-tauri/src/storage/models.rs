@@ -52,6 +52,12 @@ pub struct DeviceRecord {
     pub board_role: String,
     pub log_root: String,
     pub default_dir: String,
+    #[serde(default)]
+    pub term_init_cmd: String,
+    #[serde(default)]
+    pub term_auto_cd_default: bool,
+    #[serde(default = "default_true")]
+    pub term_reinit_on_reconnect: bool,
     pub web_port: Option<u16>,
     pub notes: String,
     pub sort_order: i32,
@@ -61,7 +67,7 @@ pub struct DeviceRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateDeviceInput {
     pub name: String,
@@ -86,6 +92,12 @@ pub struct CreateDeviceInput {
     pub board_role: Option<String>,
     pub log_root: Option<String>,
     pub default_dir: Option<String>,
+    #[serde(default)]
+    pub term_init_cmd: Option<String>,
+    #[serde(default)]
+    pub term_auto_cd_default: Option<bool>,
+    #[serde(default)]
+    pub term_reinit_on_reconnect: Option<bool>,
     pub web_port: Option<u16>,
     pub notes: Option<String>,
 }
@@ -116,6 +128,9 @@ pub struct UpdateDeviceInput {
     pub board_role: Option<String>,
     pub log_root: Option<String>,
     pub default_dir: Option<String>,
+    pub term_init_cmd: Option<String>,
+    pub term_auto_cd_default: Option<bool>,
+    pub term_reinit_on_reconnect: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub web_port: Option<Option<u16>>,
     pub notes: Option<String>,
@@ -158,14 +173,57 @@ pub struct Bookmark {
     pub sort_order: i32,
 }
 
+fn default_snippet_scope_type() -> String {
+    "global".into()
+}
+
+fn default_snippet_exec_mode() -> String {
+    "run".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalSnippet {
     pub id: String,
     pub label: String,
     pub command: String,
+    #[serde(default)]
     pub description: String,
+    /// 'global' | 'group' | 'device'
+    #[serde(default = "default_snippet_scope_type")]
+    pub scope_type: String,
+    #[serde(default)]
+    pub scope_id: Option<String>,
+    #[serde(default)]
+    pub category: String,
+    /// 'run' | 'insert' | 'new_tab' | 'split_right'
+    #[serde(default = "default_snippet_exec_mode")]
+    pub exec_mode: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub skip_device_init: bool,
+    #[serde(default)]
+    pub confirm_before_run: bool,
+    #[serde(default)]
     pub sort_order: i32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertSnippetInput {
+    pub id: Option<String>,
+    pub label: String,
+    pub command: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub scope_type: Option<String>,
+    pub scope_id: Option<String>,
+    pub category: Option<String>,
+    pub exec_mode: Option<String>,
+    pub cwd: Option<String>,
+    pub skip_device_init: Option<bool>,
+    pub confirm_before_run: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

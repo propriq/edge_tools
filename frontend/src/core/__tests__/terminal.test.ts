@@ -15,8 +15,10 @@ import {
   dropPendingTerminalDataUpTo,
   pauseTerminalSession,
   resumeTerminalSession,
+  subscribeTerminalActivity,
   subscribeTerminalData,
 } from "../terminalBus";
+import { useWorkbenchStore } from "../../store/useWorkbenchStore";
 import {
   cancelPendingRedrawNudge,
   classifyTerminalShortcut,
@@ -445,21 +447,39 @@ describe("Terminal Helpers", () => {
       classifyTerminalShortcut({ ...base, ctrlKey: true, key: "d", code: "KeyD" }, false),
     ).toBe("pty");
 
-    // App-level drawer / split shortcuts bubble cleanly
+    // App-level drawer / split / command palette / zoom shortcuts bubble cleanly
     expect(
       classifyTerminalShortcut({ ...base, ctrlKey: true, key: "`", code: "Backquote" }, false),
     ).toBe("bubble-app");
     expect(
       classifyTerminalShortcut({ ...base, ctrlKey: true, shiftKey: true, key: "D", code: "KeyD" }, false),
     ).toBe("bubble-app");
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, shiftKey: true, key: "J", code: "KeyJ" }, false),
+    ).toBe("bubble-app");
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, key: "j", code: "KeyJ" }, false),
+    ).toBe("pty");
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, shiftKey: true, key: "Enter", code: "Enter" }, false),
+    ).toBe("bubble-app");
 
-    // macOS Cmd+V uses native WebKit paste while Cmd+C copies
+    // macOS Cmd+V uses native WebKit paste while Cmd+C copies; Cmd+J / Cmd+Shift+Enter bubble cleanly
     expect(
       classifyTerminalShortcut({ ...base, metaKey: true, key: "v", code: "KeyV" }, true),
     ).toBe("paste-native");
     expect(
       classifyTerminalShortcut({ ...base, metaKey: true, key: "c", code: "KeyC" }, true),
     ).toBe("copy");
+    expect(
+      classifyTerminalShortcut({ ...base, metaKey: true, key: "j", code: "KeyJ" }, true),
+    ).toBe("bubble-app");
+    expect(
+      classifyTerminalShortcut({ ...base, metaKey: true, shiftKey: true, key: "Enter", code: "Enter" }, true),
+    ).toBe("bubble-app");
+    expect(
+      classifyTerminalShortcut({ ...base, ctrlKey: true, key: "j", code: "KeyJ" }, true),
+    ).toBe("pty");
     expect(
       classifyTerminalShortcut({ ...base, ctrlKey: true, key: "v", code: "KeyV" }, true),
     ).toBe("pty");
@@ -640,5 +660,133 @@ describe("Terminal Helpers", () => {
     cancelPendingRedrawNudge("sid-nudge-2");
     await new Promise((r) => setTimeout(r, 35));
     expect(sent2).toEqual([["sid-nudge-2", 89, 30]]);
+  });
+
+  it("delivers every background activity chunk without throttling away trailing bursts", () => {
+    const seen: string[] = [];
+    const unsub = subscribeTerminalActivity((sid) => seen.push(sid));
+    try {
+      dispatchTerminalData("sid-act-1", "aGk=", 1);
+      dispatchTerminalData("sid-act-1", "aGk=", 2);
+      dispatchTerminalData("sid-act-2", "aGk=", 1);
+      expect(seen).toEqual(["sid-act-1", "sid-act-1", "sid-act-2"]);
+    } finally {
+      unsub();
+    }
+  });
+
+  it("maintains cross-device split ownership, one-shot startup flags, broadcast reset, and palette lifecycle", () => {
+    const store = useWorkbenchStore;
+    store.setState({
+      devices: [
+        {
+          id: "dev-a",
+          name: "Robot-A",
+          shortCode: "RA",
+          kind: "edge",
+          groupId: "ungrouped",
+          favorite: false,
+          host: "10.0.0.1",
+          port: 22,
+          username: "erc",
+          authType: "password",
+          keyPath: "",
+          jumpDeviceId: null,
+          isJumpHost: false,
+          hostDeviceId: null,
+          boardRole: "",
+          logRoot: "~/logs",
+          defaultDir: "~/ws",
+          termInitCmd: "",
+          termAutoCdDefault: false,
+          termReinitOnReconnect: true,
+          webPort: null,
+          notes: "",
+          sortOrder: 0,
+          hasSecret: false,
+          routes: [],
+          createdAt: "",
+          updatedAt: "",
+        },
+        {
+          id: "dev-b",
+          name: "Robot-B",
+          shortCode: "RB",
+          kind: "edge",
+          groupId: "ungrouped",
+          favorite: false,
+          host: "10.0.0.2",
+          port: 22,
+          username: "erc",
+          authType: "password",
+          keyPath: "",
+          jumpDeviceId: null,
+          isJumpHost: false,
+          hostDeviceId: null,
+          boardRole: "",
+          logRoot: "~/logs",
+          defaultDir: "~/ws",
+          termInitCmd: "",
+          termAutoCdDefault: false,
+          termReinitOnReconnect: true,
+          webPort: null,
+          notes: "",
+          sortOrder: 1,
+          hasSecret: false,
+          routes: [],
+          createdAt: "",
+          updatedAt: "",
+        },
+      ],
+      activeDeviceId: "dev-a",
+      termWorkspaces: {},
+      termPalette: { open: false, draftMode: "search" },
+    });
+
+    // Create tab on dev-a with initial command + pendingCommand
+    store.getState().createTerminalTab("dev-a", undefined, {
+      initCmd: "echo boot",
+      pendingCommand: { command: "echo after", appendEnter: true },
+    });
+    const initialTab = store.getState().termWorkspaces["dev-a"].tabs[0];
+    const tabId = initialTab.id;
+    const firstPaneId = initialTab.focusPaneId;
+    expect(collectLeaves(initialTab.root)[0].pendingCommand).toEqual({
+      command: "echo after",
+      appendEnter: true,
+    });
+
+    // markPaneOpened sets hasOpenedOnce + initCmdConsumed; consumePanePendingCommand clears pendingCommand
+    store.getState().markPaneOpened("dev-a", tabId, firstPaneId);
+    store.getState().consumePanePendingCommand("dev-a", tabId, firstPaneId);
+    const leafAfter = collectLeaves(store.getState().termWorkspaces["dev-a"].tabs[0].root)[0];
+    expect(leafAfter.hasOpenedOnce).toBe(true);
+    expect(leafAfter.initCmdConsumed).toBe(true);
+    expect(leafAfter.pendingCommand).toBeUndefined();
+
+    // Split right with cross-device dev-b and turn on broadcast
+    store.getState().splitTerminalPane("dev-a", tabId, firstPaneId, "right", "dev-b");
+    store.getState().toggleTerminalBroadcast("dev-a");
+    expect(store.getState().termWorkspaces["dev-a"].broadcast).toBe(true);
+    const splitTab = store.getState().termWorkspaces["dev-a"].tabs[0];
+    const devBPaneId = splitTab.focusPaneId;
+
+    // Duplicate while focused on dev-b pane -> new tab MUST stay in dev-a's workspace with pane device dev-b
+    store.getState().duplicateTerminalTab("dev-a", tabId);
+    expect(store.getState().termWorkspaces["dev-b"]).toBeUndefined();
+    const tabsAfterDup = store.getState().termWorkspaces["dev-a"].tabs;
+    expect(tabsAfterDup).toHaveLength(2);
+    const dupTab = tabsAfterDup[1];
+    expect(collectLeaves(dupTab.root)[0].deviceId).toBe("dev-b");
+
+    // Closing split pane down to 1 pane MUST reset broadcast to false
+    store.getState().closeTerminalPane("dev-a", tabId, devBPaneId);
+    expect(store.getState().termWorkspaces["dev-a"].broadcast).toBe(false);
+
+    // Closing drawer MUST close open command palette
+    store.getState().openTerminalPalette({ draftMode: "search" });
+    expect(store.getState().termPalette.open).toBe(true);
+    store.getState().closeTerminalDrawer("dev-a");
+    expect(store.getState().termPalette.open).toBe(false);
   });
 });

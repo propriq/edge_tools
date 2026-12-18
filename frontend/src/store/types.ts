@@ -115,6 +115,33 @@ export interface TermTab {
   root: TermNode;
   focusPaneId: string;
   zoomedPaneId: string | null;
+  hasActivity?: boolean;
+}
+
+export interface TerminalPaletteState {
+  open: boolean;
+  draftCommand?: string;
+  draftMode?: "search" | "create";
+  focusSnippetId?: string;
+  autoConfirm?: boolean;
+  targetDeviceId?: string;
+}
+
+export interface CreateTerminalOptions {
+  title?: string;
+  paneDeviceId?: string;
+  initCmd?: string;
+  skipDeviceInit?: boolean;
+  pendingCommand?: import("../core/splitTree").PendingTerminalCommand;
+}
+
+export interface SendSnippetOptions {
+  mode?: import("../core/types").SnippetExecMode;
+  title?: string;
+  cwd?: string;
+  skipDeviceInit?: boolean;
+  recordLabel?: string;
+  targetDeviceId?: string;
 }
 
 export interface DeviceTermWorkspace {
@@ -165,6 +192,7 @@ export interface DeviceModalState {
   defaultDefaultDir?: string;
   openRoutes?: boolean;
   openAdvanced?: boolean;
+  openTerminalInit?: boolean;
 }
 
 export type DragPayload =
@@ -408,7 +436,16 @@ export interface LogSlice {
 export interface TerminalSlice {
   termWorkspaces: Record<string, DeviceTermWorkspace>;
   termPinned: boolean;
+  termPalette: TerminalPaletteState;
 
+  openTerminalPalette: (opts?: {
+    draftCommand?: string;
+    draftMode?: "search" | "create";
+    focusSnippetId?: string;
+    autoConfirm?: boolean;
+    targetDeviceId?: string;
+  }) => void;
+  closeTerminalPalette: () => void;
   toggleTerminal: (deviceId?: string) => void;
   openTerminalDrawer: (deviceId?: string) => void;
   closeTerminalDrawer: (deviceId?: string) => void;
@@ -416,8 +453,13 @@ export interface TerminalSlice {
   openTerminalAtDir: (deviceId: string, cwd?: string) => void;
   setTerminalMax: (deviceId: string, max: boolean) => void;
   setTerminalDockPos: (pos: "bottom" | "right") => void;
-  createTerminalTab: (deviceId: string, cwd?: string) => void;
+  createTerminalTab: (deviceId: string, cwd?: string, options?: CreateTerminalOptions) => void;
   selectTerminalTab: (deviceId: string, tabId: string) => void;
+  renameTerminalTab: (deviceId: string, tabId: string, title: string) => void;
+  reorderTerminalTab: (deviceId: string, fromIdx: number, toIdx: number) => void;
+  duplicateTerminalTab: (deviceId: string, tabId: string) => void;
+  closeOtherTerminalTabs: (deviceId: string, keepTabId: string) => void;
+  markTerminalTabActivity: (deviceId: string, tabId: string) => void;
   closeTerminalTab: (deviceId: string, tabId: string) => void;
   splitTerminalPane: (
     ownerDeviceId: string,
@@ -426,14 +468,21 @@ export interface TerminalSlice {
     quadrant: DropQuadrant,
     paneDeviceId: string,
     cwd?: string,
+    options?: CreateTerminalOptions,
   ) => void;
   closeTerminalPane: (ownerDeviceId: string, tabId: string, paneId: string) => void;
   focusTerminalPane: (ownerDeviceId: string, tabId: string, paneId: string) => void;
   toggleZoomTerminalPane: (ownerDeviceId: string, tabId: string, paneId: string) => void;
   setTerminalSplitRatio: (ownerDeviceId: string, tabId: string, splitId: string, ratio: number) => void;
   bindPaneSession: (ownerDeviceId: string, tabId: string, paneId: string, sessionId: string | null) => void;
+  markPaneOpened: (ownerDeviceId: string, tabId: string, paneId: string) => void;
+  consumePanePendingCommand: (ownerDeviceId: string, tabId: string, paneId: string) => void;
   toggleTerminalBroadcast: (ownerDeviceId: string) => void;
-  sendSnippetToTerminal: (ownerDeviceId: string, command: string) => void;
+  sendSnippetToTerminal: (
+    ownerDeviceId: string,
+    command: string,
+    options?: SendSnippetOptions,
+  ) => void;
   closeAllTerminals: (ownerDeviceId: string) => void;
 }
 
@@ -520,7 +569,9 @@ export interface UiSlice {
     input: import("../core/types").UpsertWebShortcutInput,
   ) => Promise<import("../core/types").WebShortcutRecord | null>;
   deleteWebShortcut: (id: string) => Promise<void>;
-  upsertSnippet: (label: string, command: string, description?: string, id?: string) => Promise<void>;
+  upsertSnippet: (
+    input: import("../core/types").UpsertSnippetInput,
+  ) => Promise<TerminalSnippet | null>;
   deleteSnippet: (id: string) => Promise<void>;
   upsertHighlightRule: (
     keyword: string,

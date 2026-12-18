@@ -391,6 +391,7 @@ pub fn import_from_legacy_path(
             default_dir: Some(default_dir),
             web_port: None,
             notes: Some("从旧版自动迁移".into()),
+            ..Default::default()
         }) else {
             continue;
         };
@@ -698,6 +699,7 @@ mod tests {
                 default_dir: Some("~/workspace/logs".into()),
                 web_port: None,
                 notes: Some("从旧版自动迁移".into()),
+                ..Default::default()
             })
             .unwrap();
         store
