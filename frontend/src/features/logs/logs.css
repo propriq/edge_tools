@@ -720,7 +720,8 @@ button.state-pill.is-clickable:hover { filter: brightness(0.95); }
   border-left: 2.5px solid transparent;
   contain: layout style;
 }
-.ll-item.has-json {
+.ll-item.has-json,
+.ll-item.has-xml {
   contain: style;
 }
 .ll-item.is-cur-match { background: color-mix(in srgb, var(--q) 35%, transparent); }
@@ -857,7 +858,7 @@ button.state-pill.is-clickable:hover { filter: brightness(0.95); }
   gap: 6px;
 }
 .ll-json-card {
-  max-width: 780px;
+  max-width: min(100%, 880px);
   border-radius: 8px;
   border: 1px solid var(--line-strong);
   background: var(--bg-panel);
@@ -868,15 +869,31 @@ button.state-pill.is-clickable:hover { filter: brightness(0.95); }
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 4px 10px;
   border-bottom: 1px solid var(--line);
   background: var(--bg-inset);
+}
+.ll-json-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 .ll-json-tag {
   font-family: var(--font-mono);
   font-size: 10.5px;
   font-weight: 600;
   color: var(--fg-2);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ll-xml-note {
+  margin-left: 4px;
+  font-weight: 400;
+  color: var(--fg-3);
 }
 .ll-json-copy {
   display: inline-flex;
@@ -891,10 +908,16 @@ button.state-pill.is-clickable:hover { filter: brightness(0.95); }
   font-family: var(--font-ui);
   font-size: 11px;
   cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
 }
 .ll-json-copy:hover {
   background: var(--bg-hover);
   color: var(--fg);
+}
+.ll-json-copy.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 .ll-json-pre {
   margin: 0;
@@ -908,12 +931,111 @@ button.state-pill.is-clickable:hover { filter: brightness(0.95); }
   color: var(--fg);
   user-select: text;
 }
+.ll-xml-pre {
+  max-height: 440px;
+}
 .jt-key { color: var(--info); font-weight: 550; }
 .jt-str { color: var(--ok); }
 .jt-num { color: var(--warn); }
 .jt-bool { color: var(--purple); font-weight: 600; }
 .jt-null { color: var(--fg-3); font-style: italic; }
 .jt-punct { color: var(--fg-3); }
+
+/* Lightweight XML syntax coloring (shared by inline raw log rows and expanded XML cards).
+   Keep inline rows weight-neutral so monospace column geometry never shifts. */
+.xt-tag { color: var(--info); }
+.ll-xml-pre .xt-tag { font-weight: 550; }
+.xt-attr { color: var(--purple); }
+.xt-val { color: var(--ok); }
+.xt-punct { color: var(--fg-3); }
+.xt-pi { color: var(--warn); opacity: 0.9; }
+.xt-comment { color: var(--fg-3); font-style: italic; }
+.xt-cdata { color: var(--fg-2); }
+
+/* Inline HTTP(S) link cue inside log rows */
+.ll-url {
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 44%, transparent);
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+}
+.ll-url:hover {
+  color: var(--accent);
+  text-decoration-color: var(--accent);
+}
+
+/* Smart folded long URL / path / string tokens inside structured JSON & XML cards */
+.sv-val-wrap {
+  display: inline;
+}
+.sv-val-btn {
+  display: inline;
+  margin: 0;
+  padding: 0 3px;
+  border: 0;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--fg) 4.5%, transparent);
+  font: inherit;
+  line-height: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+.sv-val-btn:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.sv-val-btn.is-url,
+.sv-url-text {
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--ok) 45%, transparent);
+  text-underline-offset: 2px;
+}
+.sv-val-wrap.is-expanded .sv-val-btn {
+  display: inline;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.sv-val-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 5px;
+  vertical-align: middle;
+  user-select: none;
+}
+.sv-op-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--line-strong) 80%, transparent);
+  background: var(--bg-surface);
+  color: var(--fg-3);
+  font-family: var(--font-ui);
+  font-size: 9.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out);
+}
+.sv-op-btn.is-icon {
+  width: 17px;
+  padding: 0;
+}
+.sv-op-btn:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+.sv-op-btn.is-open:hover {
+  color: var(--info);
+  border-color: color-mix(in srgb, var(--info) 45%, transparent);
+}
 
 mark.q { background: var(--q); color: inherit; border-radius: 3px; padding: 0 1px; }
 .ll-item.is-cur-match mark.q {

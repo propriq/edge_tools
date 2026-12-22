@@ -24,6 +24,11 @@ import { writeClipboardText } from "../../core/clipboard";
 import { compileHighlightRules } from "../../core/highlight";
 import { api, extractErrorMessage, isTauriRuntime } from "../../core/ipc";
 import {
+  extractFirstHttpUrl,
+  extractHttpUrlAtOffset,
+  normalizeSelectedHttpUrl,
+} from "../../core/logXml";
+import {
   findClosestTimestampRow,
   formatSyncDelta,
   resolveTimestampNearRow,
@@ -108,6 +113,7 @@ export const LogPane = memo(function LogPane({
   const [selectedMqttTopic, setSelectedMqttTopic] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<LogContextMenuState | null>(null);
   const [expandedJsonLines, setExpandedJsonLines] = useState<Set<number>>(new Set());
+  const [expandedXmlLines, setExpandedXmlLines] = useState<Set<number>>(new Set());
   const [syncedRowIdx, setSyncedRowIdx] = useState<number | null>(null);
   const [syncBadge, setSyncBadge] = useState<{ text: string; tone: "ok" | "muted" } | null>(null);
   const [remainingBelow, setRemainingBelow] = useState(0);
@@ -222,6 +228,7 @@ export const LogPane = memo(function LogPane({
     setSelRange(null);
     setSelectedMqttTopic(null);
     setExpandedJsonLines(new Set());
+    setExpandedXmlLines(new Set());
     setSyncedRowIdx(null);
     setSyncBadge(null);
     setRemainingBelow(0);
@@ -472,6 +479,15 @@ export const LogPane = memo(function LogPane({
     });
   }, []);
 
+  const toggleXmlExpand = useCallback((lineNo: number) => {
+    setExpandedXmlLines((prev) => {
+      const next = new Set(prev);
+      if (next.has(lineNo)) next.delete(lineNo);
+      else next.add(lineNo);
+      return next;
+    });
+  }, []);
+
   const handleCopyText = useCallback(
     async (text: string, label: string) => {
       try {
@@ -484,11 +500,24 @@ export const LogPane = memo(function LogPane({
     [toast],
   );
 
-  const handleCopyJson = useCallback(
-    (txt: string) => {
-      void handleCopyText(txt, "格式化 JSON");
+  const handleCopyStructured = useCallback(
+    (txt: string, label = "格式化内容") => {
+      void handleCopyText(txt, label);
     },
     [handleCopyText],
+  );
+
+  const handleOpenExternalUrl = useCallback(
+    (url: string) => {
+      if (isTauriRuntime()) {
+        void api.openExternalUrl(url).catch((err) => {
+          toast("打开链接失败", extractErrorMessage(err), "warn");
+        });
+      } else {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+    },
+    [toast],
   );
 
   const openMqttWithTopic = useCallback(
@@ -548,7 +577,8 @@ export const LogPane = memo(function LogPane({
 
       // Priority 1: explicit selected text; Priority 2: token directly under right-click pointer
       let mqttTopic = selectedText ? normalizeSelectedMqttTopic(selectedText) : null;
-      if (!mqttTopic) {
+      let httpUrl = selectedText ? normalizeSelectedHttpUrl(selectedText) : null;
+      if (!mqttTopic || !httpUrl) {
         const bodyEl = e.currentTarget.querySelector<HTMLElement>(".ll-body");
         if (bodyEl) {
           let caretNode: Node | null = null;
@@ -605,7 +635,8 @@ export const LogPane = memo(function LogPane({
               }
             }
             if (matched) {
-              mqttTopic = extractMqttTopicAtOffset(fullText, totalOffset);
+              if (!mqttTopic) mqttTopic = extractMqttTopicAtOffset(fullText, totalOffset);
+              if (!httpUrl) httpUrl = extractHttpUrlAtOffset(fullText, totalOffset);
             }
           }
         }
@@ -615,6 +646,9 @@ export const LogPane = memo(function LogPane({
       const lineText = src.filteredRows
         ? (src.filteredRows[index]?.text ?? "")
         : (src.rawLines[index] ?? "");
+      if (!httpUrl) {
+        httpUrl = extractFirstHttpUrl(lineText);
+      }
       const curSel = selRangeRef.current;
       const selectedLinesCount =
         curSel !== null ? Math.abs(curSel.endIdx - curSel.startIdx) + 1 : 0;
@@ -623,6 +657,7 @@ export const LogPane = memo(function LogPane({
         x: e.clientX,
         y: e.clientY,
         mqttTopic,
+        httpUrl,
         selectedText,
         selectedLinesCount,
         lineText,
@@ -1051,6 +1086,7 @@ export const LogPane = memo(function LogPane({
           selRange={selRange}
           syncedRowIdx={syncedRowIdx}
           expandedJsonLines={expandedJsonLines}
+          expandedXmlLines={expandedXmlLines}
           onPauseFollow={handlePauseFollow}
           onResumeFollow={handleResumeFollow}
           onRemainingBelowChange={setRemainingBelow}
@@ -1059,7 +1095,9 @@ export const LogPane = memo(function LogPane({
           onRowClick={handleRowClick}
           onRowContextMenu={handleRowContextMenu}
           onToggleJson={toggleJsonExpand}
-          onCopyJson={handleCopyJson}
+          onToggleXml={toggleXmlExpand}
+          onCopyStructured={handleCopyStructured}
+          onOpenExternalUrl={handleOpenExternalUrl}
         />
 
         {/* Slim search-hit minimap (uniformly bucketed across the full file, auto-hidden when empty) */}
@@ -1180,6 +1218,7 @@ export const LogPane = memo(function LogPane({
                   menu={ctxMenu}
                   onClose={handleCloseCtxMenu}
                   onAddMqttTopic={openMqttWithTopic}
+                  onOpenExternalUrl={handleOpenExternalUrl}
                   onCopyText={(text, label) => void handleCopyText(text, label)}
                   onCopySelectedLines={() => {
                     if (!showSelBar) return;

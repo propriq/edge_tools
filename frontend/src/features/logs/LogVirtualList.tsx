@@ -10,14 +10,19 @@ import {
   useState,
 } from "react";
 import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual";
-import { ArrowUp, Braces, Copy } from "lucide-react";
+import { ArrowUp, Braces, Code2 } from "lucide-react";
 import { type CompiledHighlightRule, findHighlightSpans } from "../../core/highlight";
+import { extractJsonFragments, hasJsonFragments } from "../../core/logJson";
 import {
-  type ExtractedJson,
-  extractJsonFragments,
-  hasJsonFragments,
-  tokenizePrettyJson,
-} from "../../core/logJson";
+  type ExtractedXmlBlock,
+  type LogLineAccessor,
+  detectXmlBadgeAtRow,
+  extractXmlBlockAtRow,
+  findHttpUrlSpans,
+  hasInlineXmlSyntax,
+  tokenizeXmlInlineSpans,
+} from "../../core/logXml";
+import { PrettyJsonBlock, PrettyXmlBlock } from "./LogStructuredPreview";
 import {
   estimateLogRowHeight,
   estimateLogRowWidthPx,
@@ -57,7 +62,10 @@ function renderDecoratedLine(
   const body = tsMatch ? raw.slice(tsPart.length) : raw;
 
   const merged = findHighlightSpans(body, query, compiledRules);
-  if (merged.length === 0) {
+  const xmlSpans = hasInlineXmlSyntax(body) ? tokenizeXmlInlineSpans(body) : null;
+  const urlSpans = findHttpUrlSpans(body);
+
+  if (merged.length === 0 && (!xmlSpans || xmlSpans.length === 0) && urlSpans.length === 0) {
     return (
       <span className="ll-body">
         {tsPart && <span className="ll-ts">{tsPart}</span>}
@@ -66,18 +74,114 @@ function renderDecoratedLine(
     );
   }
 
-  const nodes: Array<string | JSX.Element> = [];
-  let pos = 0;
-  merged.forEach((sp, i) => {
-    if (sp.start > pos) nodes.push(body.slice(pos, sp.start));
-    nodes.push(
-      <mark key={i} className={sp.cls}>
-        {body.slice(sp.start, sp.end)}
-      </mark>,
+  // Fast path: highlight spans only (no XML syntax or URLs on this line)
+  if ((!xmlSpans || xmlSpans.length === 0) && urlSpans.length === 0) {
+    const nodes: Array<string | JSX.Element> = [];
+    let pos = 0;
+    merged.forEach((sp, i) => {
+      if (sp.start > pos) nodes.push(body.slice(pos, sp.start));
+      nodes.push(
+        <mark key={i} className={sp.cls}>
+          {body.slice(sp.start, sp.end)}
+        </mark>,
+      );
+      pos = sp.end;
+    });
+    if (pos < body.length) nodes.push(body.slice(pos));
+
+    return (
+      <span className="ll-body">
+        {tsPart && <span className="ll-ts">{tsPart}</span>}
+        <span className="ll-msg">{nodes}</span>
+      </span>
     );
-    pos = sp.end;
-  });
-  if (pos < body.length) nodes.push(body.slice(pos));
+  }
+
+  // Layered composition: merge highlight marks, XML syntax tokens, and HTTP(S) URLs cleanly
+  const cuts = new Set<number>([0, body.length]);
+  for (const sp of merged) {
+    cuts.add(sp.start);
+    cuts.add(sp.end);
+  }
+  if (xmlSpans) {
+    for (const sp of xmlSpans) {
+      cuts.add(sp.start);
+      cuts.add(sp.end);
+    }
+  }
+  for (const sp of urlSpans) {
+    cuts.add(sp.start);
+    cuts.add(sp.end);
+  }
+  const points = Array.from(cuts).sort((a, b) => a - b);
+
+  const nodes: Array<string | JSX.Element> = [];
+  let hlIdx = 0;
+  let xmlIdx = 0;
+  let urlIdx = 0;
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const segStart = points[i];
+    const segEnd = points[i + 1];
+    if (segEnd <= segStart) continue;
+
+    while (hlIdx < merged.length && merged[hlIdx].end <= segStart) hlIdx += 1;
+    const hl =
+      hlIdx < merged.length && merged[hlIdx].start <= segStart && merged[hlIdx].end >= segEnd
+        ? merged[hlIdx]
+        : null;
+
+    let xml: { kind: string } | null = null;
+    if (xmlSpans) {
+      while (xmlIdx < xmlSpans.length && xmlSpans[xmlIdx].end <= segStart) xmlIdx += 1;
+      if (
+        xmlIdx < xmlSpans.length &&
+        xmlSpans[xmlIdx].start <= segStart &&
+        xmlSpans[xmlIdx].end >= segEnd
+      ) {
+        xml = xmlSpans[xmlIdx];
+      }
+    }
+
+    while (urlIdx < urlSpans.length && urlSpans[urlIdx].end <= segStart) urlIdx += 1;
+    const url =
+      urlIdx < urlSpans.length && urlSpans[urlIdx].start <= segStart && urlSpans[urlIdx].end >= segEnd
+        ? urlSpans[urlIdx]
+        : null;
+
+    const chunk = body.slice(segStart, segEnd);
+    if (hl) {
+      nodes.push(
+        <mark
+          key={i}
+          className={url ? `${hl.cls} ll-url` : hl.cls}
+          data-url={url?.url}
+          title={url ? `${url.url}\n按住 ⌘/Ctrl 点击打开，或右键复制/打开` : undefined}
+        >
+          {chunk}
+        </mark>,
+      );
+    } else if (url) {
+      nodes.push(
+        <span
+          key={i}
+          className={xml ? `xt-${xml.kind} ll-url` : "ll-url"}
+          data-url={url.url}
+          title={`${url.url}\n按住 ⌘/Ctrl 点击打开，或右键复制/打开`}
+        >
+          {chunk}
+        </span>,
+      );
+    } else if (xml) {
+      nodes.push(
+        <span key={i} className={`xt-${xml.kind}`}>
+          {chunk}
+        </span>,
+      );
+    } else {
+      nodes.push(chunk);
+    }
+  }
 
   return (
     <span className="ll-body">
@@ -86,45 +190,6 @@ function renderDecoratedLine(
     </span>
   );
 }
-
-const PrettyJsonBlock = memo(function PrettyJsonBlock({
-  fragments,
-  onCopy,
-}: {
-  fragments: ExtractedJson[];
-  onCopy: (text: string) => void;
-}) {
-  const tokenized = useMemo(
-    () => fragments.map((frag) => ({ frag, tokens: tokenizePrettyJson(frag.formatted) })),
-    [fragments],
-  );
-
-  return (
-    <div className="ll-json-wrap" onClick={(e) => e.stopPropagation()}>
-      {tokenized.map(({ frag, tokens }, idx) => (
-        <div key={idx} className="ll-json-card">
-          <div className="ll-json-head">
-            <span className="ll-json-tag">{frag.summary}</span>
-            <button
-              type="button"
-              className="ll-json-copy"
-              onClick={() => onCopy(frag.formatted)}
-            >
-              <Copy className="ic xs" /> 复制格式化 JSON
-            </button>
-          </div>
-          <pre className="ll-json-pre">
-            {tokens.map((tk, ti) => (
-              <span key={ti} className={`jt-${tk.kind}`}>
-                {tk.text}
-              </span>
-            ))}
-          </pre>
-        </div>
-      ))}
-    </div>
-  );
-});
 
 interface LogRowProps {
   index: number;
@@ -137,13 +202,24 @@ interface LogRowProps {
   isSelected: boolean;
   isSynced: boolean;
   isJsonOpen: boolean;
+  xmlBadge: string | null;
+  isXmlOpen: boolean;
+  xmlRaw: string | null;
+  xmlSummary: string | null;
+  xmlRootTag: string | null;
+  xmlLineCount: number;
+  xmlMultiLine: boolean;
+  xmlClosed: boolean;
+  xmlTruncated: boolean;
   needsMeasure: boolean;
   measureElement: (node: HTMLDivElement | null) => void;
   onRowMouseDown: (index: number, e: React.MouseEvent<HTMLDivElement>) => void;
   onRowClick: (index: number, e: React.MouseEvent<HTMLDivElement>) => void;
   onRowContextMenu: (index: number, e: React.MouseEvent<HTMLDivElement>) => void;
   onToggleJson: (lineNo: number) => void;
-  onCopyJson: (text: string) => void;
+  onToggleXml: (lineNo: number) => void;
+  onCopyStructured: (text: string, label?: string) => void;
+  onOpenExternalUrl: (url: string) => void;
 }
 
 const LogRow = memo(function LogRow({
@@ -157,13 +233,24 @@ const LogRow = memo(function LogRow({
   isSelected,
   isSynced,
   isJsonOpen,
+  xmlBadge,
+  isXmlOpen,
+  xmlRaw,
+  xmlSummary,
+  xmlRootTag,
+  xmlLineCount,
+  xmlMultiLine,
+  xmlClosed,
+  xmlTruncated,
   needsMeasure,
   measureElement,
   onRowMouseDown,
   onRowClick,
   onRowContextMenu,
   onToggleJson,
-  onCopyJson,
+  onToggleXml,
+  onCopyStructured,
+  onOpenExternalUrl,
 }: LogRowProps) {
   const decorated = useMemo(
     () => renderDecoratedLine(text, query, compiledRules),
@@ -174,19 +261,47 @@ const LogRow = memo(function LogRow({
     () => (isJsonOpen && hasJson ? extractJsonFragments(text) : null),
     [isJsonOpen, hasJson, text],
   );
+  const xmlBlock = useMemo<ExtractedXmlBlock | null>(() => {
+    if (!isXmlOpen || !xmlRaw || !xmlSummary) return null;
+    return {
+      raw: xmlRaw,
+      summary: xmlSummary,
+      rootTag: xmlRootTag,
+      lineCount: xmlLineCount,
+      multiLine: xmlMultiLine,
+      closed: xmlClosed,
+      truncated: xmlTruncated,
+    };
+  }, [isXmlOpen, xmlRaw, xmlSummary, xmlRootTag, xmlLineCount, xmlMultiLine, xmlClosed, xmlTruncated]);
+
+  const hasXml = xmlBadge !== null;
+  const hasStructured = hasJson || hasXml;
+  const anyOpen = isJsonOpen || isXmlOpen;
 
   return (
     <div
       data-index={index}
       ref={needsMeasure ? measureElement : undefined}
-      className={`ll-item ${hasJson ? "has-json" : ""} ${isCurMatch ? "is-cur-match" : ""} ${
-        isSelected ? "is-sel" : ""
-      } ${isSynced ? "is-sync is-flash" : ""}`}
+      className={`ll-item ${hasJson ? "has-json" : ""} ${hasXml ? "has-xml" : ""} ${
+        isCurMatch ? "is-cur-match" : ""
+      } ${isSelected ? "is-sel" : ""} ${isSynced ? "is-sync is-flash" : ""}`}
     >
       <div
         className={`ll ${showLineNumbers ? "" : "no-gutter"}`}
         onMouseDown={(e) => onRowMouseDown(index, e)}
-        onClick={(e) => onRowClick(index, e)}
+        onClick={(e) => {
+          if (e.metaKey || e.ctrlKey) {
+            const urlEl = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-url]");
+            const url = urlEl?.dataset.url;
+            if (url) {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenExternalUrl(url);
+              return;
+            }
+          }
+          onRowClick(index, e);
+        }}
         onContextMenu={(e) => onRowContextMenu(index, e)}
       >
         {showLineNumbers && (
@@ -196,27 +311,51 @@ const LogRow = memo(function LogRow({
         )}
         {decorated}
 
-        {hasJson && (
+        {hasStructured && (
           <span
-            className={`ll-inline-ops ${isJsonOpen ? "is-open" : ""}`}
+            className={`ll-inline-ops ${anyOpen ? "is-open" : ""}`}
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
           >
-            <button
-              type="button"
-              className={`ll-json-btn ${isJsonOpen ? "is-on" : ""}`}
-              title={isJsonOpen ? "收起格式化 JSON" : "展开格式化 JSON 预览"}
-              onClick={() => onToggleJson(lineNo)}
-            >
-              <Braces className="ic xs" />
-              <span>{isJsonOpen ? "收起" : "JSON"}</span>
-            </button>
+            {hasJson && (
+              <button
+                type="button"
+                className={`ll-json-btn ${isJsonOpen ? "is-on" : ""}`}
+                title={isJsonOpen ? "收起格式化 JSON" : "展开格式化 JSON 预览"}
+                onClick={() => onToggleJson(lineNo)}
+              >
+                <Braces className="ic xs" />
+                <span>{isJsonOpen ? "收起" : "JSON"}</span>
+              </button>
+            )}
+            {hasXml && (
+              <button
+                type="button"
+                className={`ll-json-btn ll-xml-btn ${isXmlOpen ? "is-on" : ""}`}
+                title={isXmlOpen ? "收起格式化 XML" : "展开格式化 XML 预览"}
+                onClick={() => onToggleXml(lineNo)}
+              >
+                <Code2 className="ic xs" />
+                <span>{isXmlOpen ? "收起" : xmlBadge}</span>
+              </button>
+            )}
           </span>
         )}
       </div>
 
       {isJsonOpen && jsonFrags && jsonFrags.length > 0 && (
-        <PrettyJsonBlock fragments={jsonFrags} onCopy={onCopyJson} />
+        <PrettyJsonBlock
+          fragments={jsonFrags}
+          onCopy={onCopyStructured}
+          onOpenUrl={onOpenExternalUrl}
+        />
+      )}
+      {xmlBlock && (
+        <PrettyXmlBlock
+          block={xmlBlock}
+          onCopy={onCopyStructured}
+          onOpenUrl={onOpenExternalUrl}
+        />
       )}
     </div>
   );
@@ -258,6 +397,7 @@ export interface LogVirtualListProps {
   selRange: { startIdx: number; endIdx: number } | null;
   syncedRowIdx: number | null;
   expandedJsonLines: Set<number>;
+  expandedXmlLines: Set<number>;
   onPauseFollow: () => void;
   onResumeFollow: () => void;
   onRemainingBelowChange: (remaining: number) => void;
@@ -266,7 +406,9 @@ export interface LogVirtualListProps {
   onRowClick: (index: number, e: React.MouseEvent<HTMLDivElement>) => void;
   onRowContextMenu: (index: number, e: React.MouseEvent<HTMLDivElement>) => void;
   onToggleJson: (lineNo: number) => void;
-  onCopyJson: (text: string) => void;
+  onToggleXml: (lineNo: number) => void;
+  onCopyStructured: (text: string, label?: string) => void;
+  onOpenExternalUrl: (url: string) => void;
 }
 
 /**
@@ -305,6 +447,7 @@ export const LogVirtualList = memo(
       selRange,
       syncedRowIdx,
       expandedJsonLines,
+      expandedXmlLines,
       onPauseFollow,
       onResumeFollow,
       onRemainingBelowChange,
@@ -313,7 +456,9 @@ export const LogVirtualList = memo(
       onRowClick,
       onRowContextMenu,
       onToggleJson,
-      onCopyJson,
+      onToggleXml,
+      onCopyStructured,
+      onOpenExternalUrl,
     },
     ref,
   ) {
@@ -800,6 +945,15 @@ export const LogVirtualList = memo(
       minContentWidthRef.current = peak;
     }
 
+    const lineAccessor = useMemo<LogLineAccessor>(
+      () => ({
+        length: displayedCount,
+        getLine: (idx: number) =>
+          filteredRows ? (filteredRows[idx]?.text ?? "") : (rawLines[idx] ?? ""),
+      }),
+      [displayedCount, filteredRows, rawLines],
+    );
+
     const offsetY = vItems[0]?.start ?? LOG_PADDING_TOP;
     const isTailRendered =
       vItems.length > 0 && vItems[vItems.length - 1].index === displayedCount - 1;
@@ -922,6 +1076,12 @@ export const LogVirtualList = memo(
                     ? filteredRows[vRow.index].text
                     : rawLines[vRow.index];
                   const isJsonOpen = expandedJsonLines.has(rowLineNo);
+                  const xmlBadgeInfo = detectXmlBadgeAtRow(lineAccessor, vRow.index);
+                  const xmlBadge = xmlBadgeInfo?.label ?? null;
+                  const isXmlOpen = xmlBadge !== null && expandedXmlLines.has(rowLineNo);
+                  const xmlBlock = isXmlOpen
+                    ? extractXmlBlockAtRow(lineAccessor, vRow.index)
+                    : null;
                   return (
                     <LogRow
                       key={vRow.key}
@@ -937,13 +1097,24 @@ export const LogVirtualList = memo(
                       }
                       isSynced={syncedRowIdx === vRow.index}
                       isJsonOpen={isJsonOpen}
-                      needsMeasure={wrap || isJsonOpen}
+                      xmlBadge={xmlBadge}
+                      isXmlOpen={isXmlOpen}
+                      xmlRaw={xmlBlock?.raw ?? null}
+                      xmlSummary={xmlBlock?.summary ?? null}
+                      xmlRootTag={xmlBlock?.rootTag ?? null}
+                      xmlLineCount={xmlBlock?.lineCount ?? 0}
+                      xmlMultiLine={xmlBlock?.multiLine ?? false}
+                      xmlClosed={xmlBlock?.closed ?? true}
+                      xmlTruncated={xmlBlock?.truncated ?? false}
+                      needsMeasure={wrap || isJsonOpen || isXmlOpen}
                       measureElement={rowVirtualizer.measureElement}
                       onRowMouseDown={onRowMouseDown}
                       onRowClick={onRowClick}
                       onRowContextMenu={onRowContextMenu}
                       onToggleJson={onToggleJson}
-                      onCopyJson={onCopyJson}
+                      onToggleXml={onToggleXml}
+                      onCopyStructured={onCopyStructured}
+                      onOpenExternalUrl={onOpenExternalUrl}
                     />
                   );
                 })}
