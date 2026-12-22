@@ -485,8 +485,11 @@ export const api = {
     call<import("./types").BoardPresetRecord[]>("board_presets_reorder", { ids }),
   resetDefaultBoardPresets: () =>
     call<import("./types").BoardPresetRecord[]>("board_presets_reset_defaults"),
-  exportTeamBundle: (sections?: BundleSections) =>
-    call<TeamInventoryBundle>("team_bundle_export", { sections }),
+  exportTeamBundle: (sections?: BundleSections, passphrase?: string) =>
+    call<TeamInventoryBundle>("team_bundle_export", {
+      sections,
+      passphrase: passphrase?.trim() ? passphrase : undefined,
+    }),
   importTeamBundle: (bundle: TeamInventoryBundle, options?: BundleImportOptions) =>
     call<BundleImportReport>("team_bundle_import", { bundle, options }),
   importLegacyDbFile: (dbPath: string) =>

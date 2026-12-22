@@ -1,24 +1,88 @@
 use crate::error::AppResult;
-use crate::storage::db::Storage;
+use crate::storage::db::{
+    board_preset_secret_key, device_secret_key, mqtt_broker_secret_key, route_secret_key, Storage,
+};
 use crate::storage::models::{
-    BundleImportMode, BundleImportOptions, BundleImportReport, BundleSections, TeamInventoryBundle,
+    BundleImportMode, BundleImportOptions, BundleImportReport, BundleSecretCounts, BundleSections,
+    TeamInventoryBundle,
+};
+use crate::storage::secrets::{
+    decrypt_bundle_envelope, encrypt_bundle_envelope, MIN_BUNDLE_PASSPHRASE_CHARS,
 };
 use rusqlite::params;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleDeviceSecret {
+    device_id: String,
+    kind: String,
+    value: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleRouteSecret {
+    route_id: String,
+    device_id: String,
+    kind: String,
+    value: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleNamedSecret {
+    id: String,
+    value: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleSecretsPayload {
+    #[serde(default)]
+    device_secrets: Vec<BundleDeviceSecret>,
+    #[serde(default)]
+    route_secrets: Vec<BundleRouteSecret>,
+    #[serde(default)]
+    mqtt_broker_passwords: Vec<BundleNamedSecret>,
+    #[serde(default)]
+    board_preset_passwords: Vec<BundleNamedSecret>,
+}
 
 impl Storage {
     // ------------------------------------------------------------------
-    // Team Inventory Export / Import (never exports passwords or secrets!)
+    // Team Inventory Export / Import
+    // - Default: strips all passwords & secrets (safe for team sharing)
+    // - Optional: passphrase-encrypted envelope (zero plaintext in JSON)
     // ------------------------------------------------------------------
 
     pub fn export_team_bundle(&self) -> AppResult<TeamInventoryBundle> {
-        self.export_team_bundle_filtered(BundleSections::default())
+        self.export_team_bundle_with_passphrase(BundleSections::default(), None)
     }
 
     pub fn export_team_bundle_filtered(
         &self,
         sections: BundleSections,
     ) -> AppResult<TeamInventoryBundle> {
+        self.export_team_bundle_with_passphrase(sections, None)
+    }
+
+    pub fn export_team_bundle_with_passphrase(
+        &self,
+        sections: BundleSections,
+        passphrase: Option<&str>,
+    ) -> AppResult<TeamInventoryBundle> {
+        let trimmed_pass = passphrase.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(p) = trimmed_pass {
+            if p.chars().count() < MIN_BUNDLE_PASSPHRASE_CHARS {
+                return Err(crate::error::AppError::InvalidInput(format!(
+                    "备份口令至少需要 {} 个字符",
+                    MIN_BUNDLE_PASSPHRASE_CHARS
+                )));
+            }
+        }
+
         let mut included = Vec::new();
         if sections.devices {
             included.push("devices".to_string());
@@ -41,62 +105,157 @@ impl Storage {
         if sections.board_presets {
             included.push("boardPresets".to_string());
         }
+
+        let groups = if sections.devices {
+            self.list_groups()?
+        } else {
+            Vec::new()
+        };
+        let devices = if sections.devices {
+            self.list_devices()?
+        } else {
+            Vec::new()
+        };
+        let bookmarks = if sections.bookmarks {
+            self.list_bookmarks()?
+        } else {
+            Vec::new()
+        };
+        let snippets = if sections.snippets {
+            self.list_snippets()?
+        } else {
+            Vec::new()
+        };
+        let highlight_rules = if sections.highlight_rules {
+            self.list_highlight_rules()?
+        } else {
+            Vec::new()
+        };
+        let mqtt_brokers = if sections.mqtt {
+            self.list_mqtt_brokers()?
+        } else {
+            Vec::new()
+        };
+        let mqtt_subscriptions = if sections.mqtt {
+            self.list_all_mqtt_subscriptions()?
+        } else {
+            Vec::new()
+        };
+        let web_shortcuts = if sections.web_shortcuts {
+            self.list_web_shortcuts()?
+        } else {
+            Vec::new()
+        };
+        let raw_board_presets = if sections.board_presets {
+            self.list_board_presets()?
+        } else {
+            Vec::new()
+        };
+
+        let encrypted_secrets = if let Some(pass) = trimmed_pass {
+            let conn = self.lock_conn()?;
+            let mut payload = BundleSecretsPayload::default();
+            let mut device_ids_with_secret = HashSet::new();
+            let mut route_ids_with_secret = HashSet::new();
+
+            if sections.devices {
+                for dev in &devices {
+                    for kind in ["password", "passphrase"] {
+                        let key = device_secret_key(&dev.id, kind);
+                        if let Some(val) = self.get_secret_locked(&conn, &key)? {
+                            if !val.is_empty() {
+                                device_ids_with_secret.insert(dev.id.clone());
+                                payload.device_secrets.push(BundleDeviceSecret {
+                                    device_id: dev.id.clone(),
+                                    kind: kind.to_string(),
+                                    value: val,
+                                });
+                            }
+                        }
+                    }
+                    for route in &dev.routes {
+                        for kind in ["password", "passphrase"] {
+                            let key = route_secret_key(&route.id, kind);
+                            if let Some(val) = self.get_secret_locked(&conn, &key)? {
+                                if !val.is_empty() {
+                                    route_ids_with_secret.insert(route.id.clone());
+                                    payload.route_secrets.push(BundleRouteSecret {
+                                        route_id: route.id.clone(),
+                                        device_id: dev.id.clone(),
+                                        kind: kind.to_string(),
+                                        value: val,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if sections.mqtt {
+                for broker in &mqtt_brokers {
+                    let key = mqtt_broker_secret_key(&broker.id);
+                    if let Some(val) = self.get_secret_locked(&conn, &key)? {
+                        if !val.is_empty() {
+                            payload.mqtt_broker_passwords.push(BundleNamedSecret {
+                                id: broker.id.clone(),
+                                value: val,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if sections.board_presets {
+                for preset in &raw_board_presets {
+                    if !preset.password.is_empty() {
+                        payload.board_preset_passwords.push(BundleNamedSecret {
+                            id: preset.id.clone(),
+                            value: preset.password.clone(),
+                        });
+                    }
+                }
+            }
+            drop(conn);
+
+            let counts = BundleSecretCounts {
+                devices: device_ids_with_secret.len(),
+                routes: route_ids_with_secret.len(),
+                mqtt_brokers: payload.mqtt_broker_passwords.len(),
+                board_presets: payload.board_preset_passwords.len(),
+            };
+            if counts.total() > 0 {
+                Some(encrypt_bundle_envelope(&payload, counts, pass)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let board_presets = raw_board_presets
+            .into_iter()
+            .map(|mut p| {
+                // Never export plaintext secrets in team bundle JSON!
+                p.password.clear();
+                p
+            })
+            .collect();
+
         Ok(TeamInventoryBundle {
             version: 2,
             exported_at: chrono::Utc::now().to_rfc3339(),
             included_sections: Some(included),
-            groups: if sections.devices {
-                self.list_groups()?
-            } else {
-                Vec::new()
-            },
-            devices: if sections.devices {
-                self.list_devices()?
-            } else {
-                Vec::new()
-            },
-            bookmarks: if sections.bookmarks {
-                self.list_bookmarks()?
-            } else {
-                Vec::new()
-            },
-            snippets: if sections.snippets {
-                self.list_snippets()?
-            } else {
-                Vec::new()
-            },
-            highlight_rules: if sections.highlight_rules {
-                self.list_highlight_rules()?
-            } else {
-                Vec::new()
-            },
-            mqtt_brokers: if sections.mqtt {
-                self.list_mqtt_brokers()?
-            } else {
-                Vec::new()
-            },
-            mqtt_subscriptions: if sections.mqtt {
-                self.list_all_mqtt_subscriptions()?
-            } else {
-                Vec::new()
-            },
-            web_shortcuts: if sections.web_shortcuts {
-                self.list_web_shortcuts()?
-            } else {
-                Vec::new()
-            },
-            board_presets: if sections.board_presets {
-                self.list_board_presets()?
-                    .into_iter()
-                    .map(|mut p| {
-                        // Never export secrets in team bundle JSON!
-                        p.password.clear();
-                        p
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            },
+            groups,
+            devices,
+            bookmarks,
+            snippets,
+            highlight_rules,
+            mqtt_brokers,
+            mqtt_subscriptions,
+            web_shortcuts,
+            board_presets,
+            encrypted_secrets,
         })
     }
 
@@ -110,12 +269,34 @@ impl Storage {
         bundle: TeamInventoryBundle,
         options: BundleImportOptions,
     ) -> AppResult<BundleImportReport> {
+        // Decrypt secrets envelope BEFORE touching SQLite so wrong passphrases fail cleanly
+        let mut secrets_skipped = false;
+        let decrypted_secrets: Option<BundleSecretsPayload> =
+            if let Some(ref envelope) = bundle.encrypted_secrets {
+                if let Some(pass) = options
+                    .passphrase
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(decrypt_bundle_envelope(envelope, pass)?)
+                } else {
+                    secrets_skipped = true;
+                    None
+                }
+            } else {
+                None
+            };
+
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
         let now = chrono::Utc::now().to_rfc3339();
         let overwrite = options.mode == BundleImportMode::Overwrite;
         let sections = options.sections;
-        let mut report = BundleImportReport::default();
+        let mut report = BundleImportReport {
+            secrets_skipped,
+            ..Default::default()
+        };
 
         // Always load existing device IDs/names so MQTT subscriptions can remap cleanly
         // even when importing MQTT without importing devices.
@@ -829,6 +1010,96 @@ impl Storage {
             }
         }
 
+        // Restore decrypted credentials for selected sections (if passphrase was supplied)
+        if let Some(ref secrets) = decrypted_secrets {
+            let mut existing_secret_keys = self.list_secret_keys_locked(&tx)?;
+
+            if sections.devices {
+                for ds in &secrets.device_secrets {
+                    if ds.value.is_empty() || (ds.kind != "password" && ds.kind != "passphrase") {
+                        continue;
+                    }
+                    let resolved_id = device_id_remap
+                        .get(&ds.device_id)
+                        .map(String::as_str)
+                        .unwrap_or(ds.device_id.as_str());
+                    if !valid_device_ids.contains(resolved_id) {
+                        continue;
+                    }
+                    let key = device_secret_key(resolved_id, &ds.kind);
+                    if overwrite || !existing_secret_keys.contains(&key) {
+                        self.set_secret_locked(&tx, &key, &ds.kind, &ds.value)?;
+                        existing_secret_keys.insert(key);
+                        report.secrets_imported += 1;
+                    }
+                }
+
+                for rs in &secrets.route_secrets {
+                    if rs.value.is_empty() || (rs.kind != "password" && rs.kind != "passphrase") {
+                        continue;
+                    }
+                    let route_exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM device_routes WHERE id = ?1)",
+                        [&rs.route_id],
+                        |r| r.get(0),
+                    )?;
+                    if !route_exists {
+                        continue;
+                    }
+                    let key = route_secret_key(&rs.route_id, &rs.kind);
+                    if overwrite || !existing_secret_keys.contains(&key) {
+                        self.set_secret_locked(&tx, &key, &rs.kind, &rs.value)?;
+                        existing_secret_keys.insert(key);
+                        report.secrets_imported += 1;
+                    }
+                }
+            }
+
+            if sections.mqtt {
+                for bs in &secrets.mqtt_broker_passwords {
+                    if bs.value.is_empty() {
+                        continue;
+                    }
+                    let broker_exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM mqtt_brokers WHERE id = ?1)",
+                        [&bs.id],
+                        |r| r.get(0),
+                    )?;
+                    if !broker_exists {
+                        continue;
+                    }
+                    let key = mqtt_broker_secret_key(&bs.id);
+                    if overwrite || !existing_secret_keys.contains(&key) {
+                        self.set_secret_locked(&tx, &key, "password", &bs.value)?;
+                        existing_secret_keys.insert(key);
+                        report.secrets_imported += 1;
+                    }
+                }
+            }
+
+            if sections.board_presets {
+                for ps in &secrets.board_preset_passwords {
+                    if ps.value.is_empty() {
+                        continue;
+                    }
+                    let preset_exists: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM board_presets WHERE id = ?1)",
+                        [&ps.id],
+                        |r| r.get(0),
+                    )?;
+                    if !preset_exists {
+                        continue;
+                    }
+                    let key = board_preset_secret_key(&ps.id);
+                    if overwrite || !existing_secret_keys.contains(&key) {
+                        self.set_secret_locked(&tx, &key, "password", &ps.value)?;
+                        existing_secret_keys.insert(key);
+                        report.secrets_imported += 1;
+                    }
+                }
+            }
+        }
+
         tx.commit()?;
         Ok(report)
     }
@@ -1155,6 +1426,7 @@ mod tests {
                         board_presets: false,
                     },
                     mode: BundleImportMode::Overwrite,
+                    passphrase: None,
                 },
             )
             .unwrap();
@@ -1308,6 +1580,7 @@ mod tests {
                 BundleImportOptions {
                     sections: BundleSections::default(),
                     mode: BundleImportMode::Merge,
+                    passphrase: None,
                 },
             )
             .unwrap();
@@ -1353,6 +1626,7 @@ mod tests {
                 BundleImportOptions {
                     sections: BundleSections::default(),
                     mode: BundleImportMode::Merge,
+                    passphrase: None,
                 },
             )
             .unwrap();
@@ -1416,6 +1690,7 @@ mod tests {
             BundleImportOptions {
                 sections: BundleSections::default(),
                 mode: BundleImportMode::Overwrite,
+                passphrase: None,
             },
         )
         .unwrap();
@@ -1455,6 +1730,7 @@ mod tests {
                 BundleImportOptions {
                     sections: BundleSections::default(),
                     mode: BundleImportMode::Overwrite,
+                    passphrase: None,
                 },
             )
             .unwrap();
@@ -1473,5 +1749,164 @@ mod tests {
         let after_reset = dst.reset_default_board_presets().unwrap();
         let unitree = after_reset.iter().find(|p| p.id == "bp-def-unitree").unwrap();
         assert!(unitree.password.is_empty());
+    }
+
+    #[test]
+    fn team_bundle_encrypted_secrets_roundtrip_remap_merge_and_overwrite() {
+        let src_dir = tempdir().unwrap();
+        let src = Storage::open(src_dir.path()).unwrap();
+
+        let dev = src
+            .create_device(CreateDeviceInput {
+                name: "quad-robot-01".into(),
+                host: "10.0.0.10".into(),
+                port: Some(22),
+                username: Some("robot".into()),
+                auth_type: Some("password".into()),
+                password: Some("ssh-secret-alpha".into()),
+                passphrase: Some("key-pass-beta".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let broker = src
+            .upsert_mqtt_broker(UpsertMqttBrokerInput {
+                id: Some("brk-enc-1".into()),
+                name: "Prod MQTT".into(),
+                host: "10.0.0.50".into(),
+                port: Some(1883),
+                username: Some("mqtt_user".into()),
+                password: Some("mqtt-secret-gamma".into()),
+                is_default: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+
+        src.upsert_board_preset(crate::storage::models::UpsertBoardPresetInput {
+            id: Some("bp-enc-orin".into()),
+            role: "Orin".into(),
+            host: "192.168.123.161".into(),
+            port: Some(22),
+            username: "unitree".into(),
+            password: Some("board-secret-delta".into()),
+            log_root: None,
+            default_dir: None,
+            note: None,
+            sort_order: Some(5),
+        })
+        .unwrap();
+
+        // Export with passphrase: zero plaintext secrets in JSON, envelope attached
+        let bundle = src
+            .export_team_bundle_with_passphrase(BundleSections::default(), Some("my-sync-pass"))
+            .unwrap();
+        let json = serde_json::to_string(&bundle).unwrap();
+        for secret in [
+            "ssh-secret-alpha",
+            "key-pass-beta",
+            "mqtt-secret-gamma",
+            "board-secret-delta",
+        ] {
+            assert!(!json.contains(secret), "plaintext secret leaked: {secret}");
+        }
+        let env = bundle.encrypted_secrets.as_ref().unwrap();
+        assert_eq!(env.counts.devices, 1);
+        assert_eq!(env.counts.mqtt_brokers, 1);
+        assert_eq!(env.counts.board_presets, 1);
+
+        let dst_dir = tempdir().unwrap();
+        let dst = Storage::open(dst_dir.path()).unwrap();
+
+        // 1) Wrong passphrase fails BEFORE writing any data to destination DB
+        let err = dst.import_team_bundle_with_options(
+            bundle.clone(),
+            BundleImportOptions {
+                sections: BundleSections::default(),
+                mode: BundleImportMode::Merge,
+                passphrase: Some("wrong-pass".into()),
+            },
+        );
+        assert!(err.is_err());
+        assert!(dst.list_devices().unwrap().is_empty());
+
+        // 2) Skipping passphrase imports inventory cleanly and sets secrets_skipped = true
+        let skip_report = dst
+            .import_team_bundle_with_options(
+                bundle.clone(),
+                BundleImportOptions {
+                    sections: BundleSections::default(),
+                    mode: BundleImportMode::Merge,
+                    passphrase: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(skip_report.devices_added, 1);
+        assert_eq!(skip_report.secrets_imported, 0);
+        assert!(skip_report.secrets_skipped);
+        assert!(dst.get_device_secret(&dev.id, "password").unwrap().is_none());
+
+        // 3) Re-importing in Merge mode WITH correct passphrase fills all missing secrets!
+        let fill_report = dst
+            .import_team_bundle_with_options(
+                bundle.clone(),
+                BundleImportOptions {
+                    sections: BundleSections::default(),
+                    mode: BundleImportMode::Merge,
+                    passphrase: Some("my-sync-pass".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(fill_report.secrets_imported, 4);
+        assert!(!fill_report.secrets_skipped);
+        assert_eq!(
+            dst.get_device_secret(&dev.id, "password").unwrap().as_deref(),
+            Some("ssh-secret-alpha")
+        );
+        assert_eq!(
+            dst.get_device_secret(&dev.id, "passphrase").unwrap().as_deref(),
+            Some("key-pass-beta")
+        );
+        assert_eq!(
+            dst.get_mqtt_broker_password(&broker.id).unwrap().as_deref(),
+            Some("mqtt-secret-gamma")
+        );
+        let presets = dst.list_board_presets().unwrap();
+        let bp = presets.iter().find(|p| p.id == "bp-enc-orin").unwrap();
+        assert_eq!(bp.password, "board-secret-delta");
+
+        // 4) Change local password, verify Merge preserves local while Overwrite replaces it
+        dst.set_raw_secret(&device_secret_key(&dev.id, "password"), "password", "local-custom-pw")
+            .unwrap();
+        let merge_keep = dst
+            .import_team_bundle_with_options(
+                bundle.clone(),
+                BundleImportOptions {
+                    sections: BundleSections::default(),
+                    mode: BundleImportMode::Merge,
+                    passphrase: Some("my-sync-pass".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(merge_keep.secrets_imported, 0);
+        assert_eq!(
+            dst.get_device_secret(&dev.id, "password").unwrap().as_deref(),
+            Some("local-custom-pw")
+        );
+
+        let overwrite_replace = dst
+            .import_team_bundle_with_options(
+                bundle,
+                BundleImportOptions {
+                    sections: BundleSections::default(),
+                    mode: BundleImportMode::Overwrite,
+                    passphrase: Some("my-sync-pass".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(overwrite_replace.secrets_imported, 4);
+        assert_eq!(
+            dst.get_device_secret(&dev.id, "password").unwrap().as_deref(),
+            Some("ssh-secret-alpha")
+        );
     }
 }

@@ -446,6 +446,38 @@ pub enum BundleImportMode {
     Overwrite,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleSecretCounts {
+    #[serde(default)]
+    pub devices: usize,
+    #[serde(default)]
+    pub routes: usize,
+    #[serde(default)]
+    pub mqtt_brokers: usize,
+    #[serde(default)]
+    pub board_presets: usize,
+}
+
+impl BundleSecretCounts {
+    pub fn total(&self) -> usize {
+        self.devices + self.routes + self.mqtt_brokers + self.board_presets
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptedSecretsEnvelope {
+    pub version: u32,
+    pub kdf: String,
+    pub iterations: u32,
+    pub salt: String,
+    pub cipher: String,
+    pub ciphertext: String,
+    #[serde(default)]
+    pub counts: BundleSecretCounts,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BundleImportOptions {
@@ -453,6 +485,9 @@ pub struct BundleImportOptions {
     pub sections: BundleSections,
     #[serde(default)]
     pub mode: BundleImportMode,
+    /// Optional passphrase to decrypt `bundle.encrypted_secrets` when present.
+    #[serde(default)]
+    pub passphrase: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -469,6 +504,10 @@ pub struct BundleImportReport {
     pub web_shortcuts_imported: usize,
     #[serde(default)]
     pub board_presets_imported: usize,
+    #[serde(default)]
+    pub secrets_imported: usize,
+    #[serde(default)]
+    pub secrets_skipped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,6 +535,9 @@ pub struct TeamInventoryBundle {
     pub web_shortcuts: Vec<WebShortcutRecord>,
     #[serde(default)]
     pub board_presets: Vec<BoardPresetRecord>,
+    /// Optional passphrase-encrypted credential envelope (never plaintext).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_secrets: Option<EncryptedSecretsEnvelope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

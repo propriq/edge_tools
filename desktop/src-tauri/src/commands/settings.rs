@@ -185,11 +185,13 @@ pub async fn team_bundle_export(
     caller: Webview,
     state: State<'_, AppCoreState>,
     sections: Option<BundleSections>,
+    passphrase: Option<String>,
 ) -> AppResult<TeamInventoryBundle> {
     require_main(&caller)?;
+    let pass = passphrase.as_deref().map(str::trim).filter(|s| !s.is_empty());
     state
         .storage
-        .export_team_bundle_filtered(sections.unwrap_or_default())
+        .export_team_bundle_with_passphrase(sections.unwrap_or_default(), pass)
 }
 
 #[tauri::command]

@@ -682,9 +682,27 @@ export interface BundleSections {
 
 export type BundleImportMode = "merge" | "overwrite";
 
+export interface BundleSecretCounts {
+  devices: number;
+  routes: number;
+  mqttBrokers: number;
+  boardPresets: number;
+}
+
+export interface EncryptedSecretsEnvelope {
+  version: number;
+  kdf: string;
+  iterations: number;
+  salt: string;
+  cipher: string;
+  ciphertext: string;
+  counts?: BundleSecretCounts;
+}
+
 export interface BundleImportOptions {
   sections: BundleSections;
   mode: BundleImportMode;
+  passphrase?: string;
 }
 
 export interface BundleImportReport {
@@ -697,6 +715,8 @@ export interface BundleImportReport {
   mqttSubscriptionsImported: number;
   webShortcutsImported?: number;
   boardPresetsImported?: number;
+  secretsImported?: number;
+  secretsSkipped?: boolean;
 }
 
 export interface TeamInventoryBundle {
@@ -712,6 +732,7 @@ export interface TeamInventoryBundle {
   mqttSubscriptions?: MqttSubscriptionRecord[];
   webShortcuts?: WebShortcutRecord[];
   boardPresets?: BoardPresetRecord[];
+  encryptedSecrets?: EncryptedSecretsEnvelope;
 }
 
 export interface BootstrapPayload {

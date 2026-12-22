@@ -376,6 +376,129 @@
   gap: 8px;
 }
 
+/* Optional passphrase-protected credential backup panel */
+.tb-secret-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--bg-surface);
+  transition: border-color var(--dur-fast) var(--ease-out),
+              background var(--dur-fast) var(--ease-out);
+}
+.tb-secret-box.is-on {
+  border-color: var(--accent-line);
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-surface));
+}
+.tb-secret-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tb-secret-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.tb-secret-toggle.is-on {
+  color: var(--accent);
+}
+.tb-secret-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 4.5px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-panel);
+  color: #fff;
+  transition: background var(--dur-fast) var(--ease-out),
+              border-color var(--dur-fast) var(--ease-out);
+}
+.tb-secret-check.is-on {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+.tb-secret-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.tb-secret-hint {
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.tb-pass-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.tb-pass-single {
+  display: flex;
+}
+.tb-pass-field {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+}
+.tb-pass-field input {
+  width: 100%;
+  height: 30px;
+  padding: 0 30px 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-panel);
+  color: var(--fg);
+  font-size: 12px;
+  outline: none;
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+.tb-pass-field input:focus {
+  border-color: var(--accent);
+}
+.tb-pass-eye {
+  position: absolute;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg-3);
+  cursor: pointer;
+}
+.tb-pass-eye:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+.tb-pass-note {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.tb-pass-note.is-warn {
+  color: var(--warn);
+}
+
 /* =====================================================================
    About & Software Updates Section
    ===================================================================== */
