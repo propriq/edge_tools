@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowLeftRight,
@@ -170,6 +171,32 @@ export function SettingsModal() {
   const [hlIsRegex, setHlIsRegex] = useState(false);
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [editingRuleKw, setEditingRuleKw] = useState("");
+  const [hoveredRuleTip, setHoveredRuleTip] = useState<{
+    id: string;
+    keyword: string;
+    tone: HighlightTone;
+    left: number;
+    maxWidth: number;
+    top?: number;
+    bottom?: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!open || tab !== "highlights") {
+      setHoveredRuleTip(null);
+    }
+  }, [open, tab]);
+
+  useEffect(() => {
+    if (!hoveredRuleTip) return;
+    const clear = () => setHoveredRuleTip(null);
+    window.addEventListener("scroll", clear, true);
+    window.addEventListener("resize", clear);
+    return () => {
+      window.removeEventListener("scroll", clear, true);
+      window.removeEventListener("resize", clear);
+    };
+  }, [hoveredRuleTip]);
 
   const uiThemes = getUiThemes();
   const termThemes = getTermThemes();
@@ -694,32 +721,61 @@ export function SettingsModal() {
                             <i />
                           </button>
 
-                          {isEditing ? (
-                            <input
-                              className="rule-edit-in"
-                              autoFocus
-                              value={editingRuleKw}
-                              onChange={(e) => setEditingRuleKw(e.target.value)}
-                              onBlur={commitEdit}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") commitEdit();
-                                if (e.key === "Escape") setEditingRuleId(null);
-                              }}
-                            />
-                          ) : (
-                            <mark
-                              className={`hl hl-${rule.tone} rule-kw-btn`}
-                              title="点击编辑关键字（支持 | 分隔多词与 * 通配符）"
-                              onClick={() => {
-                                setEditingRuleId(rule.id);
-                                setEditingRuleKw(rule.keyword);
-                              }}
-                            >
-                              {rule.keyword}
-                            </mark>
-                          )}
-
-                          <span className="grow" />
+                          <div className="rule-kw-cell">
+                            {isEditing ? (
+                              <input
+                                className="rule-edit-in"
+                                autoFocus
+                                value={editingRuleKw}
+                                onChange={(e) => setEditingRuleKw(e.target.value)}
+                                onBlur={commitEdit}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") commitEdit();
+                                  if (e.key === "Escape") setEditingRuleId(null);
+                                }}
+                              />
+                            ) : (
+                              <mark
+                                className={`hl hl-${rule.tone} rule-kw-btn`}
+                                title={
+                                  hoveredRuleTip?.id === rule.id
+                                    ? undefined
+                                    : "点击编辑关键字（支持 | 分隔多词与 * 通配符）"
+                                }
+                                onMouseEnter={(e) => {
+                                  const el = e.currentTarget;
+                                  if (el.scrollWidth <= el.clientWidth + 1) return;
+                                  const rect = el.getBoundingClientRect();
+                                  const maxWidth = Math.min(420, window.innerWidth - 32);
+                                  const left = Math.max(
+                                    16,
+                                    Math.min(rect.left, window.innerWidth - maxWidth - 16),
+                                  );
+                                  const openAbove = rect.top > 120;
+                                  setHoveredRuleTip({
+                                    id: rule.id,
+                                    keyword: rule.keyword,
+                                    tone: rule.tone,
+                                    left,
+                                    maxWidth,
+                                    ...(openAbove
+                                      ? { bottom: window.innerHeight - rect.top + 6 }
+                                      : { top: rect.bottom + 6 }),
+                                  });
+                                }}
+                                onMouseLeave={() =>
+                                  setHoveredRuleTip((cur) => (cur?.id === rule.id ? null : cur))
+                                }
+                                onClick={() => {
+                                  setHoveredRuleTip(null);
+                                  setEditingRuleId(rule.id);
+                                  setEditingRuleKw(rule.keyword);
+                                }}
+                              >
+                                {rule.keyword}
+                              </mark>
+                            )}
+                          </div>
 
                           <div className="rule-flags">
                             <button
@@ -1162,6 +1218,26 @@ export function SettingsModal() {
             {tab === "about" && <AboutUpdateSection />}
           </div>
         </div>
+        {hoveredRuleTip &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <div
+              className="rule-kw-tip"
+              role="tooltip"
+              style={{
+                left: hoveredRuleTip.left,
+                maxWidth: hoveredRuleTip.maxWidth,
+                top: hoveredRuleTip.top,
+                bottom: hoveredRuleTip.bottom,
+              }}
+            >
+              <mark className={`hl hl-${hoveredRuleTip.tone} rule-kw-tip-mark`}>
+                {hoveredRuleTip.keyword}
+              </mark>
+              <div className="rule-kw-tip-hint">点击关键词可直接编辑</div>
+            </div>,
+            document.body,
+          )}
     </ModalDialog>
   );
 }

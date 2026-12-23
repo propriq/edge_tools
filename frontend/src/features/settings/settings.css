@@ -32,12 +32,14 @@
 .rule-row { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 6px; border-radius: 7px; font-family: var(--font-mono); font-size: 12px; }
 .rule-row:hover { background: var(--bg-hover); }
 .rule-row.is-off mark.hl { opacity: 0.4; text-decoration: line-through; }
+.rule-row > .mini { flex-shrink: 0; }
+.rule-kw-cell { flex: 1; min-width: 0; display: flex; align-items: center; }
 .rule-cnt { font-size: 10.5px; color: var(--fg-3); font-family: var(--font-mono); }
 .rule-add { display: flex; flex-direction: column; gap: 7px; padding: 6px 2px 4px; }
 .rule-add-row { display: flex; gap: 6px; align-items: center; }
 .rule-add input { flex: 1; min-width: 0; height: 30px; padding: 0 9px; border-radius: 7px; border: 1px solid var(--line-strong); background: var(--bg-panel); outline: 0; font-size: 12.5px; }
 .rule-add input:focus { border-color: var(--accent); background: var(--bg-surface); }
-.tone-dots { display: inline-flex; align-items: center; gap: 5px; }
+.tone-dots { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
 .tone-dot {
   width: 18px; height: 18px; border-radius: 50%; border: 2px solid transparent; padding: 0; position: relative;
   display: inline-flex; align-items: center; justify-content: center; transition: transform 0.1s;
@@ -134,17 +136,55 @@
 .tone-dots.compact { gap: 3px; opacity: 0.45; transition: opacity var(--dur-fast) var(--ease-out); }
 .rule-row:hover .tone-dots.compact { opacity: 1; }
 
-.rule-kw-btn {
+.rule-row mark.rule-kw-btn {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  padding: 1px 6px;
+  border-radius: 4.5px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: text;
   transition: filter var(--dur-fast) var(--ease-out);
 }
-.rule-kw-btn:hover {
+.rule-row mark.rule-kw-btn:hover {
   filter: brightness(0.95);
 }
+.rule-kw-tip {
+  position: fixed;
+  z-index: 280;
+  pointer-events: none;
+  padding: 7px 9px 6px;
+  border-radius: 9px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow-2);
+  animation: silkyFade 110ms var(--ease-out) both;
+}
+.rule-kw-tip mark.rule-kw-tip-mark {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.rule-kw-tip-hint {
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--fg-3);
+  padding: 0 2px;
+}
 .rule-edit-in {
+  width: 100%;
+  min-width: 0;
   height: 24px;
-  min-width: 140px;
-  max-width: 220px;
   padding: 0 7px;
   border-radius: 6px;
   border: 1.5px solid var(--accent);
