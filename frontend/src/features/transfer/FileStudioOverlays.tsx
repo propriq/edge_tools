@@ -62,12 +62,10 @@ export interface FileStudioOverlaysProps {
   setRenameModal: React.Dispatch<React.SetStateAction<RenameModalState | null>>;
   conflictModal: ConflictModalState | null;
   setConflictModal: React.Dispatch<React.SetStateAction<ConflictModalState | null>>;
-  onConfirmConflictTransfer: (
-    fromEndpointKey: string,
-    toEndpointKey: string,
+  onConfirmConflict: (
+    modal: ConflictModalState,
     paths: string[],
-    targetDir: string,
-    skippedActiveNames?: string[],
+    overwrite: boolean,
   ) => Promise<void>;
   dragUi: FileDragState | null;
   clipboard: FileClipboardState | null;
@@ -115,7 +113,7 @@ export function FileStudioOverlays({
   setRenameModal,
   conflictModal,
   setConflictModal,
-  onConfirmConflictTransfer,
+  onConfirmConflict,
   dragUi,
   clipboard,
   endpointLabel,
@@ -739,8 +737,12 @@ export function FileStudioOverlays({
         </ModalDialog>
       )}
 
-      {/* Centered Transfer Conflict Confirmation Modal */}
+      {/* Centered Transfer / Move / Copy Conflict Confirmation Modal */}
       {conflictModal && (() => {
+        const isSameEndpoint = conflictModal.operation.kind === "same-endpoint";
+        const isMoveOp =
+          conflictModal.operation.kind === "same-endpoint" && conflictModal.operation.isMove;
+        const actionVerb = isSameEndpoint ? (isMoveOp ? "移动" : "复制") : "传";
         const isSameContent = (c: (typeof conflictModal.conflicts)[number]) =>
           c.contentCheck === "same-full" || c.contentCheck === "same-sampled";
         const identicalCount = conflictModal.conflicts.filter(isSameContent).length;
@@ -760,6 +762,8 @@ export function FileStudioOverlays({
           identicalCount > 0 &&
           onlyChangedPaths.length > 0 &&
           onlyChangedPaths.length < conflictModal.allPaths.length;
+        const singleIsDir =
+          conflictModal.allPaths.length === 1 && conflictModal.conflicts[0]?.dstIsDir;
 
         return (
           <ModalDialog
@@ -885,7 +889,7 @@ export function FileStudioOverlays({
                             {item.dstIsDir ? "目录" : "文件"}
                           </span>
                         ) : item.dstIsDir ? (
-                          <span>目标同名目录内的重名文件将被覆盖合并</span>
+                          <span>目标同名目录将被整体替换</span>
                         ) : (
                           <span>
                             源 {item.srcSize !== null ? formatTransferSize(item.srcSize) : "-"}
@@ -922,17 +926,11 @@ export function FileStudioOverlays({
                   onClick={async () => {
                     const m = conflictModal;
                     setConflictModal({ ...m, busy: true });
-                    await onConfirmConflictTransfer(
-                      m.fromEndpointKey,
-                      m.toEndpointKey,
-                      onlyChangedPaths,
-                      m.targetDir,
-                      m.skippedActiveNames,
-                    );
+                    await onConfirmConflict(m, onlyChangedPaths, true);
                     setConflictModal(null);
                   }}
                 >
-                  仅传差异项 ({onlyChangedPaths.length} 项)
+                  仅{actionVerb}差异项 ({onlyChangedPaths.length} 项)
                 </button>
               ) : (
                 conflictModal.nonConflictPaths.length > 0 && (
@@ -942,17 +940,11 @@ export function FileStudioOverlays({
                     onClick={async () => {
                       const m = conflictModal;
                       setConflictModal({ ...m, busy: true });
-                      await onConfirmConflictTransfer(
-                        m.fromEndpointKey,
-                        m.toEndpointKey,
-                        m.nonConflictPaths,
-                        m.targetDir,
-                        m.skippedActiveNames,
-                      );
+                      await onConfirmConflict(m, m.nonConflictPaths, false);
                       setConflictModal(null);
                     }}
                   >
-                    跳过同名（传其余 {conflictModal.nonConflictPaths.length} 项）
+                    跳过同名（{actionVerb}其余 {conflictModal.nonConflictPaths.length} 项）
                   </button>
                 )
               )}
@@ -962,23 +954,25 @@ export function FileStudioOverlays({
                 onClick={async () => {
                   const m = conflictModal;
                   setConflictModal({ ...m, busy: true });
-                  await onConfirmConflictTransfer(
-                    m.fromEndpointKey,
-                    m.toEndpointKey,
-                    m.allPaths,
-                    m.targetDir,
-                    m.skippedActiveNames,
-                  );
+                  await onConfirmConflict(m, m.allPaths, true);
                   setConflictModal(null);
                 }}
               >
                 {conflictModal.busy
-                  ? "提交中…"
+                  ? isSameEndpoint
+                    ? isMoveOp
+                      ? "移动中…"
+                      : "复制中…"
+                    : "提交中…"
                   : allIdenticalOnly
-                    ? "仍要覆盖"
+                    ? isMoveOp
+                      ? "仍要移动覆盖"
+                      : "仍要覆盖"
                     : conflictModal.allPaths.length > 1
                       ? `全部覆盖 (${conflictModal.allPaths.length} 项)`
-                      : "覆盖目标文件"}
+                      : singleIsDir
+                        ? "覆盖目标目录"
+                        : "覆盖目标文件"}
               </button>
             </div>
           </ModalDialog>

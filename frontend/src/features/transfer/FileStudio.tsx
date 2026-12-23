@@ -25,6 +25,7 @@ import {
   clampContextMenuPosition,
   createInitialPaneState,
   defaultRemoteDir,
+  detectOverwriteAncestorIssue,
   detectSelfTransferIssue,
   extractPathBasename,
   filterPaneEntries,
@@ -433,13 +434,61 @@ export function FileStudio() {
     [loadPane],
   );
 
-  const handleSameEndpointCopyOrMove = useCallback(
+  const startConflictFingerprintCheck = useCallback(
+    (
+      seq: number,
+      fromEndpointKey: string,
+      toEndpointKey: string,
+      conflicts: ConflictModalState["conflicts"],
+    ) => {
+      // Fast <5ms head+mid+tail SHA-256 fingerprint check for same-size regular files
+      // so identical files with newer destination mtime are never falsely flagged as "目标较新".
+      const sameSizeFiles = conflicts.filter((c) => c.contentCheck === "pending");
+      if (sameSizeFiles.length === 0) return;
+      const srcEp = makeEndpoint(fromEndpointKey);
+      const dstEp = makeEndpoint(toEndpointKey);
+      const srcFpPaths = sameSizeFiles.map((c) => c.path);
+      const dstFpPaths = sameSizeFiles.map((c) => c.dstPath);
+      void Promise.all([
+        api.fingerprintFiles(srcEp, srcFpPaths).catch(() => []),
+        api.fingerprintFiles(dstEp, dstFpPaths).catch(() => []),
+      ]).then(([srcFps, dstFps]) => {
+        if (conflictSeqRef.current !== seq) return;
+        const srcMap = new Map(srcFps.map((f) => [f.path, f]));
+        const dstMap = new Map(dstFps.map((f) => [f.path, f]));
+        setConflictModal((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            conflicts: prev.conflicts.map((item) => {
+              if (item.contentCheck !== "pending") return item;
+              const sf = srcMap.get(item.path);
+              const df = dstMap.get(item.dstPath);
+              if (!sf || !df) return { ...item, contentCheck: "unknown" };
+              if (sf.size === df.size && sf.digest === df.digest) {
+                return {
+                  ...item,
+                  contentCheck: sf.full && df.full ? "same-full" : "same-sampled",
+                };
+              }
+              return { ...item, contentCheck: "diff" };
+            }),
+          };
+        });
+      });
+    },
+    [],
+  );
+
+  const executeSameEndpointCopyOrMove = useCallback(
     async (
       targetSide: PaneSide,
       endpointKey: string,
       srcPaths: string[],
       dstDir: string,
       isMove: boolean,
+      overwrite: boolean,
+      clearCutClipboard = false,
     ) => {
       if (!isTauriRuntime() || srcPaths.length === 0) return;
       try {
@@ -448,7 +497,11 @@ export function FileStudio() {
           srcPaths,
           dstDir,
           isMove,
+          overwrite,
         );
+        if (clearCutClipboard) {
+          setClipboard((cur) => (cur?.mode === "cut" ? null : cur));
+        }
         const srcParents = srcPaths.map(parentDirPath);
         await refreshMatchingPanes(
           endpointKey,
@@ -474,16 +527,175 @@ export function FileStudio() {
     [refreshMatchingPanes, toast],
   );
 
+  const handleSameEndpointCopyOrMove = useCallback(
+    async (
+      targetSide: PaneSide,
+      endpointKey: string,
+      srcPaths: string[],
+      dstDir: string,
+      isMove: boolean,
+      opts?: { srcEntries?: FileEntry[]; clearCutClipboard?: boolean },
+    ) => {
+      if (!isTauriRuntime() || srcPaths.length === 0) return;
+      const normDst = normalizeDirPath(dstDir);
+      const clearCutClipboard = Boolean(opts?.clearCutClipboard);
+
+      // 1. Check same-dir shortcuts before conflict detection:
+      //    - Copy into same dir auto-deduplicates like Finder (no overwrite conflict)
+      //    - Move into same dir is a harmless no-op
+      const allSameDir = srcPaths.every(
+        (p) => normalizeDirPath(parentDirPath(p)) === normDst,
+      );
+      if (allSameDir) {
+        if (isMove) {
+          toast("位置未变化", "目标目录与源目录相同", "info");
+          return;
+        }
+        await executeSameEndpointCopyOrMove(
+          targetSide,
+          endpointKey,
+          srcPaths,
+          dstDir,
+          false,
+          false,
+          false,
+        );
+        return;
+      }
+
+      const effectivePaths = isMove
+        ? srcPaths.filter((p) => normalizeDirPath(parentDirPath(p)) !== normDst)
+        : srcPaths;
+
+      // 2. Block destructive into-self / overwrite-ancestor operations upfront
+      for (const p of effectivePaths) {
+        const normSrc = normalizeDirPath(p);
+        if (normDst === normSrc || normDst.startsWith(`${normSrc}/`)) {
+          toast(
+            isMove ? "无法移动到自身目录内" : "无法复制到自身目录内",
+            `不能将「${extractPathBasename(p)}」放入其自身的子目录中`,
+            "warn",
+          );
+          return;
+        }
+      }
+      const ancestorConflict = detectOverwriteAncestorIssue(dstDir, effectivePaths);
+      if (ancestorConflict) {
+        toast(
+          "无法覆盖上级目录",
+          `不能用「${ancestorConflict}」覆盖包含其自身的上级目录`,
+          "warn",
+        );
+        return;
+      }
+
+      // 3. Resolve destination entries (0 RTT if either pane already shows dstDir)
+      const targetPane = targetSide === "left" ? leftRef.current : rightRef.current;
+      const otherPane = targetSide === "left" ? rightRef.current : leftRef.current;
+      let dstEntries: FileEntry[] | null = null;
+      if (
+        targetPane.endpointKey === endpointKey &&
+        normalizeDirPath(targetPane.path) === normDst
+      ) {
+        dstEntries = targetPane.entries;
+      } else if (
+        otherPane.endpointKey === endpointKey &&
+        normalizeDirPath(otherPane.path) === normDst
+      ) {
+        dstEntries = otherPane.entries;
+      } else {
+        try {
+          const listing = await api.listDir(makeEndpoint(endpointKey), dstDir);
+          dstEntries = listing.entries;
+        } catch {
+          // If listing fails (e.g. permission error), fall through to backend with overwrite=false
+          await executeSameEndpointCopyOrMove(
+            targetSide,
+            endpointKey,
+            effectivePaths,
+            dstDir,
+            isMove,
+            false,
+            clearCutClipboard,
+          );
+          return;
+        }
+      }
+
+      // 4. Collect source entries for size/mtime/dir metadata in conflict modal
+      let srcEntries = opts?.srcEntries ?? [];
+      if (srcEntries.length === 0) {
+        const srcDir = normalizeDirPath(parentDirPath(effectivePaths[0]));
+        if (
+          targetPane.endpointKey === endpointKey &&
+          normalizeDirPath(targetPane.path) === srcDir
+        ) {
+          srcEntries = targetPane.entries;
+        } else if (
+          otherPane.endpointKey === endpointKey &&
+          normalizeDirPath(otherPane.path) === srcDir
+        ) {
+          srcEntries = otherPane.entries;
+        }
+      }
+
+      const { conflicts, nonConflictPaths } = partitionExistingConflicts(
+        srcEntries,
+        dstEntries,
+        effectivePaths,
+      );
+
+      if (conflicts.length === 0) {
+        await executeSameEndpointCopyOrMove(
+          targetSide,
+          endpointKey,
+          effectivePaths,
+          dstDir,
+          isMove,
+          false,
+          clearCutClipboard,
+        );
+        return;
+      }
+
+      const label = resolveEndpointLabel(endpointKey, devices);
+      const seq = ++conflictSeqRef.current;
+      setConflictModal({
+        operation: {
+          kind: "same-endpoint",
+          targetSide,
+          isMove,
+          clearCutClipboard,
+        },
+        fromEndpointKey: endpointKey,
+        fromLabel: label,
+        toEndpointKey: endpointKey,
+        toLabel: label,
+        targetDir: dstDir,
+        allPaths: effectivePaths,
+        nonConflictPaths,
+        conflicts,
+        skippedActiveNames: [],
+        busy: false,
+      });
+
+      startConflictFingerprintCheck(seq, endpointKey, endpointKey, conflicts);
+    },
+    [devices, executeSameEndpointCopyOrMove, startConflictFingerprintCheck, toast],
+  );
+
   const handleCopyPaths = useCallback(
     (side: PaneSide, paths: string[]) => {
       if (paths.length === 0) return;
       const pane = side === "left" ? leftRef.current : rightRef.current;
       const label = resolveEndpointLabel(pane.endpointKey, devices);
+      const pathSet = new Set(paths);
       setClipboard({
         endpointKey: pane.endpointKey,
         endpointLabel: label,
         mode: "copy",
         paths,
+        entries: pane.entries.filter((e) => pathSet.has(e.path)),
       });
       toast("已复制", `${paths.length} 项（${label}）· 按 ⌘/Ctrl+V 粘贴`, "info");
     },
@@ -495,11 +707,13 @@ export function FileStudio() {
       if (paths.length === 0) return;
       const pane = side === "left" ? leftRef.current : rightRef.current;
       const label = resolveEndpointLabel(pane.endpointKey, devices);
+      const pathSet = new Set(paths);
       setClipboard({
         endpointKey: pane.endpointKey,
         endpointLabel: label,
         mode: "cut",
         paths,
+        entries: pane.entries.filter((e) => pathSet.has(e.path)),
       });
       toast("已剪切", `${paths.length} 项（${label}）· 进入同设备目标目录按 ⌘/Ctrl+V 移动`, "info");
     },
@@ -917,6 +1131,7 @@ export function FileStudio() {
 
       const seq = ++conflictSeqRef.current;
       setConflictModal({
+        operation: { kind: "transfer" },
         fromEndpointKey: from.endpointKey,
         fromLabel,
         toEndpointKey: to.endpointKey,
@@ -929,44 +1144,34 @@ export function FileStudio() {
         busy: false,
       });
 
-      // Fast <5ms head+mid+tail SHA-256 fingerprint check for same-size regular files
-      // so identical files with newer destination mtime are never falsely flagged as "目标较新".
-      const sameSizeFiles = conflicts.filter((c) => c.contentCheck === "pending");
-      if (sameSizeFiles.length > 0) {
-        const srcEp = makeEndpoint(from.endpointKey);
-        const dstEp = makeEndpoint(to.endpointKey);
-        const srcFpPaths = sameSizeFiles.map((c) => c.path);
-        const dstFpPaths = sameSizeFiles.map((c) => c.dstPath);
-        void Promise.all([
-          api.fingerprintFiles(srcEp, srcFpPaths).catch(() => []),
-          api.fingerprintFiles(dstEp, dstFpPaths).catch(() => []),
-        ]).then(([srcFps, dstFps]) => {
-          if (conflictSeqRef.current !== seq) return;
-          const srcMap = new Map(srcFps.map((f) => [f.path, f]));
-          const dstMap = new Map(dstFps.map((f) => [f.path, f]));
-          setConflictModal((prev) => {
-            if (!prev) return prev;
-            return {
-              ...prev,
-              conflicts: prev.conflicts.map((item) => {
-                if (item.contentCheck !== "pending") return item;
-                const sf = srcMap.get(item.path);
-                const df = dstMap.get(item.dstPath);
-                if (!sf || !df) return { ...item, contentCheck: "unknown" };
-                if (sf.size === df.size && sf.digest === df.digest) {
-                  return {
-                    ...item,
-                    contentCheck: sf.full && df.full ? "same-full" : "same-sampled",
-                  };
-                }
-                return { ...item, contentCheck: "diff" };
-              }),
-            };
-          });
-        });
-      }
+      startConflictFingerprintCheck(seq, from.endpointKey, to.endpointKey, conflicts);
     },
-    [endpointLabel, enqueueTransfer, toast],
+    [endpointLabel, enqueueTransfer, startConflictFingerprintCheck, toast],
+  );
+
+  const handleConfirmConflict = useCallback(
+    async (modal: ConflictModalState, paths: string[], overwrite: boolean) => {
+      if (modal.operation.kind === "same-endpoint") {
+        await executeSameEndpointCopyOrMove(
+          modal.operation.targetSide,
+          modal.toEndpointKey,
+          paths,
+          modal.targetDir,
+          modal.operation.isMove,
+          overwrite,
+          modal.operation.clearCutClipboard,
+        );
+        return;
+      }
+      await enqueueTransfer(
+        modal.fromEndpointKey,
+        modal.toEndpointKey,
+        paths,
+        modal.targetDir,
+        modal.skippedActiveNames,
+      );
+    },
+    [enqueueTransfer, executeSameEndpointCopyOrMove],
   );
 
   // Global pointer drag-and-drop listeners (cross-pane transfer OR same-pane drop into subfolder to move)
@@ -1049,6 +1254,7 @@ export function FileStudio() {
               cur.paths,
               cur.targetDir,
               true,
+              { srcEntries: fromPane.entries },
             );
           } else {
             void triggerTransfer(fromPane, toPane, cur.paths, cur.targetDir || undefined);
@@ -1243,8 +1449,10 @@ export function FileStudio() {
       const dstDir = dstDirOverride || to.path;
       if (cb.endpointKey === to.endpointKey) {
         const isMove = cb.mode === "cut";
-        if (isMove) setClipboard(null);
-        void handleSameEndpointCopyOrMove(targetSide, cb.endpointKey, cb.paths, dstDir, isMove);
+        void handleSameEndpointCopyOrMove(targetSide, cb.endpointKey, cb.paths, dstDir, isMove, {
+          srcEntries: cb.entries,
+          clearCutClipboard: isMove,
+        });
         return;
       }
       if (cb.mode === "cut") {
@@ -1255,10 +1463,10 @@ export function FileStudio() {
         );
         return;
       }
-      const virtualFrom = createInitialPaneState(
-        cb.endpointKey,
-        parentDirPath(cb.paths[0]),
-      );
+      const virtualFrom: PaneState = {
+        ...createInitialPaneState(cb.endpointKey, parentDirPath(cb.paths[0])),
+        entries: cb.entries,
+      };
       void triggerTransfer(virtualFrom, to, cb.paths, dstDir);
     },
     [handleSameEndpointCopyOrMove, toast, triggerTransfer],
@@ -1524,7 +1732,7 @@ export function FileStudio() {
         setRenameModal={setRenameModal}
         conflictModal={conflictModal}
         setConflictModal={setConflictModal}
-        onConfirmConflictTransfer={enqueueTransfer}
+        onConfirmConflict={handleConfirmConflict}
         dragUi={dragUi}
         clipboard={clipboard}
         endpointLabel={endpointLabel}

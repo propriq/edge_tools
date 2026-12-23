@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  detectOverwriteAncestorIssue,
   detectSelfTransferIssue,
   partitionExistingConflicts,
   partitionInFlightConflicts,
@@ -100,5 +101,12 @@ describe("FileStudio transfer conflict & duplicate guards", () => {
       srcIsDir: true,
       dstIsDir: false,
     });
+  });
+
+  it("blocks overwriting an ancestor directory that contains the source path", () => {
+    expect(detectOverwriteAncestorIssue("/tmp", ["/tmp/bin/bin"])).toBe("bin");
+    expect(detectOverwriteAncestorIssue("/tmp/", ["/tmp/bin/sub/bin"])).toBe("bin");
+    expect(detectOverwriteAncestorIssue("/tmp", ["/tmp/other/bin"])).toBeNull();
+    expect(detectOverwriteAncestorIssue("/tmp", ["/tmp/bin2/bin"])).toBeNull();
   });
 });

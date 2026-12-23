@@ -213,8 +213,9 @@ export const api = {
     srcPaths: string[],
     dstDir: string,
     isMove: boolean,
+    overwrite = false,
   ) =>
-    call<string[]>("files_copy_or_move", { endpoint, srcPaths, dstDir, isMove }),
+    call<string[]>("files_copy_or_move", { endpoint, srcPaths, dstDir, isMove, overwrite }),
   compressPaths: (
     endpoint: FileEndpoint,
     paths: string[],

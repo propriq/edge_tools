@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
+use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,6 +340,7 @@ impl FileService {
         src_paths: &[String],
         dst_dir: &str,
         is_move: bool,
+        overwrite: bool,
     ) -> AppResult<Vec<String>> {
         if src_paths.is_empty() {
             return Ok(Vec::new());
@@ -351,9 +353,11 @@ impl FileService {
             FileEndpoint::Local => {
                 let srcs: Vec<PathBuf> = src_paths.iter().map(|s| resolve_local(s)).collect();
                 let dst = resolve_local(dst_trimmed);
-                tokio::task::spawn_blocking(move || copy_or_move_local(&srcs, &dst, is_move))
-                    .await
-                    .map_err(|e| AppError::Io(format!("本机文件操作失败: {e}")))?
+                tokio::task::spawn_blocking(move || {
+                    copy_or_move_local(&srcs, &dst, is_move, overwrite)
+                })
+                .await
+                .map_err(|e| AppError::Io(format!("本机文件操作失败: {e}")))?
             }
             FileEndpoint::Device { device_id } => {
                 let (transport, _) = self
@@ -366,7 +370,7 @@ impl FileService {
                             src_paths.iter().map(|s| resolve_local(s)).collect();
                         let dst = resolve_local(dst_trimmed);
                         tokio::task::spawn_blocking(move || {
-                            copy_or_move_local(&srcs, &dst, is_move)
+                            copy_or_move_local(&srcs, &dst, is_move, overwrite)
                         })
                         .await
                         .map_err(|e| AppError::Io(format!("本机文件操作失败: {e}")))?
@@ -406,7 +410,7 @@ impl FileService {
                                 .map_err(|e| AppError::Io(format!("无法访问源文件 {src}: {e}")))?;
                             let (src_parent, name) = posix_split_parent(&src);
 
-                            let final_dst = if src_parent == resolved_dst {
+                            let (final_dst, needs_overwrite) = if src_parent == resolved_dst {
                                 if is_move {
                                     // Moving into the exact same directory is a harmless no-op
                                     continue;
@@ -422,53 +426,108 @@ impl FileService {
                                         break;
                                     }
                                 }
-                                cand.ok_or_else(|| {
+                                let dedup = cand.ok_or_else(|| {
                                     AppError::Io("同类副本数量过多，请先手动整理".into())
-                                })?
+                                })?;
+                                (dedup, false)
                             } else {
                                 let target = posix_join(&resolved_dst, name);
-                                if sftp.symlink_metadata(&target).await.is_ok() {
-                                    return Err(AppError::InvalidInput(format!(
-                                        "目标目录已存在同名项「{name}」，已中止以防覆盖"
-                                    )));
+                                let exists = sftp.symlink_metadata(&target).await.is_ok();
+                                if exists {
+                                    if is_posix_same_or_descendant(&target, &src) {
+                                        return Err(AppError::InvalidInput(format!(
+                                            "无法用「{name}」覆盖包含其自身的上级目录"
+                                        )));
+                                    }
+                                    if !overwrite {
+                                        return Err(AppError::InvalidInput(format!(
+                                            "目标目录已存在同名项「{name}」，已中止以防覆盖"
+                                        )));
+                                    }
                                 }
-                                target
+                                (target, exists && overwrite)
                             };
 
-                            let cmd = if is_move {
-                                format!("mv -- {} {}", shell_quote(&src), shell_quote(&final_dst))
-                            } else {
-                                format!(
-                                    "cp -a -- {} {}",
+                            if needs_overwrite {
+                                let tok = Uuid::new_v4().simple().to_string();
+                                let bak = posix_join(
+                                    &resolved_dst,
+                                    &format!(".{name}.edge-tools-old-{tok}"),
+                                );
+                                let script = remote_overwrite_script(is_move);
+                                let cmd = format!(
+                                    "sh -c {} _ {} {} {}",
+                                    shell_quote(script),
                                     shell_quote(&src),
-                                    shell_quote(&final_dst)
-                                )
-                            };
-                            let out = conn.exec(&cmd, Duration::from_secs(60)).await?;
-                            if out.exit_code != 0 {
-                                let err_msg = out.stderr.trim();
-                                if is_permission_error(err_msg) {
-                                    if is_move {
+                                    shell_quote(&final_dst),
+                                    shell_quote(&bak)
+                                );
+                                let out = conn.exec(&cmd, Duration::from_secs(60)).await?;
+                                if out.exit_code == 42 {
+                                    // Move/copy already succeeded; best-effort sudo cleanup of old backup
+                                    let _ = exec_remote_sudo_cmd(
+                                        &conn,
+                                        pw.as_deref(),
+                                        &["rm", "-rf", "--", &bak],
+                                        "清理旧覆盖副本",
+                                        Duration::from_secs(60),
+                                    )
+                                    .await;
+                                } else if out.exit_code != 0 {
+                                    let err_msg = out.stderr.trim();
+                                    if is_permission_error(err_msg) {
                                         exec_remote_sudo_cmd(
                                             &conn,
                                             pw.as_deref(),
-                                            &["mv", "--", &src, &final_dst],
+                                            &["sh", "-c", script, "_", &src, &final_dst, &bak],
                                             action,
                                             Duration::from_secs(60),
                                         )
                                         .await?;
                                     } else {
-                                        exec_remote_sudo_cmd(
-                                            &conn,
-                                            pw.as_deref(),
-                                            &["cp", "-a", "--", &src, &final_dst],
-                                            action,
-                                            Duration::from_secs(60),
-                                        )
-                                        .await?;
+                                        return Err(AppError::Io(format!("{action}失败: {err_msg}")));
                                     }
+                                }
+                            } else {
+                                let cmd = if is_move {
+                                    format!(
+                                        "mv -- {} {}",
+                                        shell_quote(&src),
+                                        shell_quote(&final_dst)
+                                    )
                                 } else {
-                                    return Err(AppError::Io(format!("{action}失败: {err_msg}")));
+                                    format!(
+                                        "cp -a -- {} {}",
+                                        shell_quote(&src),
+                                        shell_quote(&final_dst)
+                                    )
+                                };
+                                let out = conn.exec(&cmd, Duration::from_secs(60)).await?;
+                                if out.exit_code != 0 {
+                                    let err_msg = out.stderr.trim();
+                                    if is_permission_error(err_msg) {
+                                        if is_move {
+                                            exec_remote_sudo_cmd(
+                                                &conn,
+                                                pw.as_deref(),
+                                                &["mv", "--", &src, &final_dst],
+                                                action,
+                                                Duration::from_secs(60),
+                                            )
+                                            .await?;
+                                        } else {
+                                            exec_remote_sudo_cmd(
+                                                &conn,
+                                                pw.as_deref(),
+                                                &["cp", "-a", "--", &src, &final_dst],
+                                                action,
+                                                Duration::from_secs(60),
+                                            )
+                                            .await?;
+                                        }
+                                    } else {
+                                        return Err(AppError::Io(format!("{action}失败: {err_msg}")));
+                                    }
                                 }
                             }
                             results.push(final_dst);
@@ -742,7 +801,74 @@ fn compute_local_sha256(path: &Path) -> AppResult<FileSha256Info> {
     })
 }
 
-fn copy_or_move_local(srcs: &[PathBuf], dst_dir: &Path, is_move: bool) -> AppResult<Vec<String>> {
+fn remote_overwrite_script(is_move: bool) -> &'static str {
+    if is_move {
+        r#"
+set -e
+s="$1"
+t="$2"
+bak="$3"
+if [ -e "$t" ] || [ -L "$t" ]; then
+  if [ ! -d "$s" ] && [ ! -L "$s" ] && [ ! -d "$t" ] && [ ! -L "$t" ]; then
+    mv -f -- "$s" "$t"
+  else
+    mv -- "$t" "$bak"
+    if mv -- "$s" "$t"; then
+      if ! rm -rf -- "$bak"; then
+        exit 42
+      fi
+    else
+      rc=$?
+      rm -rf -- "$t" 2>/dev/null || true
+      mv -- "$bak" "$t" 2>/dev/null || true
+      exit $rc
+    fi
+  fi
+else
+  mv -- "$s" "$t"
+fi
+"#
+    } else {
+        r#"
+set -e
+s="$1"
+t="$2"
+bak="$3"
+if [ -e "$t" ] || [ -L "$t" ]; then
+  mv -- "$t" "$bak"
+  if cp -a -- "$s" "$t"; then
+    if ! rm -rf -- "$bak"; then
+      exit 42
+    fi
+  else
+    rc=$?
+    rm -rf -- "$t" 2>/dev/null || true
+    mv -- "$bak" "$t" 2>/dev/null || true
+    exit $rc
+  fi
+else
+  cp -a -- "$s" "$t"
+fi
+"#
+    }
+}
+
+fn remove_local_entry_safely(path: &Path) {
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        if m.is_dir() && !m.file_type().is_symlink() {
+            let _ = std::fs::remove_dir_all(path);
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn copy_or_move_local(
+    srcs: &[PathBuf],
+    dst_dir: &Path,
+    is_move: bool,
+    overwrite: bool,
+) -> AppResult<Vec<String>> {
     if !dst_dir.is_dir() {
         return Err(AppError::InvalidInput("目标路径不是有效目录".into()));
     }
@@ -768,7 +894,7 @@ fn copy_or_move_local(srcs: &[PathBuf], dst_dir: &Path, is_move: bool) -> AppRes
             .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) == dst_canon)
             .unwrap_or(false);
 
-        let target = if same_parent {
+        let (target, backup) = if same_parent {
             if is_move {
                 continue;
             }
@@ -780,18 +906,36 @@ fn copy_or_move_local(srcs: &[PathBuf], dst_dir: &Path, is_move: bool) -> AppRes
                     break;
                 }
             }
-            cand.ok_or_else(|| AppError::Io("同类副本数量过多，请先手动整理".into()))?
+            let dedup =
+                cand.ok_or_else(|| AppError::Io("同类副本数量过多，请先手动整理".into()))?;
+            (dedup, None)
         } else {
             let t = dst_dir.join(name);
-            if std::fs::symlink_metadata(&t).is_ok() {
-                return Err(AppError::InvalidInput(format!(
-                    "目标目录已存在同名项「{name}」，已中止以防覆盖"
-                )));
-            }
-            t
+            let exists = std::fs::symlink_metadata(&t).is_ok();
+            let bak = if exists {
+                if let Ok(target_canon) = std::fs::canonicalize(&t) {
+                    if target_canon != src_canon && src_canon.starts_with(&target_canon) {
+                        return Err(AppError::InvalidInput(format!(
+                            "无法用「{name}」覆盖包含其自身的上级目录"
+                        )));
+                    }
+                }
+                if !overwrite {
+                    return Err(AppError::InvalidInput(format!(
+                        "目标目录已存在同名项「{name}」，已中止以防覆盖"
+                    )));
+                }
+                let tok = Uuid::new_v4().simple().to_string();
+                let b = dst_dir.join(format!(".{name}.edge-tools-old-{tok}"));
+                std::fs::rename(&t, &b)?;
+                Some(b)
+            } else {
+                None
+            };
+            (t, bak)
         };
 
-        if is_move {
+        let op_res: AppResult<()> = if is_move {
             if std::fs::rename(src, &target).is_err() {
                 copy_local_entry(src, &target)?;
                 if meta.is_dir() && !meta.file_type().is_symlink() {
@@ -800,8 +944,24 @@ fn copy_or_move_local(srcs: &[PathBuf], dst_dir: &Path, is_move: bool) -> AppRes
                     std::fs::remove_file(src)?;
                 }
             }
+            Ok(())
         } else {
-            copy_local_entry(src, &target)?;
+            copy_local_entry(src, &target)
+        };
+
+        match op_res {
+            Ok(()) => {
+                if let Some(bak) = backup {
+                    remove_local_entry_safely(&bak);
+                }
+            }
+            Err(err) => {
+                if let Some(bak) = backup {
+                    remove_local_entry_safely(&target);
+                    let _ = std::fs::rename(&bak, &target);
+                }
+                return Err(err);
+            }
         }
         out.push(target.to_string_lossy().into_owned());
     }
@@ -1091,17 +1251,85 @@ mod tests {
         std::fs::create_dir_all(&dst_dir).unwrap();
 
         // Copy into same directory auto-deduplicates
-        let dup = copy_or_move_local(&[src.clone()], tmp.path(), false).unwrap();
+        let dup = copy_or_move_local(&[src.clone()], tmp.path(), false, false).unwrap();
         assert_eq!(dup.len(), 1);
         assert!(dup[0].ends_with("cfg.copy.yaml"));
 
         // Move into target directory
-        let moved = copy_or_move_local(&[src.clone()], &dst_dir, true).unwrap();
+        let moved = copy_or_move_local(&[src.clone()], &dst_dir, true, false).unwrap();
         assert_eq!(moved.len(), 1);
         assert!(!src.exists());
         assert!(dst_dir.join("cfg.yaml").exists());
 
         // Refuses moving folder into itself
-        assert!(copy_or_move_local(&[dst_dir.clone()], &dst_dir, true).is_err());
+        assert!(copy_or_move_local(&[dst_dir.clone()], &dst_dir, true, false).is_err());
+    }
+
+    #[test]
+    fn overwrites_existing_files_and_dirs_atomically_when_confirmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        std::fs::create_dir_all(src_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dst_dir.join("bin")).unwrap();
+        std::fs::write(src_dir.join("bin/new.sh"), "new").unwrap();
+        std::fs::write(dst_dir.join("bin/old.sh"), "old").unwrap();
+
+        // Guard blocks overwrite when overwrite=false
+        let err = copy_or_move_local(&[src_dir.join("bin")], &dst_dir, true, false).unwrap_err();
+        assert!(err.to_string().contains("已中止以防覆盖"));
+        assert!(dst_dir.join("bin/old.sh").exists());
+
+        // Overwrite replaces directory cleanly (must NOT nest dst/bin/bin)
+        let moved = copy_or_move_local(&[src_dir.join("bin")], &dst_dir, true, true).unwrap();
+        assert_eq!(moved.len(), 1);
+        assert!(!src_dir.join("bin").exists());
+        assert!(dst_dir.join("bin/new.sh").exists());
+        assert!(!dst_dir.join("bin/old.sh").exists());
+        assert!(!dst_dir.join("bin/bin").exists());
+
+        // Overwrite copy replaces regular file with directory and vice-versa
+        let file_a = src_dir.join("item");
+        let dir_b = dst_dir.join("item");
+        std::fs::write(&file_a, "hello").unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_b.join("inside.txt"), "x").unwrap();
+
+        let copied = copy_or_move_local(&[file_a.clone()], &dst_dir, false, true).unwrap();
+        assert_eq!(copied.len(), 1);
+        assert!(file_a.exists());
+        assert!(dst_dir.join("item").is_file());
+        assert_eq!(std::fs::read_to_string(dst_dir.join("item")).unwrap(), "hello");
+
+        // Refuses overwriting an ancestor directory containing src (/root/bin/bin -> /root)
+        let nested = tmp.path().join("parent/bin/bin");
+        std::fs::create_dir_all(&nested).unwrap();
+        let anc_err =
+            copy_or_move_local(&[nested], &tmp.path().join("parent"), true, true).unwrap_err();
+        assert!(anc_err.to_string().contains("上级目录"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwriting_symlink_to_dir_never_deletes_symlink_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("real_keep");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(real_dir.join("precious.txt"), "keep me").unwrap();
+
+        let dst_dir = tmp.path().join("dst");
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        std::os::unix::fs::symlink(&real_dir, dst_dir.join("link_bin")).unwrap();
+        std::fs::write(src_dir.join("link_bin"), "replacement file").unwrap();
+
+        copy_or_move_local(&[src_dir.join("link_bin")], &dst_dir, true, true).unwrap();
+        assert!(dst_dir.join("link_bin").is_file());
+        assert_eq!(
+            std::fs::read_to_string(real_dir.join("precious.txt")).unwrap(),
+            "keep me"
+        );
     }
 }

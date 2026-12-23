@@ -151,11 +151,18 @@ pub async fn files_copy_or_move(
     src_paths: Vec<String>,
     dst_dir: String,
     is_move: bool,
+    overwrite: Option<bool>,
 ) -> AppResult<Vec<String>> {
     require_main(&caller)?;
     state
         .files
-        .copy_or_move_same_endpoint(&endpoint, &src_paths, &dst_dir, is_move)
+        .copy_or_move_same_endpoint(
+            &endpoint,
+            &src_paths,
+            &dst_dir,
+            is_move,
+            overwrite.unwrap_or(false),
+        )
         .await
 }
 

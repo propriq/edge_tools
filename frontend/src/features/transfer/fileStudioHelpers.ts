@@ -75,6 +75,7 @@ export interface FileClipboardState {
   endpointLabel: string;
   mode: "copy" | "cut";
   paths: string[];
+  entries: FileEntry[];
 }
 
 export interface PropertiesModalState {
@@ -151,7 +152,17 @@ export function formatFullMtime(sec: number | null): string {
   return `${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}`;
 }
 
+export type ConflictOperation =
+  | { kind: "transfer" }
+  | {
+      kind: "same-endpoint";
+      targetSide: PaneSide;
+      isMove: boolean;
+      clearCutClipboard?: boolean;
+    };
+
 export interface ConflictModalState {
+  operation: ConflictOperation;
   fromEndpointKey: string;
   fromLabel: string;
   toEndpointKey: string;
@@ -540,6 +551,25 @@ export function detectSelfTransferIssue(
   }
   if (intoSelf.length > 0) {
     return { kind: "into-self", names: intoSelf };
+  }
+  return null;
+}
+
+export function detectOverwriteAncestorIssue(
+  dstDir: string,
+  srcPaths: string[],
+): string | null {
+  const normDst = normalizeDirPath(dstDir);
+  if (!normDst) return null;
+  for (const p of srcPaths) {
+    const normSrc = normalizeDirPath(p);
+    if (!normSrc) continue;
+    const name = extractPathBasename(normSrc);
+    if (!name) continue;
+    const target = normDst === "/" ? `/${name}` : `${normDst}/${name}`;
+    if (normSrc !== target && normSrc.startsWith(`${target}/`)) {
+      return name;
+    }
   }
   return null;
 }
